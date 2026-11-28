@@ -1,0 +1,37 @@
+# The terminal daemon, one binary in two roles: the holder (crates/g3d-hold: the shells, their
+# PTY fds, the store) and the brain (one libghostty-vt Terminal per terminal on its own owner
+# thread, and the Unix-socket server). Unix only.
+[package]
+name = "g3d-termd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The test hooks (a magic INPUT that panics an owner thread or stops the heartbeat, a brain that
+# exits at start, a named engine, a file standing in for the user manager). Only the tests turn it
+# on (`cargo test --features g3d-termd/test-hooks`; tests/restart.rs fails loud without it), so a
+# release binary has none of them.
+test-hooks = ["g3d-hold/test-hooks"]
+
+[[bin]]
+name = "g3d-termd"
+path = "src/main.rs"
+
+[dependencies]
+g3d-wire.workspace = true
+g3d.workspace = true
+g3d-hold.workspace = true
+lz4_flex.workspace = true
+crc32fast.workspace = true
+libghostty-vt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+tokio.workspace = true
+clap.workspace = true
+libc = "0.2.177"
+# termd.toml (DESIGN.md, "Environment"): parsed with spans, so an error names its line.
+toml = { version = "1.2.0", default-features = false, features = ["std", "serde", "parse"] }

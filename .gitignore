@@ -1,0 +1,12 @@
+# Build output
+/target/
+/bin/
+
+# libghostty-vt + Zig, filled by tools/vendor.sh from the per-user cache
+/vendor/
+
+# OS / editors
+.DS_Store
+*.swp
+.idea/
+.vscode/

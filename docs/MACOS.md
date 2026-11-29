@@ -1,13 +1,10 @@
 # g3d-termd on macOS
 
 What macOS does differently from Linux under termd, and how termd meets it. darwin-arm64 builds
-natively and passes every termd gate: `cargo test --workspace --features g3d-termd/test-hooks`,
-clippy, `go test ./...`, `termd-relay-check` and `wall-e2e`. `wall-cells-check` passes all but its
-wide-emoji case ("Testing", below). Measured on an Apple Silicon Mac, macOS 27.2,
-Rust 1.98.0 (Homebrew), Zig 0.17.0, libghostty-vt 1.0.1. The platform seams are listed
-in DESIGN.md, "Linux and macOS"; this file has the why and the measurements behind them.
-`go test`, `termd-relay-check`, `wall-e2e` and `wall-cells-check` are glyph3d-js's gates (its
-relay and wall, termd's first client), written when termd lived there.
+natively and passes every termd gate: `cargo test --workspace --features g3d-termd/test-hooks`
+and clippy (CHECKS.md). Measured on an Apple Silicon Mac, macOS 27.2, Rust 1.98.0 (Homebrew),
+Zig 0.17.0, libghostty-vt 1.0.1. The platform seams are listed in DESIGN.md, "Linux and macOS";
+this file has the why and the measurements behind them.
 
 ## Building
 
@@ -20,9 +17,7 @@ relay and wall, termd's first client), written when termd lived there.
   `shasum -a 256`, whichever is on `PATH`.
 - `make` builds `g3d-termd` and `g3d` natively. A cold build takes about
   2 minutes, mostly libghostty's Zig build. `g3d-termd` links only libSystem and libiconv.
-- glyph3d-js's `make darwin-arm64` puts both in `dist/` beside its CLI, and its `make release`
-  ships them when they are there.
-- **darwin-amd64 is not built.** glyph3d-js's `make darwin-amd64` builds the pair only on an Intel Mac.
+- **darwin-amd64 is not built.** `make` on an Intel Mac would build it natively (untried).
   Homebrew's Rust has no other targets; rustup's `x86_64-apple-darwin` (Zig can cross-compile
   libghostty to x86_64-macos) would do it on an arm64 Mac, and isn't wired.
 
@@ -42,7 +37,7 @@ relay and wall, termd's first client), written when termd lived there.
 | `TIOCSWINSZ` on a fresh master | `ENOTTY` until the slave has been opened | Works at once | The slave is opened first, on both. |
 | PTY buffer with no reader | 1,024 bytes (the slave's write blocks past it) | 13.8 KB | Nothing to change; it's why the queued count matters above. |
 | Canonical-mode line length (`MAX_CANON`) | 1,023 bytes. A longer line loses its excess with a BEL per byte (`IMAXBEL`), and its line end too, so the reader keeps waiting | 4,095 | Nothing to change: it's the kernel's line discipline, and termd writes the bytes it was given, unsplit. It bites only a program reading in canonical mode (`read`, `head -n1`, Python's `input()`). Shells' line editors, vim and Claude Code run raw, and raw input of any size arrives whole (a daemon test sends one 256 KiB `INPUT`). This is the limit gomuxai hit. |
-| Parent-death signal | None | `prctl` | termd uses none: the brain sees the hold link close, and shells see their PTY hang up. The relay's `agent` children are covered only by its signal handler off Linux (children.go). |
+| Parent-death signal | None | `prctl` | termd uses none: the brain sees the hold link close, and shells see their PTY hang up. |
 | `$XDG_RUNTIME_DIR`, `/run/user/<uid>` | Neither exists | logind's | The socket lives in `/tmp/g3d-<uid>` (next section). |
 | Unix socket path | `sun_path` is 104 bytes | 108 | termd refuses a path over 100 bytes, on both. |
 
@@ -53,8 +48,8 @@ macOS has no `/run/user/<uid>`, so the socket rule ([PROTOCOL.md](PROTOCOL.md)) 
 
 - **Rust and Go disagree when `$TMPDIR` is unset** (`env -i`, cron). Rust's `temp_dir()` answers
   the per-user `confstr(_CS_DARWIN_USER_TEMP_DIR)` directory, `/var/folders/…/T/`, and Go's
-  `os.TempDir()` answers `/tmp`. Measured: a relay would look where the daemon it started didn't
-  bind.
+  `os.TempDir()` answers `/tmp`. Measured: a Go client would look where the daemon it started
+  didn't bind.
 - **Length.** `$TMPDIR` is 49 bytes, which leaves about 32 bytes of the 100-byte cap for a
   namespace of up to 64. `/tmp/g3d-<uid>/termd-<ns>.sock` fits any name.
 
@@ -67,14 +62,14 @@ macOS has no `/run/user/<uid>`, so the socket rule ([PROTOCOL.md](PROTOCOL.md)) 
   namespace's `.lock` would not, and a second daemon could then take the namespace and unlink
   the live one's socket.
 
-Tests make their scratch directories under `/tmp` for the same 104 bytes: `t.TempDir()` and
-`$TMPDIR`-based paths don't fit a socket.
+Tests make their scratch directories under `/tmp` for the same 104 bytes: `$TMPDIR`-based
+temporary directories don't fit a socket.
 
 ## The environment a terminal gets
 
 DESIGN.md, "Environment", is the rule: **a new terminal carries its creator's environment; a
 creator with none gets the desktop session's.** On macOS only the session source differs, and
-what it answers. Proven by `tests/env.rs`, `tests/attach.rs`, `termd-relay-check` and by hand.
+what it answers. Proven by `tests/env.rs`, `tests/attach.rs` and by hand.
 
 - **The default program is the passwd shell as a login shell**, argv0 `-zsh`, in the caller's
   directory or home. A login zsh runs `/etc/zprofile`, which on this macOS runs `path_helper`
@@ -94,7 +89,7 @@ what it answers. Proven by `tests/env.rs`, `tests/attach.rs`, `termd-relay-check
     did the terminal it created; `CLAUDE_CODE_*`, `CLAUDECODE`, `TMUX` and `TMUX_PANE` were
     scrubbed. That is the caller rule working as specified; whether those names belong on the
     scrub list is the lead's call.
-- **`g3d new --clean`, the wall and the relay** get the session's: the allowlist, each name looked
+- **`g3d new --clean`, and any client with no shell** (a GUI viewer, a service), get the session's: the allowlist, each name looked
   up at every create, then the fill (`HOME`, `USER`, `LOGNAME`, `SHELL` from passwd; `PATH` is
   macOS `login(1)`'s `/usr/bin:/bin`, which `path_helper` extends).
 - **The session source is launchd**, one `/bin/sh` per create running `launchctl getenv` for each
@@ -105,7 +100,7 @@ what it answers. Proven by `tests/env.rs`, `tests/attach.rs`, `termd-relay-check
   - `TMPDIR`: launchd gives each job `confstr(_CS_DARWIN_USER_TEMP_DIR)`, `/var/folders/…/T/`.
     Without it a daemon started stripped gave its terminals no `TMPDIR`, and programs used
     `/tmp`.
-  - The locale: no Mac session sets one, so the starter's own (`LC_ALL=C` from a stripped relay)
+  - The locale: no Mac session sets one, so the starter's own (`LC_ALL=C` from a stripped starter)
     stood in for every no-caller terminal's. A terminal on a Mac makes `LANG` from the user's
     `AppleLocale` (`en_US` gives `en_US.UTF-8`), as Terminal.app, iTerm2 and Ghostty do, read per
     create (`defaults`, under 10 ms); the locale group rule then keeps the starter's out.
@@ -163,7 +158,7 @@ is not) and the GUI terminals' locale.
 ## Keys and paste
 
 termd encodes the `key` op with libghostty's encoder against the program's live modes (DESIGN.md,
-"Input"). Measured on macOS with `g3d key` and `g3d paste`:
+"Keys and paste"). Measured on macOS with `g3d key` and `g3d paste`:
 
 | Into | Shift+Enter | Enter | Alt+A | Ctrl+C |
 |---|---|---|---|---|
@@ -187,8 +182,8 @@ a move, with or without a button held, isn't reported, and `g3d` says the progra
 it does for a program with no mouse mode set.
 
 **Option on a Mac.** Chrome and Safari report Option+A on a US layout as `key: "å"`, `code:
-"KeyA"`, `altKey: true`, and the wall sends exactly that (`text: "å"`, `mods: ["Alt"]`) with its
-`optionAsAlt` setting (`option_as_alt`, protocol 1.3). Under `auto`, the default, an Alt that typed
+"KeyA"`, `altKey: true`, and a browser-based client sends exactly that (`text: "å"`, `mods:
+["Alt"]`) with its Option-as-Alt setting (`option_as_alt`, protocol 1.3). Under `auto`, the default, an Alt that typed
 another character than the key's own is Option typing it, encoded as Ghostty's default
 (`macos-option-as-alt = false`); an Alt whose text is the key's own character (`g3d key alt+a`, a
 Linux browser) is Alt:
@@ -200,11 +195,10 @@ Linux browser) is Alt:
 | Kitty, all keys + text (flags 31) | `CSI 97;3;229u` | `CSI 97;3u` |
 | modifyOtherKeys 2 | `å` | `CSI 27;3;97~` |
 
-`wall.config optionAsAlt true` makes Option Alt (Option+A is the Alt+A column: Emacs and readline
-Meta keys), `false` makes every Alt a character modifier (even Alt+A types `a`); the next key takes
-it. The IDE's is Settings ▸ Terminals ▸ Option as Alt. libghostty reads its own option only in a
-macOS build, so termd makes `false` itself and a Linux daemon serving a Mac browser encodes the
-same bytes (DESIGN.md, "Option as Alt"). Unit tests: `keys::tests::
+`option_as_alt: true` makes Option Alt (Option+A is the Alt+A column: Emacs and readline
+Meta keys), `false` makes every Alt a character modifier (even Alt+A types `a`), per key event
+(`g3d key --option-as-alt`). libghostty reads its own option only in a macOS build, so termd makes
+`false` itself and a Linux daemon serving a Mac client encodes the same bytes (DESIGN.md, "Option as Alt"). Unit tests: `keys::tests::
 a_macos_option_character_is_its_text_and_alt_as_alt_is_alt` and the forced `true` / `false` ones.
 
 ## Testing without `/proc`
@@ -221,26 +215,13 @@ a_macos_option_character_is_its_text_and_alt_as_alt_is_alt` and the forced `true
   kernel's strings for dyld (`ptr_munge=`, `main_stack=`, `executable_file=`, …) right after the
   environment, with NUL padding between them only sometimes, so the reader ends the environment
   at the first all-lowercase name.
-- **The relay check reads a platform shell's environment from `g3d env`** on macOS (termd's own
-  account; `tests/env.rs` holds it to the kernel's), and argv and cwd from `ps` and `lsof`.
+- **A platform shell's environment comes from `g3d env`** on macOS (termd's own account;
+  `tests/env.rs` holds it to the kernel's), and argv and cwd from `ps` and `lsof`.
 - **Signal masks and fd limits** of another process can't be read on macOS: `ps -o sigmask` is
   always 0, and there is no limits file. `tests/env.rs`'s `probe` runs as the terminal's program
   and reports its own blocked and ignored signals and soft fd limit, on both platforms. It fails
   when the holder leaves the starter's ignored `SIGINT` in place (checked).
-- **The passwd entry** comes from `getpwuid` (Node's `os.userInfo()` in the relay check): macOS
-  has no `getent`.
-- **The browser checks run headed** on macOS (headless is a software renderer there), so a person's
-  pointer over the window reaches the page. One wall-e2e run read a drag under 1000 as a press and
-  release per step: moves with no button held, from the real cursor, came between Playwright's.
-  The re-run passed, and a bare page under the same drag sees only Playwright's moves.
-- **Select-all in a text field is ⌘A on macOS.** Ctrl+A moves the caret to the line's start, so
-  wall-e2e selects with `ControlOrMeta+A`.
-- **`wall-cells-check`'s wide-emoji case fails at 41.83 px lines** (passes at 17.37). The emoji is
-  whole, but it is drawn smaller than its two cells: the emoji tile draws at `0.82 × cellPx`
-  (`EmojiRasterWorker`). Apple Color Emoji's 😀 has about 1 em of ink (measured), so the face fills
-  about 82% of its tile and leaves most of the second cell to the fill, which is what the case's
-  median reads. Noto Color Emoji, which Linux uses, isn't installed here, so this wasn't checked
-  against it. Not a termd seam: fitting the tile to the measured ink would be the renderer's fix.
+- **The passwd entry** comes from `getpwuid`: macOS has no `getent`.
 
 ## A daemon an unwritable log can't stop
 
@@ -313,6 +294,5 @@ and logs again, and the first one's `exit(1)` ends both. Harmless.
 - What a Terminal.app started from the Dock hands its shells: the one here was evidently started
   from an agent's shell (above), and scripting a fresh one needs Automation consent. `SHELL_SESSION_ID`
   was empty in its window, so its scrub is proven by the tests' stand-in only.
-- Shift+Enter into Claude Code itself: the Kitty-mode stand-in prints the bytes instead
-  (wall-e2e and `termd-relay-check` do the same).
+- Shift+Enter into Claude Code itself: the Kitty-mode stand-in prints the bytes instead.
 - darwin-amd64.

@@ -3,11 +3,11 @@
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
 Clients connect over a Unix socket to create terminals, type into them and watch them.
-The glyph3d relay is one client, `g3d attach` is another, and anything you write from
-this page is a third. This page is the whole contract. If the daemon and this page
+`g3d attach` is one client, a program built on the `g3d` crates is another, and anything you
+write from this page is a third. This page is the whole contract. If the daemon and this page
 disagree, the daemon has a bug.
 
-The protocol is public and versioned. Nothing in it is specific to glyph3d.
+The protocol is public and versioned. Nothing in it is specific to any one client.
 
 Version 1.1 is the first release. What is marked **(1.1)** is new in it: the restarts
 (`WELCOME.instance`, `generation` and `holder`, `ERROR` `restart` and `brain_failed`, the `busy`
@@ -54,7 +54,7 @@ announces `proto` `[1, 6]`.
 
 The daemon listens on a Unix stream socket (`SOCK_STREAM`). A **namespace** is an
 independent daemon with its own terminals (`default` unless you pick another; tests and
-second relays use their own). A namespace's socket is `termd-<namespace>.sock` in the
+clients that must not share one use their own). A namespace's socket is `termd-<namespace>.sock` in the
 first of these directories that applies:
 
 1. `$G3D_TERMD_DIR`, when set and not empty;
@@ -99,14 +99,13 @@ offset  size  field
 12      len-8 payload
 ```
 
-This is the grammar of glyph3d's transport streams (`u32 len · u8 type · u8 flags ·
-u16 reserved · u32 streamId · payload`). The type numbers below belong to this socket
-only.
+In short: `u32 len · u8 type · u8 flags · u16 reserved · u32 streamId · payload`. The type
+numbers below belong to this socket only.
 
 - `len` is at least 8. The largest payload is 16 MiB (16,777,216 bytes) unless
   `WELCOME.max_frame` says otherwise. A larger frame is a protocol error: the daemon answers
   `ERROR too_large` and closes the connection, every subscription on it with it. So a client
-  measures a request before it sends one and refuses it itself (`g3d` and the relay say
+  measures a request before it sends one and refuses it itself (`g3d` says
   `too_large`, naming `max_frame`): a control character is six bytes as JSON. A paste larger
   than a frame streams in chunks ([`paste`](#paste-12), `more`), each well under it.
 - The header is 12 bytes, so a payload starts 4-byte aligned in a buffer that starts
@@ -273,7 +272,7 @@ Starts a program on a new PTY.
 | `cols`, `rows` | required | initial size, 1 to 4096 each |
 | `cwd` | the user's home directory (`/` if it doesn't exist, as `login(1)` does) | an absolute path to an existing directory the user can search; anything else is `bad_request`, naming why. It is used as given (`PWD` keeps a symlink's name), except that a path with a `.` or `..` component, which POSIX forbids in `PWD`, becomes the directory's real path (in `PWD` and the reply's `cwd`) |
 | `env` | `{}` | added to the environment (below); a `null` value removes a variable |
-| `env_base` | absent | (1.1) the caller's own environment, `{"NAME": "value", …}`, which the program's starts from (below). A client run from a shell sends its whole environment here, as a multiplexer's new session starts from the shell that asked; one with no shell of its own (a display, a relay, an agent) sends none and the program gets the desktop session's. `{}` is a caller with an empty environment: the program starts from the fill alone |
+| `env_base` | absent | (1.1) the caller's own environment, `{"NAME": "value", …}`, which the program's starts from (below). A client run from a shell sends its whole environment here, as a multiplexer's new session starts from the shell that asked; one with no shell of its own (a GUI viewer, a service, an agent) sends none and the program gets the desktop session's. `{}` is a caller with an empty environment: the program starts from the fill alone |
 | `if_exists` | `"error"` | `"adopt"` returns the live terminal with this id instead of failing |
 | `scrollback_bytes` | daemon default (10,000,000) | primary-screen history cap, in bytes of the emulator's memory (not of output: 10,000,000 holds roughly 14,000 rows of 80 columns, whatever their text); the daemon clamps it to its own maximum |
 | `colors` | daemon defaults | the default foreground, background and cursor colours termd reports when the program asks (OSC 10/11/12). Set them to what your renderer draws |
@@ -437,8 +436,8 @@ Roles:
 Ownership can also be **vacant**: when the owner unsubscribes or its connection closes,
 the terminal has no owner. Nothing else changes: the size stays what the owner last set,
 no subscriber is sent anything, and nobody can `resize` until someone becomes the owner
-with `take` or by subscribing as `own`. `list` shows `subscribers.own` = 0. (The glyph3d
-relay reads a vacant, live terminal as one whose display adapter died and re-adopts it.)
+with `take` or by subscribing as `own`. `list` shows `subscribers.own` = 0. (A client may read a vacant, live
+terminal as one whose owner went away, and take it back.)
 
 Reply, then frames, in this order:
 
@@ -657,7 +656,7 @@ buffer is full. Errors are replies (`not_subscribed`, `read_only`, `no_terminal`
 Feature `paste`. Text pasted into the terminal, framed as a terminal frames a paste: inside
 `ESC [ 200 ~` … `ESC [ 201 ~` when the program asked for bracketed paste (mode 2004), else with
 each line break sent as `\r`, the Enter key (a `\r\n` is one `\r`, as WezTerm's
-`canonicalize_pasted_newlines` and the wall's own paste made it: clipboard text from Windows runs
+`canonicalize_pasted_newlines` makes it: clipboard text from Windows runs
 one line per line, not an empty one between). Either way the control characters xterm strips from
 pasted text become spaces: NUL, BS, ENQ, EOT, ESC, DEL, and the ones a tty acts on (Ctrl+C, \, U,
 Z, Q, S, W, V, R, O). So a paste never carries its own escape sequences, and can't end its bracket
@@ -869,7 +868,7 @@ Unix epoch milliseconds, sizes are bytes):
     "scrollback_rows": 1567, "memory": {"resident": 1986560, "compressed": 0},
     "restored": "snapshot", "processes": 3,
     "subscribers": [
-      {"conn": 12, "client": "glyph3d-cli/0.2.0", "pid": 5011, "role": "own", "mode": "raw",
+      {"conn": 12, "client": "example-client/1.0", "pid": 5011, "role": "own", "mode": "raw",
        "flow": "block", "queued": 0, "lagging": false, "lags": 0, "view": 0}]}],
  "errors": [
    {"code": "brain_crash", "message": "brain exited on SIGSEGV; 3 screens restored from snapshots, 512 bytes unseen",
@@ -1060,7 +1059,7 @@ Clients must ignore events they don't know.
 
 The title, alternate screen and mouse modes also travel inside the raw bytes. A raw
 client that runs an emulator can read them from there. The events serve clients that
-don't (a relay listing terminals, a status line).
+don't (a client listing terminals, a status line).
 
 ## Terminal queries are termd's to answer
 
@@ -1113,7 +1112,7 @@ The queues are per subscription; the socket is per connection. Frames of every s
 one connection are written in the order they were queued, so a connection that is slow to read
 delays all of its terminals together, and several blocked floods on it (each may hold its 1 MiB)
 go out ahead of a quiet terminal's next frame. A client that wants its terminals independent of
-each other gives each its own connection (the glyph3d relay's adapters do), and an owner that
+each other gives each its own connection (`g3d attach` and `watch` each have one), and an owner that
 would rather drop than be held back subscribes `flow: "lossy"`: owning the size doesn't require
 `block`.
 
@@ -1126,7 +1125,7 @@ the socket does not. A client that wants to ride a restart:
 
 1. **When to reconnect.** On `ERROR` `restart`: at once, after a random delay of up to 100 ms. On a
    connection that just closed: with backoff, 100 ms doubling to 2 s, for as long as you are
-   willing to wait (the glyph3d relay waits 30 s).
+   willing to wait (`g3d` waits 30 s, `--reconnect-window`).
 2. **What `connect` says.** While the holder lives, `connect` succeeds even before a brain is
    accepting; `HELLO` is answered when one is. `ENOENT` or `ECONNREFUSED` means no holder: the
    namespace and every terminal in it are gone; so is `ECONNRESET` on a connection that raced in

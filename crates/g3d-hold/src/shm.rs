@@ -101,19 +101,25 @@ pub fn create_from(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
 /// `MAP_SHARED` mapping of a write-sealed memfd with `EPERM`, read-only included, and a sealed blob
 /// is what this reads (on a 4.19 kernel every handoff blob was unreadable, so `g3d upgrade` refused
 /// and a restarted brain came up blank). A sealed object never changes, so a private mapping sees
-/// the same bytes, on every kernel.
+/// the same bytes, on every kernel. Linux only: macOS objects come from `shm_open`, carry no
+/// seals, and XNU's POSIX shm is not known to take `MAP_PRIVATE`, so macOS keeps [`map`].
 pub fn read(fd: &OwnedFd) -> io::Result<Vec<u8>> {
-    use std::os::fd::AsRawFd;
     let n = size(fd)?;
     if n == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: a fresh private read-only mapping of an fd we hold; the kernel validates the arguments.
-    let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0) };
-    if p == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    let p: *mut u8 = p.cast();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let p: *mut u8 = {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a fresh private read-only mapping of an fd we hold; the kernel validates the arguments.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), n, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0) };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        p.cast()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let p = map(fd, n, false)?;
     // SAFETY: `p` maps `n` readable bytes; copied out, then unmapped.
     let v = unsafe { std::slice::from_raw_parts(p, n).to_vec() };
     unsafe { unmap(p, n) };

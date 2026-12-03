@@ -2,7 +2,10 @@
 //! other frame kept in order for the caller.
 
 use g3d_wire::frame::{self, ty};
-use g3d_wire::{Frame, FrameDecoder, Hello, Op, ReplyErr, ReplyHead, Request, Welcome, WireError};
+use g3d_wire::{
+    Event, Frame, FrameDecoder, Hello, Op, ReplyErr, ReplyHead, Request, TermInfo, TerminalChange,
+    TerminalsFollowReply, Welcome, WireError,
+};
 use serde::de::DeserializeOwned;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -275,6 +278,68 @@ impl Client {
     /// Sends `INPUT` for `handle`.
     pub fn input(&mut self, handle: u32, bytes: &[u8]) -> io::Result<()> {
         self.sock.write_all(&frame::encode(ty::INPUT, handle, bytes))
+    }
+
+    /// (1.8) Follows the set of terminals (PROTOCOL.md "`terminals_follow`"): returns the set now;
+    /// from that moment every change comes as a [`SetEvent`], read with
+    /// [`next_set_event`](Self::next_set_event). Again after a [`SetEvent::Lagged`], for a fresh
+    /// set. A daemon without the feature `terminals_follow` (before 1.8) answers `unknown_op`.
+    pub fn terminals_follow(&mut self) -> Result<Vec<TermInfo>, ClientError> {
+        let set = self.request::<TerminalsFollowReply>(Op::TerminalsFollow)?.terminals;
+        // Changes an earlier follow sent before this reply are in the set already: told again
+        // after it, a `created` would read as a second terminal.
+        self.backlog.retain(|f| !matches!(SetEvent::from_frame(f), Ok(Some(_))));
+        Ok(set)
+    }
+
+    /// (1.8) Stops following the set. Events already on their way may still come.
+    pub fn terminals_unfollow(&mut self) -> Result<(), ClientError> {
+        self.request::<g3d_wire::Empty>(Op::TerminalsUnfollow).map(|_| ())
+    }
+
+    /// (1.8) The next change to the set, after [`terminals_follow`](Self::terminals_follow). Every
+    /// other frame is skipped: this is for a connection that only follows (a connection that also
+    /// subscribes reads its frames with [`next_frame`](Self::next_frame) and picks these out with
+    /// [`SetEvent::from_frame`]). After [`SetEvent::Leaving`] the daemon closes the connection; an
+    /// end without it (`ClientError::Io`, or `ClientError::Wire` with code `restart`) is a
+    /// restart: reconnect and follow again (PROTOCOL.md "Restarts").
+    pub fn next_set_event(&mut self) -> Result<SetEvent, ClientError> {
+        loop {
+            let f = self.next_frame()?;
+            if let Some(ev) = SetEvent::from_frame(&f)? {
+                return Ok(ev);
+            }
+        }
+    }
+}
+
+/// (1.8) What a `terminals_follow`er hears on stream 0 (PROTOCOL.md "`terminals_follow`").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetEvent {
+    /// A terminal was created, its program exited, or it closed.
+    Change(TerminalChange),
+    /// This follower fell behind past the daemon's bound: no more changes come until it follows
+    /// again, which answers a fresh set.
+    Lagged,
+    /// The namespace is leaving on purpose (`exit_reason`: `stop`, `sigterm`, `idle`, or a word a
+    /// later daemon adds); every terminal is closed and the connection closes next.
+    Leaving { exit_reason: Option<String> },
+}
+
+impl SetEvent {
+    /// The event `f` carries, if it is one of these; `None` for every other frame.
+    pub fn from_frame(f: &Frame) -> Result<Option<SetEvent>, ClientError> {
+        if f.ty != ty::EVENT || f.stream != 0 {
+            return Ok(None);
+        }
+        let ev: Event = serde_json::from_slice(&f.payload).map_err(|e| ClientError::Protocol(format!("EVENT: {e}")))?;
+        Ok(match ev {
+            Event::Terminal(TerminalChange::Unknown) => None,
+            Event::Terminal(c) => Some(SetEvent::Change(c)),
+            Event::TerminalsLagged => Some(SetEvent::Lagged),
+            Event::Namespace { exit_reason, .. } => Some(SetEvent::Leaving { exit_reason }),
+            _ => None,
+        })
     }
 }
 

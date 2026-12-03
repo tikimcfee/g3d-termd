@@ -11,6 +11,7 @@
 mod blob;
 mod env;
 mod fds;
+mod feed;
 mod hold;
 mod keys;
 mod mouse;
@@ -175,6 +176,10 @@ pub struct Args {
     /// The status document keeps this many of the latest closes (what each signal reached).
     #[arg(long, default_value_t = 16)]
     pub status_closes: usize,
+    /// A terminals follower whose terminal events not yet written would pass this many bytes is
+    /// told `terminals_lagged` and hears no more until it follows again.
+    #[arg(long, default_value_t = 1 << 20)]
+    pub terminals_follow_queue: usize,
     /// Internal: run as the brain on this hold-link fd.
     #[arg(long, hide = true)]
     brain: bool,

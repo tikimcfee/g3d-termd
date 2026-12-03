@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 7];
+pub const PROTO: [u32; 2] = [1, 8];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
-/// (1.7).
-pub const DAEMON_FEATURES: [&str; 12] = [
+/// (1.7), `terminals_follow` (1.8).
+pub const DAEMON_FEATURES: [&str; 13] = [
     "raw",
     "view",
     "capture",
@@ -25,6 +25,7 @@ pub const DAEMON_FEATURES: [&str; 12] = [
     "mouse",
     "paste_stream",
     "capture_grid",
+    "terminals_follow",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -187,10 +188,15 @@ pub enum Op {
     Paste(Paste),
     /// (1.4) A pointer event, encoded by termd against the terminal's live mouse modes.
     Mouse(Mouse),
+    /// (1.8) Follow the set of terminals: the set now, then a `terminal` event as each is created,
+    /// exits and closes.
+    TerminalsFollow,
+    /// (1.8) Stop following it.
+    TerminalsUnfollow,
 }
 
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
-pub const KNOWN_OPS: [&str; 20] = [
+pub const KNOWN_OPS: [&str; 22] = [
     "create",
     "list",
     "kill",
@@ -211,6 +217,8 @@ pub const KNOWN_OPS: [&str; 20] = [
     "key",
     "paste",
     "mouse",
+    "terminals_follow",
+    "terminals_unfollow",
 ];
 
 /// (1.2) `key`: one key event, with W3C `KeyboardEvent` semantics (PROTOCOL.md, "`key`").
@@ -1072,6 +1080,14 @@ pub struct ListReply {
     pub terminals: Vec<TermInfo>,
 }
 
+/// (1.8) The `terminals_follow` reply: the set of terminals at the moment the events begin. Each
+/// entry is a `list` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalsFollowReply {
+    pub terminals: Vec<TermInfo>,
+}
+
+/// A `list` entry, and (1.8) a `terminals_follow` snapshot's and a `created` event's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermInfo {
     pub id: String,
@@ -1303,6 +1319,41 @@ pub enum Event {
     },
     /// (1.1) On stream 0, to a `status_follow`er: the status document.
     Status(Box<Status>),
+    /// (1.8) On stream 0, to a `terminals_follow`er: a terminal was created, its program exited,
+    /// or it closed (`change`).
+    Terminal(TerminalChange),
+    /// (1.8) On stream 0: this `terminals_follow`er fell behind past the daemon's bound. No more
+    /// `terminal` events reach it until it sends `terminals_follow` again.
+    TerminalsLagged,
+    /// (1.8) On stream 0, to a `terminals_follow`er: the namespace is leaving (`exiting` is always
+    /// true; `exit_reason` is one of `exit_reason`'s words). The connection closes after it.
+    Namespace {
+        exiting: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_reason: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// (1.8) What a `terminal` event says happened, in its `change` field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum TerminalChange {
+    /// A terminal is there: its `list` entry, as it stood when it started.
+    Created(TermInfo),
+    /// Its program exited: `code` or `signal` as in the `exit` event, `seq` the end of its output.
+    Exited {
+        id: String,
+        handle: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
+        seq: u64,
+    },
+    /// The terminal is gone and its handle dead: the last event for it.
+    Closed { id: String, handle: u32 },
     #[serde(other)]
     Unknown,
 }

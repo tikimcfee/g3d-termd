@@ -9,4 +9,4 @@ pub mod paths;
 pub mod render;
 pub mod start;
 
-pub use client::{Client, ClientError};
+pub use client::{Client, ClientError, SetEvent};

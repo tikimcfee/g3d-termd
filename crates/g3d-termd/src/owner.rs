@@ -3,6 +3,7 @@
 
 use crate::blob;
 use crate::env;
+use crate::feed::Feed;
 use crate::hold::{Exit, Held, Hold, Marks};
 use crate::keys::{self, Keyboard};
 use crate::mouse::{self, Mouse};
@@ -95,6 +96,9 @@ pub struct Config {
     pub paste_timeout: Duration,
     /// What each terminal's program is started as (env.rs).
     pub env: Arc<env::Policy>,
+    /// (1.8) A `terminals_follow`er whose unwritten terminal events would pass this many bytes is
+    /// lagged (`--terminals-follow-queue`).
+    pub terminals_follow_queue: usize,
 }
 
 /// Every live terminal, by id and by handle.
@@ -109,6 +113,8 @@ pub struct Registry {
     pub upgrading: AtomicBool,
     /// The status document's recent errors.
     pub errors: Arc<Errors>,
+    /// (1.8) The set of terminals as `terminals_follow`ers are told it.
+    pub feed: Feed,
 }
 
 struct RegInner {
@@ -120,6 +126,7 @@ impl Registry {
     pub fn new(cfg: Config, hold: Arc<Hold>, marks: Arc<Marks>, errors: Arc<Errors>) -> Arc<Self> {
         Arc::new(Registry {
             errors,
+            feed: Feed::new(cfg.terminals_follow_queue),
             inner: Mutex::new(RegInner { by_id: HashMap::new(), by_handle: HashMap::new() }),
             cfg,
             hold,
@@ -837,6 +844,9 @@ fn owner_thread(
             return;
         }
     };
+    // The terminal serves from here: followers of the set hear of it before anything else about it
+    // (and a connection that created it, before its `create` reply).
+    reg.feed.created(&tref);
     if wait_go {
         let _ = started.send(Ok((restored, unseen)));
         reg.wait_go();
@@ -2364,10 +2374,13 @@ impl Owner {
                 let _ = d.send(false);
             }
         }
+        self.reg.feed.exited(&self.tref, code, signal.clone(), self.seq);
         self.event_all(true, &Event::Exit { code, signal, seq: self.seq });
         self.event_all(true, &Event::Closed);
         self.subs.clear();
         self.reg.remove(&self.tref);
+        // After it has left the registry: a follower that hears `closed` and lists finds it gone.
+        self.reg.feed.closed(&self.tref);
         self.reg.hold.send(&json!({"m": "release", "handle": self.tref.handle}), &[]);
         for (out, req) in self.kill_replies.drain(..) {
             reply_ok(&out, req, &Empty {});

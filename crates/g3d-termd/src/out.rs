@@ -77,17 +77,30 @@ pub struct SubShared {
     pub lagging: AtomicBool,
     /// Resyncs so far (the status document's `lags`).
     pub lags: AtomicU64,
-    pub wake: Arc<Wake>,
+    /// The owner thread to wake when it may read again or resync; `None` for a queue that is only
+    /// counted (a `terminals_follow`er's: no thread waits on it).
+    pub wake: Option<Arc<Wake>>,
 }
 
 impl SubShared {
     pub fn new(wake: Arc<Wake>) -> Self {
+        Self { wake: Some(wake), ..Self::counted() }
+    }
+
+    /// A queue that is only counted: nothing pauses on it or resyncs from it.
+    pub fn counted() -> Self {
         Self {
             queued: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             lags: AtomicU64::new(0),
-            wake,
+            wake: None,
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.wake {
+            w.wake();
         }
     }
 
@@ -108,10 +121,10 @@ impl SubShared {
     fn written(&self, n: usize) {
         let left = self.queued.fetch_sub(n, SeqCst) - n;
         if left < BLOCK_LOW.load(SeqCst) && self.paused.swap(false, SeqCst) {
-            self.wake.wake();
+            self.wake();
         }
         if left == 0 && self.lagging.load(SeqCst) {
-            self.wake.wake();
+            self.wake();
         }
     }
 }

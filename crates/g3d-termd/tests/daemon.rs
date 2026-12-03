@@ -55,10 +55,11 @@ fn handshake_refuses_another_major() {
             "option_as_alt",
             "mouse",
             "paste_stream",
-            "capture_grid"
+            "capture_grid",
+            "terminals_follow"
         ]
     );
-    assert_eq!(c.welcome.proto, [1, 7]);
+    assert_eq!(c.welcome.proto, [1, 8]);
     // 1.1: the namespace's identity, the brain's generation, the holder.
     assert_eq!(c.welcome.instance.as_ref().map(String::len), Some(16));
     assert_eq!(c.welcome.generation, Some(1));

@@ -1,4 +1,4 @@
-# The termd wire, version 1.7
+# The termd wire, version 1.8
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -22,8 +22,10 @@ trees (what a `kill` ends and the status document reports), and `upgrade`'s `hol
 marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
 why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
 `no_descriptors`, the `too_many` code). What is marked **(1.7)** is new in 1.7: `capture`'s
-`"grid"` format, the cells as data (the feature `capture_grid`). The daemon speaks all of 1.7
-and announces `proto` `[1, 7]`.
+`"grid"` format, the cells as data (the feature `capture_grid`). What is marked **(1.8)** is new
+in 1.8: the set of terminals followed as events (`terminals_follow`, `terminals_unfollow`, the
+`terminal`, `terminals_lagged` and `namespace` events, the feature `terminals_follow`). The daemon
+speaks all of 1.8 and announces `proto` `[1, 8]`.
 
 ## At a glance
 
@@ -50,6 +52,9 @@ and announces `proto` `[1, 7]`.
   reconnect ([Restarts](#restarts-11)). (1.1)
 - One request follows the daemon's whole state as a document pushed on change
   ([`status_follow`](#status_follow-status_unfollow-11)). (1.1)
+- One request follows the set of terminals: the set, then an event as each terminal is created,
+  exits and closes, with no interval ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)).
+  (1.8)
 
 ## Transport
 
@@ -74,7 +79,8 @@ explicit socket path instead (`g3d-termd --socket <path>`); it then has no names
 If nothing listens there, a client that wants a daemon starts one:
 `g3d-termd --ns <namespace> --daemon` (or `--socket <path> --daemon`) detaches into the
 background and serves until it has had no terminals, no leftovers (what ended terminals left
-running) and no connections (other than status followers) for 5 minutes. Then
+running) and no connections (other than followers of the status document or (1.8) of the set of
+terminals) for 5 minutes. Then
 retry the connection for a few seconds. (1.1) The process that listens is the namespace's
 holder, which keeps the terminals alive across restarts of the daemon's engine; see
 [Restarts](#restarts-11). Starting a second daemon on a socket that already
@@ -184,10 +190,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 7], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 8], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -201,7 +207,8 @@ The daemon replies `WELCOME`:
 - `features`: what this daemon supports beyond the 1.0 core. A client checks a feature
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
-  `paste_stream` (1.5), `capture_grid` (1.7), `cells` (packed cells, reserved).
+  `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `cells` (packed cells,
+  reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -394,7 +401,8 @@ kept no record answers an empty `env`. An unknown id is `no_terminal`.
 
 `argv` is what runs, as `create` answered it (the resolved path first). `created_at` is Unix epoch
 milliseconds. `title` is the last OSC 0/2 title. Only live
-terminals are listed: a terminal leaves the list when its program exits.
+terminals are listed: a terminal leaves the list when its program exits. (1.8) To learn when the
+list changes without asking again, follow it ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)).
 
 ### `kill`
 
@@ -896,8 +904,8 @@ stopped is not a change until it reaches zero (one burst of output costs a docum
 one per interval for 5 s). With nothing changing, a keepalive arrives every 30 s with
 fresh gauges. A status event is dropped, not queued, when the connection is behind on its earlier
 ones: the next one replaces it. `status_follow` again changes the interval; `status_unfollow`
-stops them; closing the connection does too. A connection that only follows status (and pings)
-doesn't keep an empty daemon alive ([Transport](#transport)): when the namespace leaves (idle
+stops them; closing the connection does too. A connection that only follows status (and pings,
+and (1.8) follows the set of terminals) doesn't keep an empty daemon alive ([Transport](#transport)): when the namespace leaves (idle
 exit, `stop`, the holder's `SIGTERM`), each follower gets a last document with `daemon.exiting:
 true`, (1.6) `daemon.exit_reason` saying which of the three it was, and no terminals, then the
 connection closes. That document is a follower's notice: it gets no `ERROR` `exiting` ([A
@@ -909,7 +917,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 7],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 8],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -995,6 +1003,86 @@ nothing depends on reading them.
 
 Like every payload, the document only grows: a client renders the fields it knows and ignores
 the rest.
+
+### `terminals_follow`, `terminals_unfollow` (1.8)
+
+Feature `terminals_follow`. The set of terminals, then an event each time it changes: a terminal
+is created, its program exits, it closes. Nothing is sent on an interval: a namespace where nothing
+is created or ends sends a follower nothing. A client that would otherwise ask `list` again and
+again (or read the status document for the same thing) follows this instead.
+
+```json
+{"req": 20, "op": "terminals_follow"}
+{"req": 21, "op": "terminals_unfollow"}
+```
+
+`terminals_follow` replies the terminals there now, each a [`list`](#list) entry:
+
+```json
+{"req": 20, "ok": true, "terminals": [
+  {"id": "t1", "handle": 7, "pid": 41234, "argv": ["/usr/bin/bash", "-l"], "cwd": "/some/dir",
+   "cols": 80, "rows": 24, "title": "$HOME/src", "alt": false, "seq": 18211,
+   "created_at": 1794480000123, "subscribers": {"own": 1, "attach": 0, "watch": 2}}]}
+```
+
+Then each change is an `EVENT` on stream 0 (one per line here):
+
+```json
+{"ev": "terminal", "change": "created", "id": "t2", "handle": 8, "pid": 41301, "argv": ["/usr/bin/bash", "-l"], "cwd": "/some/dir", "cols": 80, "rows": 24, "title": "", "alt": false, "seq": 0, "created_at": 1794480061000, "subscribers": {"own": 0, "attach": 0, "watch": 0}}
+{"ev": "terminal", "change": "exited", "id": "t2", "handle": 8, "code": 0, "seq": 412}
+{"ev": "terminal", "change": "closed", "id": "t2", "handle": 8}
+{"ev": "terminals_lagged"}
+{"ev": "namespace", "exiting": true, "exit_reason": "stop"}
+```
+
+- **`created`**: the terminal's `list` entry as it stood when it began serving (a new one's `seq`
+  is 0 and its `title` empty; `subscribers` is all zeros, as `create` doesn't subscribe). It comes
+  before any other event about that terminal, and to a connection that follows and creates it,
+  before its `create` reply. A `create` that fails announces nothing.
+- **`exited`**: its program exited. `code` or `signal` and `seq` as in the [`exit`](#events)
+  event: only the one that applies, neither when termd couldn't learn the status (a terminal that
+  failed inside termd, `panic`); `seq` is the end of its output.
+- **`closed`**: the terminal is gone and its handle dead; always its last event. By the time it is
+  sent, `list` no longer has the terminal.
+- In this daemon a terminal closes when its program exits (what the program left running is a
+  leftover in the status document, not a terminal), so every close is `exited` then `closed` at
+  once: a program that ended by itself, a `kill`, a `stop`, a panic. A client keys a terminal's end
+  on `closed`, not on `exited`: a later minor may keep a terminal open after its program exits.
+- `change` is a closed list in 1.8; a client ignores one it doesn't know, as it ignores unknown
+  events.
+
+**The set and the events meet exactly.** The set in the reply and the events after it have no
+gap and no overlap: a terminal created or closed while `terminals_follow` runs is either in the set
+or told after the reply, never both and never neither. Every follower hears changes in the order
+they happened in termd, so two followers agree. `terminals_follow` again answers a fresh set and
+the events go on from it (changes sent before its reply are already in that set); a client that
+lost track of the set asks so.
+
+**Nothing is dropped or merged** (unlike the status document): changes are rare and small. A
+follower whose terminal events not yet written to it would pass a bound, 1 MiB by default
+(`g3d-termd --terminals-follow-queue`; thousands of events), gets `{"ev": "terminals_lagged"}`
+instead and no `terminal` event after it, until it sends `terminals_follow` again for a fresh set.
+Only a follower that stops reading meets it, or one whose connection is stuck behind a flood of
+another subscription's output, which goes first ([Flow control](#flow-control)): follow the set on
+a connection of its own. `terminals_unfollow` replies `{"req": 21, "ok": true}` and stops the events
+(one already on its way may come before the reply); closing the connection stops them too.
+
+**The namespace's end.** A connection that only follows (the set, the status document) and pings
+doesn't keep an empty daemon alive ([Transport](#transport)). When the namespace leaves (idle exit,
+`stop`, the holder's `SIGTERM`), its terminals end first, so a follower hears `exited` and `closed`
+for each as it ends (and `closed` for any still in its set after that), then `{"ev": "namespace",
+"exiting": true, "exit_reason": "…"}` with the reason's word ([A namespace that
+leaves](#a-namespace-that-leaves-16)), then the connection closes. That event is its notice: it
+gets no `ERROR` `exiting`. A connection that follows the status document too gets the `namespace`
+event, then its last document. A lagged follower gets the `namespace` event but no `closed`.
+
+**Restarts.** Connections don't survive a restart of the daemon's engine, a crash or an upgrade
+([Restarts](#restarts-11)), so neither does following; the terminals do. A follower reconnects as
+the restart rules say and, with the same `WELCOME.instance`, follows again: the set it answers is
+the truth. A terminal it knew that is not in it closed while it was away (nothing replays that
+`closed`); one it didn't know was created meanwhile. A terminal's handle survives restarts, so one
+it knew that is still there has the same handle. A different `instance` is a new namespace: every
+terminal it knew is gone.
 
 ### `upgrade` (1.1)
 
@@ -1093,7 +1181,8 @@ old one. Ask for another `repaint` then if that matters.
 
 `EVENT` frames carry `{"ev": "<name>", ...}` with `stream` = the handle. Events reach
 every subscriber of the terminal, including `mode: "none"`, in order with its
-`OUTPUT`. (1.1) An event on stream 0 belongs to the connection, not a terminal (`status`).
+`OUTPUT`. (1.1) An event on stream 0 belongs to the connection, not a terminal (`status`; (1.8)
+`terminal`, `terminals_lagged`, `namespace`).
 
 | `ev` | fields | when |
 |---|---|---|
@@ -1109,6 +1198,9 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `error` | `code`, `message` | something with no reply went wrong: an `INPUT` refused (`not_subscribed`, `read_only`, `no_terminal`, or `input_full` when the program's input buffer is full), or the terminal failed inside termd (`panic`; `exit` and `closed` follow) |
 | `status` | the status document | (1.1) on stream 0, to a connection that asked with `status_follow` |
 | `upgrade_failed` | `message` | (1.1) on stream 0, to the connection that asked for an `upgrade` that did not happen |
+| `terminal` | `change` (`created`, `exited`, `closed`), `id`, `handle`; with `created` the rest of the `list` entry, with `exited` `code` or `signal` and `seq` | (1.8) on stream 0, to a connection that asked with `terminals_follow`: a terminal was created, its program exited, it closed ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)) |
+| `terminals_lagged` | | (1.8) on stream 0: this `terminals_follow`er fell behind past the bound; no `terminal` events follow until it follows again |
+| `namespace` | `exiting` (true), `exit_reason` | (1.8) on stream 0, to a `terminals_follow`er: the namespace is leaving; the connection closes after it ([A namespace that leaves](#a-namespace-that-leaves-16)) |
 
 The `error` event's codes are the request codes above (`input_full`: the program hasn't read
 its earlier input and the daemon's input buffer for it is full, so this `INPUT` was dropped
@@ -1233,17 +1325,21 @@ connection is told and closed:
 
 - a connection that follows the status document gets its last document, `daemon.exiting: true`
   with `daemon.exit_reason` ([`status_follow`](#status_follow-status_unfollow-11));
+- (1.8) a connection that follows the set of terminals gets `closed` for any terminal still in its
+  set, then `{"ev": "namespace", "exiting": true, "exit_reason": "…"}`
+  ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)); one that follows both gets that
+  event, then its last document;
 - every other connection gets `ERROR` `{"code": "exiting", "message": "…"}`, after everything
   already on its way to it. The message names the same reason in parentheses: `the namespace is
   leaving (stop): …`.
 
-The reason is one of three words, the same in both places:
+The reason is one of three words, the same in every place:
 
 | `exit_reason` | the namespace left because |
 |---|---|
 | `"stop"` | a client asked ([`stop`](#stop)) |
 | `"sigterm"` | its holder was sent `SIGTERM` |
-| `"idle"` | the idle rule: no terminals, no leftovers and no connections but status followers for the idle time ([Transport](#transport)) |
+| `"idle"` | the idle rule: no terminals, no leftovers and no connections but followers (of the status document, (1.8) of the set of terminals) for the idle time ([Transport](#transport)) |
 
 A client matches the word and treats one it doesn't know as "left on purpose": a later minor may
 add a reason.
@@ -1456,6 +1552,12 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.8**: the set of terminals followed as events: `terminals_follow` (the set, then a `terminal`
+  event as each terminal is created, its program exits, it closes; nothing on an interval) and
+  `terminals_unfollow`, the feature `terminals_follow`, the events `terminal`, `terminals_lagged`
+  (a follower past the bound, 1 MiB by default) and `namespace` (a follower's notice that the
+  namespace leaves, in place of `ERROR` `exiting`). A connection that only follows the set doesn't
+  keep an empty namespace alive. Additive: a 1.7 client never asks for it and is served as before.
 - **1.7**: `capture`'s `"grid"` format and the feature `capture_grid`: the cells as data, rows
   of style runs with their colours unresolved, the soft wraps and the cursor, and no control
   sequences, for a reader that draws the screen itself (`"vt"` is a replay program for a

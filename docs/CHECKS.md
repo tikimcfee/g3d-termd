@@ -119,6 +119,18 @@ temporary directory.
   sampled numbers); `saved_seq` staying at the screen the
   holder keeps while a test hook leaves the holder no descriptor for a newer one, an `unsaved`
   error naming the terminal, and a crash then losing exactly `seq − saved_seq`);
+  the set of terminals followed (`tests/terminals_follow.rs`, and PROTOCOL.md's examples parsed
+  field for field in `g3d-wire`: the set is `list`'s, then `created` with the entry, before the
+  creator's own `create` reply, and nothing for a failed create; `exited` (code, signal) then
+  `closed` for a program that exits and for `kill`, `closed` after the terminal has left `list`;
+  `terminals_unfollow` and following again; `stop` and the holder's `SIGTERM` as every terminal
+  closed, then the `namespace` event with its reason, then the end, no `ERROR`, and a connection
+  that follows the status document too getting the event before its last document; a follower
+  only doesn't hold an idle daemon and hears it leave; a follower stuck behind a flood on its own
+  connection past `--terminals-follow-queue` hearing `terminals_lagged` and nothing more until it
+  follows again; creates in a tight loop, half of them exiting at once, while three followers join:
+  each knows each terminal once, nothing before it knows it, one `closed` each; after a crash and an
+  upgrade, following again on the new connection finds every terminal at its handle);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

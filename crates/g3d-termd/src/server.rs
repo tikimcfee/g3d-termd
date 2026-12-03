@@ -146,13 +146,20 @@ async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
     srv.hold.send(&json!({"m": "exit_namespace", "why": why}), &[]);
     let outs: Vec<(u64, Arc<ConnOut>)> = srv.outs.lock().unwrap().iter().map(|(id, o)| (*id, o.clone())).collect();
     for (id, o) in &outs {
-        if !srv.hub.follows(*id) {
+        if !srv.hub.follows(*id) && !srv.reg.feed.follows(*id) {
             // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
             o.frame(exiting(reason));
             o.close_after_drain();
         }
     }
+    // A follower of the terminal set hears it in a `namespace` event, a follower of the status
+    // document in its last document (both, for a connection that follows both), and neither gets
+    // the `ERROR`.
+    let set_followers = srv.reg.feed.farewell(reason);
     srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status(), reason);
+    for o in set_followers {
+        o.close_after_drain();
+    }
     // Gone once each has its last frame in its socket (it reads it after this process has left);
     // a peer that isn't reading doesn't keep the namespace past a second.
     let until = Instant::now() + Duration::from_secs(1);
@@ -252,6 +259,7 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
             input_max: args.input_buffer,
             paste_timeout: Duration::from_millis(args.paste_timeout_ms),
             env: env_policy.clone(),
+            terminals_follow_queue: args.terminals_follow_queue,
         },
         start.hold.clone(),
         start.marks.clone(),
@@ -687,9 +695,10 @@ struct Conn {
     subs: HashMap<u32, Arc<TermRef>>,
     /// The peer's pid, from its credentials.
     pid: Option<u32>,
-    /// Counted in `Server::passive`: it follows status and has done nothing but status and ping.
+    /// Counted in `Server::passive`: it follows status or the terminal set and has done nothing
+    /// but follow, unfollow, ask for status and ping.
     passive: bool,
-    /// It has asked for something other than status or ping.
+    /// It has asked for something other than those.
     active: bool,
     /// Per terminal, the last paste chunk sent on: answered once its bytes are in the input
     /// buffer. The next chunk waits for it, so at most one chunk per terminal waits in termd.
@@ -774,6 +783,7 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
     }
     srv.outs.lock().unwrap().remove(&c.id);
     srv.hub.conn_closed(c.id);
+    srv.reg.feed.unfollow(c.id);
     if c.passive {
         srv.passive.fetch_sub(1, SeqCst);
     }
@@ -908,12 +918,13 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             return Flow::Continue;
         }
     };
-    if !matches!(r.op, Op::Ping | Op::Status | Op::StatusFollow(_) | Op::StatusUnfollow) && !c.active {
+    let following =
+        matches!(r.op, Op::StatusFollow(_) | Op::StatusUnfollow | Op::TerminalsFollow | Op::TerminalsUnfollow);
+    if !following && !matches!(r.op, Op::Ping | Op::Status) && !c.active {
+        // Before the op runs, so an op that keeps the namespace counts from its start (the arms
+        // that answer early are all of this kind); a follow or unfollow counts after it.
         c.active = true;
-        if c.passive {
-            c.passive = false;
-            srv.passive.fetch_sub(1, SeqCst);
-        }
+        count_passive(srv, c);
     }
     match r.op {
         Op::Ping => reply_ok(&c.out, req, &Empty {}),
@@ -922,17 +933,14 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             let interval = srv.hub.clamp(f.interval_ms);
             reply_ok(&c.out, req, &StatusFollowReply { interval_ms: interval.as_millis() as u64 });
             srv.hub.follow(c.id, c.out.clone(), interval);
-            if !c.active && !c.passive {
-                c.passive = true;
-                srv.passive.fetch_add(1, SeqCst);
-            }
         }
         Op::StatusUnfollow => {
             srv.hub.unfollow(c.id);
-            if c.passive {
-                c.passive = false;
-                srv.passive.fetch_sub(1, SeqCst);
-            }
+            reply_ok(&c.out, req, &Empty {});
+        }
+        Op::TerminalsFollow => srv.reg.feed.follow(c.id, &c.out, req),
+        Op::TerminalsUnfollow => {
+            srv.reg.feed.unfollow(c.id);
             reply_ok(&c.out, req, &Empty {});
         }
         Op::List => {
@@ -1149,7 +1157,23 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             tokio::spawn(async move { upgrade(srv, u.binary, holder, out).await });
         }
     }
+    count_passive(srv, c);
     Flow::Continue
+}
+
+/// A connection that follows (the status document, the terminal set) and has asked for nothing
+/// else is passive: it doesn't keep an empty namespace alive. Brings `Server::passive` up to date
+/// with what `c` is now.
+fn count_passive(srv: &Server, c: &mut Conn) {
+    let passive = !c.active && (srv.hub.follows(c.id) || srv.reg.feed.follows(c.id));
+    if passive != c.passive {
+        c.passive = passive;
+        if passive {
+            srv.passive.fetch_add(1, SeqCst);
+        } else {
+            srv.passive.fetch_sub(1, SeqCst);
+        }
+    }
 }
 
 /// Sends every terminal's owner thread one op and waits for each answer.

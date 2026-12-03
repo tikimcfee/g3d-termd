@@ -373,10 +373,10 @@ new file.
 ## Status as built (2026-11-12)
 
 What the code has of [Status](#status), and where it departs from it. Protocol 1.1 is whole: the
-daemon announces `proto` `[1, 7]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
+daemon announces `proto` `[1, 8]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
 `key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size, 1.6
-`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves, 1.7 `capture`'s `"grid"`) and
-the feature `status`.
+`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves, 1.7 `capture`'s `"grid"`, 1.8
+[the set of terminals as events](#the-terminal-set-as-events-protocol-18)) and the feature `status`.
 
 **The daemon** (`crates/g3d-termd/src/status.rs`, the types in `g3d-wire`'s `Status`):
 
@@ -418,7 +418,8 @@ the feature `status`.
   config file are probed once at brain start, off the async threads, so the document names them
   before the first terminal.
 - Idle exit counts connections that do anything but `status`, `status_follow`,
-  `status_unfollow` and `ping`; a status-only follower is passive. Leaving (idle exit, `stop`,
+  `status_unfollow` and `ping` (and since 1.8 `terminals_follow` and `terminals_unfollow`); a
+  connection that follows and does nothing else is passive. Leaving (idle exit, `stop`,
   `SIGTERM`) first **stops accepting** (a connection made then waits in the backlog and sees the
   end, never a terminal created in a namespace about to go; `stop` did not do this before), then
   sends each follower a last document with `exiting: true` and no terminals and every other
@@ -1828,6 +1829,51 @@ differs from the running daemon's is worth showing, with `g3d upgrade` named; a 
 upgrades a daemon itself. `WELCOME.features` says which input ops (`key`, `paste`, `mouse`) the
 brain answering now has; a viewer whose typing needs one the brain lacks should say so rather than
 drop keys.
+
+## The terminal set as events (protocol 1.8)
+
+`terminals_follow` (PROTOCOL.md's section of that name) is for a client that must act when a
+terminal appears or goes, such as a supervisor publishing "this agent's terminal is gone", and
+would otherwise read `list` or the status document on a timer: polling by another name. It says
+only what changed in the set, when it changes, and nothing between.
+
+- **One lock** (`crates/g3d-termd/src/feed.rs`, `Feed`, in the `Registry`). It holds the set a
+  follower is told about (the terminals announced and not yet closed, a map of their `TermRef`s)
+  and every follower. A terminal joins the set and its `created` is queued to every follower under
+  it; it leaves and its `closed` is queued under it; a `terminals_follow` reads the set into its
+  reply and queues that reply, and registers the follower, under it. So the set and the events
+  meet with no gap or overlap, and every follower's queue gets the changes in one order. The set
+  is not the registry's: a terminal is in the registry from before its owner thread has an
+  emulator (its size is not known yet), and a start that fails leaves it again; it is announced
+  only once it serves.
+- **Who says it.** The terminal's owner thread: `created` once `Owner::new` has made the terminal
+  (before the `started` that answers `create`, so a creator that follows hears it before its
+  reply), `exited` and `closed` in `finish`, where its subscribers get `exit` and `closed` (and
+  `closed` after it has left the registry, so a follower that lists finds it gone). Every close
+  goes through `finish`, a panic's included, so each announced terminal gets exactly one `closed`;
+  one thread per terminal makes its own events ordered.
+- **No dropping, a bound.** Events go to a follower as `Keep` frames counted against a
+  `SubShared::counted()` (a queue count with no owner thread to wake), never dropped or merged.
+  One that would take its unwritten terminal events past `--terminals-follow-queue` (1 MiB; a
+  `created` is about 300 bytes) gets `terminals_lagged`, uncounted, and nothing more until it
+  follows again, which answers a fresh set: a bounded queue, and a client that can always get the
+  truth back. The count is the follower's own events, not the connection's queue: a connection
+  that also subscribes is held up by its floods ([One connection, several
+  terminals](#one-connection-several-terminals-no-fairness-between-them)), which a client avoids by
+  following on its own connection.
+- **Passive.** A connection that follows (the set, the status document), pings and asks for
+  `status`, and nothing else, doesn't keep an empty namespace (`count_passive` in `server.rs`,
+  after each request; before it, for an op that makes the connection active).
+- **Leaving.** The terminals end first (`kill_all`), so followers hear each `exited` and `closed`
+  as it happens; `end_namespace` then sends `closed` for anything still in the set (`Feed::farewell`)
+  and the `namespace` event with the reason, then the status followers' last document, then closes.
+  A follower of the set is told by that event, not `ERROR` `exiting`.
+- **Restarts.** Connections end at a restart (a crash takes them with the brain; an upgrade closes
+  them with `ERROR` `restart`), so following does too, and a follower follows again on its new
+  connection; the set the next brain answers is the truth. Handles are the holder's and survive, so
+  a client keys its terminals by handle (or id) across the restart. Keeping followers across a
+  restart would need the holder to keep connections and replay the closes the dead brain never
+  told; nothing needs that while a fresh set answers the same question.
 
 ## Keys and paste (protocol 1.2)
 

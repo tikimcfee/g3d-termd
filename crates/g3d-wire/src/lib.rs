@@ -212,6 +212,8 @@ mod tests {
             }),
             Op::Mouse(Mouse { handle: 3, button: MouseButton::WheelDown, col: 1.0, row: 2.0, ..Default::default() }),
             Op::Mouse(Mouse { handle: 3, button: MouseButton::Extra(9), ..Default::default() }),
+            Op::TerminalsFollow,
+            Op::TerminalsUnfollow,
         ];
         for op in ops {
             let r = Request { req: 9, op };
@@ -299,6 +301,16 @@ mod tests {
             Event::Exit { code: None, signal: Some("HUP".into()), seq: 11 },
             Event::Closed,
             Event::Error { code: code::READ_ONLY.into(), message: "m".into() },
+            Event::Terminal(TerminalChange::Exited {
+                id: "t".into(),
+                handle: 7,
+                code: None,
+                signal: Some("HUP".into()),
+                seq: 12,
+            }),
+            Event::Terminal(TerminalChange::Closed { id: "t".into(), handle: 7 }),
+            Event::TerminalsLagged,
+            Event::Namespace { exiting: true, exit_reason: Some(exit_reason::IDLE.into()) },
         ];
         for ev in evs {
             let s = serde_json::to_vec(&ev).unwrap();
@@ -329,6 +341,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ev, Event::Status(Box::new(doc)));
+    }
+
+    /// (1.8) PROTOCOL.md's `terminals_follow` reply is a `TerminalsFollowReply` and each of its
+    /// example events an `Event`, field for field.
+    #[test]
+    fn protocol_md_terminals_follow_examples_are_wire_types() {
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let block = |head: &str| {
+            let start = spec.find(&format!("```json\n{head}")).unwrap_or_else(|| panic!("no example {head}")) + 8;
+            &spec[start..start + spec[start..].find("\n```").unwrap()]
+        };
+        let example: serde_json::Value = serde_json::from_str(block(r#"{"req": 20, "ok": true, "terminals""#)).unwrap();
+        let body: TerminalsFollowReply = serde_json::from_value(example.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(ReplyOk { req: 20, ok: true, body: &body }).unwrap(),
+            example,
+            "a field in the example the type doesn't carry, or the reverse"
+        );
+        assert_eq!(body.terminals[0].id, "t1");
+
+        let lines: Vec<&str> = block(r#"{"ev": "terminal", "change": "created""#).lines().collect();
+        let evs: Vec<Event> = lines
+            .iter()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let ev: Event = serde_json::from_value(v.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
+                ev
+            })
+            .collect();
+        let Event::Terminal(TerminalChange::Created(t)) = &evs[0] else { panic!("{:?}", evs[0]) };
+        assert_eq!((t.id.as_str(), t.handle, t.seq), ("t2", 8, 0));
+        assert_eq!(
+            evs[1..],
+            [
+                Event::Terminal(TerminalChange::Exited {
+                    id: "t2".into(),
+                    handle: 8,
+                    code: Some(0),
+                    signal: None,
+                    seq: 412
+                }),
+                Event::Terminal(TerminalChange::Closed { id: "t2".into(), handle: 8 }),
+                Event::TerminalsLagged,
+                Event::Namespace { exiting: true, exit_reason: Some(exit_reason::STOP.into()) },
+            ]
+        );
+        // A change from a later minor is read as unknown, not refused.
+        let later: Event = serde_json::from_str(r#"{"ev":"terminal","change":"renamed","id":"t","handle":1}"#).unwrap();
+        assert_eq!(later, Event::Terminal(TerminalChange::Unknown));
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

@@ -201,6 +201,36 @@ pub struct TermRef {
 }
 
 impl TermRef {
+    /// A terminal with no owner thread behind it, for unit tests of what only reads its name and
+    /// its `list` entry.
+    #[cfg(test)]
+    pub fn for_test(id: &str, handle: u32) -> Arc<Self> {
+        let (tx, _) = mpsc::channel();
+        Arc::new(TermRef {
+            id: id.into(),
+            handle,
+            login: false,
+            env: Vec::new(),
+            tx,
+            wake: Arc::new(Wake::new().expect("wake fd")),
+            info: Mutex::new(TermInfo {
+                id: id.into(),
+                handle,
+                pid: 1,
+                argv: vec!["/bin/sh".into()],
+                cwd: "/".into(),
+                cols: 80,
+                rows: 24,
+                title: String::new(),
+                alt: false,
+                seq: 0,
+                created_at: 0,
+                subscribers: SubscriberCounts::default(),
+            }),
+            stats: TermStats::default(),
+        })
+    }
+
     /// Posts a command to the owner thread. Fails when the terminal is gone.
     pub fn send(&self, cmd: Cmd) -> Result<(), Cmd> {
         self.tx.send(cmd).map_err(|e| e.0)?;
@@ -2378,10 +2408,13 @@ impl Owner {
         self.event_all(true, &Event::Exit { code, signal, seq: self.seq });
         self.event_all(true, &Event::Closed);
         self.subs.clear();
-        self.reg.remove(&self.tref);
-        // After it has left the registry: a follower that hears `closed` and lists finds it gone.
-        self.reg.feed.closed(&self.tref);
+        // The holder lets go first: a `create` that reuses the id can come the moment the terminal
+        // leaves the registry, and its spawn, behind this on the link, must find the id free (it
+        // was refused `spawn_failed`, "exists", when the release came after).
         self.reg.hold.send(&json!({"m": "release", "handle": self.tref.handle}), &[]);
+        // It leaves the registry and the followed set as one step: a follower that hears `closed`
+        // and lists finds it gone, and a `create` reusing its id is announced after its `closed`.
+        self.reg.feed.closed(&self.tref, || self.reg.remove(&self.tref));
         for (out, req) in self.kill_replies.drain(..) {
             reply_ok(&out, req, &Empty {});
         }

@@ -287,8 +287,9 @@ impl Client {
     pub fn terminals_follow(&mut self) -> Result<Vec<TermInfo>, ClientError> {
         let set = self.request::<TerminalsFollowReply>(Op::TerminalsFollow)?.terminals;
         // Changes an earlier follow sent before this reply are in the set already: told again
-        // after it, a `created` would read as a second terminal.
-        self.backlog.retain(|f| !matches!(SetEvent::from_frame(f), Ok(Some(_))));
+        // after it, a `created` would read as a second terminal. The namespace's end stays: it is
+        // news whenever it came (a follow as the namespace leaves gets it after the reply anyway).
+        self.backlog.retain(|f| !matches!(SetEvent::from_frame(f), Ok(Some(SetEvent::Change(_) | SetEvent::Lagged))));
         Ok(set)
     }
 
@@ -332,7 +333,18 @@ impl SetEvent {
         if f.ty != ty::EVENT || f.stream != 0 {
             return Ok(None);
         }
-        let ev: Event = serde_json::from_slice(&f.payload).map_err(|e| ClientError::Protocol(format!("EVENT: {e}")))?;
+        // Only `ev` first: another stream-0 event (a status document) is skipped without being
+        // decoded, so a part of it this client can't read never ends a follower's reading.
+        #[derive(serde::Deserialize)]
+        struct Ev {
+            ev: String,
+        }
+        let Ev { ev } = serde_json::from_slice(&f.payload).map_err(|e| ClientError::Protocol(format!("EVENT: {e}")))?;
+        if !matches!(ev.as_str(), "terminal" | "terminals_lagged" | "namespace") {
+            return Ok(None);
+        }
+        let ev: Event =
+            serde_json::from_slice(&f.payload).map_err(|e| ClientError::Protocol(format!("EVENT {ev}: {e}")))?;
         Ok(match ev {
             Event::Terminal(TerminalChange::Unknown) => None,
             Event::Terminal(c) => Some(SetEvent::Change(c)),

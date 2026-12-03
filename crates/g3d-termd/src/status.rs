@@ -550,11 +550,12 @@ impl Hub {
     }
 
     /// The last document every follower gets before the namespace leaves: `exiting: true`, why
-    /// (`exit_reason`), every terminal gone. Their connections close after it.
-    pub fn farewell(&self, reg: &Registry, connections: u64, env: StatusEnv, reason: &str) {
+    /// (`exit_reason`), every terminal gone. Their connections close after it. Returns the
+    /// connections told.
+    pub fn farewell(&self, reg: &Registry, connections: u64, env: StatusEnv, reason: &str) -> Vec<u64> {
         let f = self.followers.lock().unwrap();
         if f.is_empty() {
-            return;
+            return Vec::new();
         }
         let body = encode_event(&self.build(reg, connections, env, Some(reason)));
         for x in f.values() {
@@ -563,6 +564,7 @@ impl Hub {
             x.out.frame([head, body.to_vec()].concat());
             x.out.close_after_drain();
         }
+        f.keys().copied().collect()
     }
 
     /// Waits until someone follows (the tick sleeps longer with no one to tell).

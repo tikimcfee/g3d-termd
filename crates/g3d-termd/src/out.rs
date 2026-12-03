@@ -243,6 +243,13 @@ impl ConnOut {
         self.notify.notify_one();
     }
 
+    /// The frames queued and not yet taken by a writer, each whole (for unit tests).
+    #[cfg(test)]
+    pub fn queued_frames(&self) -> Vec<Vec<u8>> {
+        let q = self.q.lock().unwrap();
+        q.items.iter().map(|it| [&it.head[..], it.body.as_deref().unwrap_or(&[])].concat()).collect()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.q.lock().unwrap().closed
     }

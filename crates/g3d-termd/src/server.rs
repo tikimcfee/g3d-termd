@@ -145,20 +145,24 @@ async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
     // a client after this point finds nothing (ENOENT) and may start a new daemon at once.
     srv.hold.send(&json!({"m": "exit_namespace", "why": why}), &[]);
     let outs: Vec<(u64, Arc<ConnOut>)> = srv.outs.lock().unwrap().iter().map(|(id, o)| (*id, o.clone())).collect();
+    // A follower of the terminal set hears it in a `namespace` event, a follower of the status
+    // document in its last document (both, for a connection that follows both: the event first),
+    // and every other connection in an `ERROR`. Who followed is what each farewell says it told,
+    // taken once: a connection that unfollowed between a check and its farewell would hear
+    // nothing.
+    let set_followers = srv.reg.feed.farewell(reason);
+    let mut told: std::collections::HashSet<u64> =
+        srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status(), reason).into_iter().collect();
+    for (id, o) in &set_followers {
+        told.insert(*id);
+        o.close_after_drain();
+    }
     for (id, o) in &outs {
-        if !srv.hub.follows(*id) && !srv.reg.feed.follows(*id) {
+        if !told.contains(id) {
             // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
             o.frame(exiting(reason));
             o.close_after_drain();
         }
-    }
-    // A follower of the terminal set hears it in a `namespace` event, a follower of the status
-    // document in its last document (both, for a connection that follows both), and neither gets
-    // the `ERROR`.
-    let set_followers = srv.reg.feed.farewell(reason);
-    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status(), reason);
-    for o in set_followers {
-        o.close_after_drain();
     }
     // Gone once each has its last frame in its socket (it reads it after this process has left);
     // a peer that isn't reading doesn't keep the namespace past a second.
@@ -602,7 +606,7 @@ async fn run(
                             &srv,
                             exit_reason::IDLE,
                             &format!(
-                                "idle (no terminals, no leftovers and no connections but status followers for \
+                                "idle (no terminals, no leftovers and no connections but followers for \
                                  {idle_exit:?})"
                             ),
                         )

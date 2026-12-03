@@ -296,6 +296,111 @@ fn a_follower_past_the_bound_is_lagged_until_it_follows_again() {
     assert!(matches!(change(&mut f), TerminalChange::Exited { id, .. } if id == "late"));
 }
 
+/// The bound counts what is still waiting, not what was ever sent: a follower that reads hears
+/// many times the bound's worth of changes and never lags.
+#[test]
+fn a_follower_that_reads_never_lags_however_much_it_hears() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--terminals-follow-queue", "1024"]);
+    let mut f = d.client();
+    f.terminals_follow().unwrap();
+    let socket = d.socket.clone();
+    let creator = std::thread::spawn(move || {
+        let mut c = Client::connect(&socket, "creator").unwrap();
+        for i in 0..40 {
+            create(&mut c, &format!("t{i}"), &["true"], 80, 24);
+        }
+    });
+    let (mut bytes, mut closed) = (0usize, 0);
+    while closed < 40 {
+        let fr = f.next_frame().unwrap();
+        bytes += fr.payload.len();
+        match SetEvent::from_frame(&fr).unwrap() {
+            Some(SetEvent::Change(TerminalChange::Closed { .. })) => closed += 1,
+            Some(SetEvent::Change(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    creator.join().unwrap();
+    assert!(bytes > 8 * 1024, "only {bytes} B heard: not several times the bound");
+}
+
+/// A follower that creates nothing gets its reply first, then the changes, however busy the
+/// namespace is as it follows.
+#[test]
+fn the_reply_comes_before_any_change() {
+    let d = Daemon::start();
+    let socket = d.socket.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let creator = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut c = Client::connect(&socket, "creator").unwrap();
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                create(&mut c, &format!("t{i}"), &["true"], 80, 24);
+                i += 1;
+            }
+        })
+    };
+    for _ in 0..10 {
+        let mut f = d.client();
+        let req = f.send_request(Op::TerminalsFollow).unwrap();
+        let first = f.next_frame().unwrap();
+        assert_eq!(first.ty, ty::REPLY, "a frame before the reply: {:?}", String::from_utf8_lossy(&first.payload));
+        let head: ReplyHead = serde_json::from_slice(&first.payload).unwrap();
+        assert!(head.ok && head.req == req);
+        assert!(SetEvent::from_frame(&f.next_frame().unwrap()).unwrap().is_some());
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    creator.join().unwrap();
+}
+
+/// An id used again as soon as its terminal is gone: a follower hears the old handle's `closed`
+/// before the new handle's `created`, every time (a supervisor that respawns under the same name
+/// keys on it).
+#[test]
+fn an_id_used_again_is_closed_before_it_is_created_again() {
+    let d = Daemon::start();
+    let mut f = d.client();
+    f.terminals_follow().unwrap();
+    let socket = d.socket.clone();
+    let creator = std::thread::spawn(move || {
+        let mut c = Client::connect(&socket, "creator").unwrap();
+        let mut made = 0;
+        while made < 30 {
+            let r = c.request::<CreateReply>(Op::Create(Create {
+                id: "x".into(),
+                argv: Some(vec!["true".into()]),
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            }));
+            match r {
+                Ok(_) => made += 1,
+                Err(e) if e.code() == Some(code::EXISTS) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    });
+    let mut open: Option<u32> = None;
+    let mut closes = 0;
+    while closes < 30 {
+        match change(&mut f) {
+            TerminalChange::Created(t) => {
+                assert_eq!(open, None, "x created again (handle {}) before handle {open:?} closed", t.handle);
+                open = Some(t.handle);
+            }
+            TerminalChange::Exited { handle, .. } => assert_eq!(open, Some(handle)),
+            TerminalChange::Closed { handle, .. } => {
+                assert_eq!(open.take(), Some(handle));
+                closes += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    creator.join().unwrap();
+}
+
 /// The set and the events meet exactly: terminals created in a tight loop (half of them exit at
 /// once) while followers join at different moments. Each follower knows each terminal exactly
 /// once (in its set or by `created`), hears nothing of one before it knows it, and hears exactly

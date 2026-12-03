@@ -1848,8 +1848,11 @@ only what changed in the set, when it changes, and nothing between.
   only once it serves.
 - **Who says it.** The terminal's owner thread: `created` once `Owner::new` has made the terminal
   (before the `started` that answers `create`, so a creator that follows hears it before its
-  reply), `exited` and `closed` in `finish`, where its subscribers get `exit` and `closed` (and
-  `closed` after it has left the registry, so a follower that lists finds it gone). Every close
+  reply), `exited` and `closed` in `finish`, where its subscribers get `exit` and `closed`. The
+  terminal leaves the registry under the feed's lock (`Feed::closed` runs the removal), so a
+  follower that lists after `closed` finds it gone, and a `create` that reuses the id (possible from
+  the moment it left the registry) is announced after the old handle's `closed`: a supervisor that
+  respawns under one name never sees the new terminal before the old one's end. Every close
   goes through `finish`, a panic's included, so each announced terminal gets exactly one `closed`;
   one thread per terminal makes its own events ordered.
 - **No dropping, a bound.** Events go to a follower as `Keep` frames counted against a
@@ -1857,7 +1860,8 @@ only what changed in the set, when it changes, and nothing between.
   One that would take its unwritten terminal events past `--terminals-follow-queue` (1 MiB; a
   `created` is about 300 bytes) gets `terminals_lagged`, uncounted, and nothing more until it
   follows again, which answers a fresh set: a bounded queue, and a client that can always get the
-  truth back. The count is the follower's own events, not the connection's queue: a connection
+  truth back. A follower with nothing waiting always gets the next event, so no bound (0
+  included) lags a follower that keeps up. The count is the follower's own events, not the connection's queue: a connection
   that also subscribes is held up by its floods ([One connection, several
   terminals](#one-connection-several-terminals-no-fairness-between-them)), which a client avoids by
   following on its own connection.
@@ -1867,7 +1871,10 @@ only what changed in the set, when it changes, and nothing between.
 - **Leaving.** The terminals end first (`kill_all`), so followers hear each `exited` and `closed`
   as it happens; `end_namespace` then sends `closed` for anything still in the set (`Feed::farewell`)
   and the `namespace` event with the reason, then the status followers' last document, then closes.
-  A follower of the set is told by that event, not `ERROR` `exiting`.
+  A follower of the set is told by that event, not `ERROR` `exiting`. Who gets the `ERROR` is every
+  connection neither farewell says it told, the lists taken once (a connection that unfollowed
+  between a check and the farewell would otherwise hear nothing), and a follow after the farewell
+  answers an empty set and the `namespace` event.
 - **Restarts.** Connections end at a restart (a crash takes them with the brain; an upgrade closes
   them with `ERROR` `restart`), so following does too, and a follower follows again on its new
   connection; the set the next brain answers is the truth. Handles are the holder's and survive, so

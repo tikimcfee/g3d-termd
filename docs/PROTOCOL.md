@@ -1043,7 +1043,9 @@ Then each change is an `EVENT` on stream 0 (one per line here):
   event: only the one that applies, neither when termd couldn't learn the status (a terminal that
   failed inside termd, `panic`); `seq` is the end of its output.
 - **`closed`**: the terminal is gone and its handle dead; always its last event. By the time it is
-  sent, `list` no longer has the terminal.
+  sent, `list` no longer has the terminal. An id can be created again once its terminal is gone
+  (with a new handle): its `created` comes after the old handle's `closed`, so a client may key on
+  the id.
 - In this daemon a terminal closes when its program exits (what the program left running is a
   leftover in the status document, not a terminal), so every close is `exited` then `closed` at
   once: a program that ended by itself, a `kill`, a `stop`, a panic. A client keys a terminal's end
@@ -1062,7 +1064,8 @@ lost track of the set asks so.
 follower whose terminal events not yet written to it would pass a bound, 1 MiB by default
 (`g3d-termd --terminals-follow-queue`; thousands of events), gets `{"ev": "terminals_lagged"}`
 instead and no `terminal` event after it, until it sends `terminals_follow` again for a fresh set.
-Only a follower that stops reading meets it, or one whose connection is stuck behind a flood of
+A follower with nothing waiting always gets the next event, whatever the bound. Only a follower
+that stops reading meets it, or one whose connection is stuck behind a flood of
 another subscription's output, which goes first ([Flow control](#flow-control)): follow the set on
 a connection of its own. `terminals_unfollow` replies `{"req": 21, "ok": true}` and stops the events
 (one already on its way may come before the reply); closing the connection stops them too.
@@ -1074,7 +1077,8 @@ for each as it ends (and `closed` for any still in its set after that), then `{"
 "exiting": true, "exit_reason": "…"}` with the reason's word ([A namespace that
 leaves](#a-namespace-that-leaves-16)), then the connection closes. That event is its notice: it
 gets no `ERROR` `exiting`. A connection that follows the status document too gets the `namespace`
-event, then its last document. A lagged follower gets the `namespace` event but no `closed`.
+event, then its last document. A lagged follower gets the `namespace` event but no `closed`. A
+`terminals_follow` sent as the namespace leaves answers an empty set, then the `namespace` event.
 
 **Restarts.** Connections don't survive a restart of the daemon's engine, a crash or an upgrade
 ([Restarts](#restarts-11)), so neither does following; the terminals do. A follower reconnects as

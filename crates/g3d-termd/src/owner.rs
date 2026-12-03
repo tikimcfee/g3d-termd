@@ -1794,32 +1794,36 @@ impl Owner {
             }
             TermOp::View { delta, live } => self.view(conn, out, req, delta, live),
             TermOp::Capture(c) => {
-                let (text, rows) = repaint::capture(
-                    &self.term,
-                    c.format == Some(CaptureFormat::Vt),
-                    c.history_rows.unwrap_or(0),
-                    c.unwrap.unwrap_or(false),
-                );
+                let (history_rows, unwrap) = (c.history_rows.unwrap_or(0), c.unwrap.unwrap_or(false));
                 // The reply is measured as it goes on the wire, as JSON: `max_frame` bounds the
                 // payload, and the text grows in it (an ESC is six bytes, a quote two), so a
                 // styled capture under the limit as text can be over it as a frame, which a
                 // client must refuse by closing the connection.
-                let reply = ReplyOk { req, ok: true, body: &CaptureReply { text, rows } };
-                let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
-                if len > max {
-                    reply_err(
-                        out,
-                        req,
-                        code::TOO_LARGE,
-                        format!(
-                            "{rows} rows are {len} B as a reply ({} B of text), over max_frame ({max} B); ask for fewer rows",
-                            reply.body.text.len()
-                        ),
-                    );
-                    return false;
+                fn send<B: Serialize>(out: &ConnOut, req: u64, body: &B, rows: u64, what: impl Fn() -> String) -> bool {
+                    let reply = ReplyOk { req, ok: true, body };
+                    let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
+                    if len > max {
+                        let msg = format!(
+                            "{rows} rows are {len} B as a reply ({}), over max_frame ({max} B); ask for fewer rows",
+                            what()
+                        );
+                        reply_err(out, req, code::TOO_LARGE, msg);
+                        return false;
+                    }
+                    out.frame(frame::encode_json(ty::REPLY, 0, &reply));
+                    true
                 }
-                out.frame(frame::encode_json(ty::REPLY, 0, &reply));
-                true
+                if c.format == Some(CaptureFormat::Grid) {
+                    let g = repaint::capture_grid(&self.term, history_rows, unwrap);
+                    send(out, req, &g, g.rows, || {
+                        format!("{} runs", g.grid.iter().map(|r| r.runs.len()).sum::<usize>())
+                    })
+                } else {
+                    let vt = c.format == Some(CaptureFormat::Vt);
+                    let (text, rows) = repaint::capture(&self.term, vt, history_rows, unwrap);
+                    let body = CaptureReply { text, rows };
+                    send(out, req, &body, rows, || format!("{} B of text", body.text.len()))
+                }
             }
             TermOp::Input(bytes) => {
                 let err = |code: &str, msg: String| {

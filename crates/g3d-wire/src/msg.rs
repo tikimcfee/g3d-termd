@@ -6,13 +6,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 6];
+pub const PROTO: [u32; 2] = [1, 7];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
-/// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5).
-pub const DAEMON_FEATURES: [&str; 11] =
-    ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream"];
+/// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
+/// (1.7).
+pub const DAEMON_FEATURES: [&str; 12] = [
+    "raw",
+    "view",
+    "capture",
+    "status",
+    "upgrade",
+    "env",
+    "key",
+    "paste",
+    "option_as_alt",
+    "mouse",
+    "paste_stream",
+    "capture_grid",
+];
 
 /// `HELLO`, the first frame a client sends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,6 +947,9 @@ pub struct View {
 pub enum CaptureFormat {
     Plain,
     Vt,
+    /// (1.7, feature `capture_grid`) The cells as data: rows of style runs, answered with a
+    /// [`CaptureGridReply`] instead of a [`CaptureReply`].
+    Grid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1100,6 +1116,134 @@ pub struct ViewReply {
 pub struct CaptureReply {
     pub text: String,
     pub rows: u64,
+}
+
+/// (1.7) `capture`'s reply for `format: "grid"`: the cells as data, for a reader that draws them
+/// itself. `rows` counts the terminal rows read (scrollback plus screen), as [`CaptureReply`]'s
+/// does; `grid` has one entry per row, or per line with `unwrap`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureGridReply {
+    pub rows: u64,
+    pub cols: u16,
+    pub grid: Vec<GridRow>,
+    /// Where the cursor is in `grid`; absent when it is on no returned row (a later minor may
+    /// leave it out for other reasons too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<GridCursor>,
+}
+
+/// One row of a grid capture (one line with `unwrap`): its cells as runs of one style each.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridRow {
+    /// The row continues on the next (the terminal soft-wrapped it). Never set with `unwrap`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrapped: bool,
+    pub runs: Vec<GridRun>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A maximal span of cells with the same style. A wide character is in `text` once; a cell with
+/// no character is a space.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridRun {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<GridColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<GridColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline_color: Option<GridColor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attrs: Vec<GridAttr>,
+}
+
+/// A run's colour as the program set it, unresolved: a palette index (a JSON number), or an RGB
+/// colour (`"#rrggbb"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridColor {
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl std::fmt::Display for GridColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GridColor::Palette(i) => write!(f, "{i}"),
+            GridColor::Rgb(r, g, b) => write!(f, "#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+}
+
+impl Serialize for GridColor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            GridColor::Palette(i) => s.serialize_u8(*i),
+            GridColor::Rgb(..) => s.collect_str(self),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GridColor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = GridColor;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r##"a palette index 0-255 or "#rrggbb""##)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<GridColor, E> {
+                u8::try_from(v)
+                    .map(GridColor::Palette)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(v), &self))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<GridColor, E> {
+                u64::try_from(v)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(v), &self))
+                    .and_then(|v| self.visit_u64(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<GridColor, E> {
+                let hex = v.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                let Some(h) = hex else { return Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)) };
+                let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).expect("hex digits");
+                Ok(GridColor::Rgb(byte(0), byte(2), byte(4)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// A style flag of a run. The underline is one of its kinds, each a name starting `underline`.
+/// A name this crate doesn't know (a later minor's) reads as `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridAttr {
+    Bold,
+    Faint,
+    Italic,
+    Blink,
+    Inverse,
+    Invisible,
+    Strikethrough,
+    Overline,
+    Underline,
+    UnderlineDouble,
+    UnderlineCurly,
+    UnderlineDotted,
+    UnderlineDashed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where the cursor is in a grid capture: `row` indexes `grid`, `col` counts cells from the
+/// start of that row (of the line, with `unwrap`), and `visible` is DEC mode 25.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridCursor {
+    pub row: u64,
+    pub col: u64,
+    pub visible: bool,
 }
 
 /// The modes a `modes` event reports.

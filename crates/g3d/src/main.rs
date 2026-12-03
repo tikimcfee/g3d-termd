@@ -6,7 +6,7 @@
 //!   g3d env <id> [--json]
 //!   g3d attach <id> [--take] [--detach-key ^\]
 //!   g3d watch <id>
-//!   g3d capture <id> [--history N] [--vt]
+//!   g3d capture <id> [--history N] [--vt | --grid]
 //!   g3d send <id> [text]          (stdin when no text)
 //!   g3d key [--option-as-alt auto|true|false] <id> <chord>...   (shift+enter, ctrl+c, alt+left)
 //!   g3d paste <id> [text] [--unsafe]   (stdin when no text)
@@ -104,8 +104,11 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         history: u32,
         /// Keep colours and styles (SGR).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "grid")]
         vt: bool,
+        /// The cells as JSON: rows of style runs (protocol 1.7's `"grid"`).
+        #[arg(long)]
+        grid: bool,
     },
     /// Type bytes into a terminal exactly as given (stdin when no text), as tmux send-keys -l
     /// does: no encoding, no bracketing.
@@ -297,7 +300,22 @@ fn main() {
             }
             print!("{}", g3d::env::render(&r.env));
         }
-        Cmd::Capture { id, history, vt } => {
+        Cmd::Capture { id, history, grid: true, .. } => {
+            let mut c = connect(&target);
+            if !c.welcome.features.iter().any(|f| f == "capture_grid") {
+                die(format!("{} has no `capture_grid` (protocol 1.7); upgrade it (g3d upgrade)", c.welcome.daemon));
+            }
+            let r: CaptureGridReply = c
+                .request(Op::Capture(Capture {
+                    id,
+                    format: Some(CaptureFormat::Grid),
+                    history_rows: Some(history),
+                    unwrap: None,
+                }))
+                .unwrap_or_else(|e| die(e));
+            println!("{}", serde_json::to_string(&r).expect("a grid as JSON"));
+        }
+        Cmd::Capture { id, history, vt, grid: false } => {
             let mut c = connect(&target);
             let r: CaptureReply = c
                 .request(Op::Capture(Capture {

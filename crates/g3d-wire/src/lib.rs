@@ -173,6 +173,12 @@ mod tests {
                 history_rows: Some(9),
                 unwrap: Some(true),
             }),
+            Op::Capture(Capture {
+                id: "t".into(),
+                format: Some(CaptureFormat::Grid),
+                history_rows: None,
+                unwrap: None,
+            }),
             Op::Status,
             Op::StatusFollow(StatusFollow { interval_ms: Some(250) }),
             Op::StatusFollow(StatusFollow::default()),
@@ -323,6 +329,58 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ev, Event::Status(Box::new(doc)));
+    }
+
+    /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.
+    #[test]
+    fn protocol_md_grid_capture_example_is_a_capture_grid_reply() {
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let start = spec.find("```json\n{\"req\": 11, \"ok\": true, \"rows\"").expect("the grid example") + 8;
+        let end = start + spec[start..].find("\n```").unwrap();
+        let example: serde_json::Value = serde_json::from_str(&spec[start..end]).unwrap();
+        let head: ReplyHead = serde_json::from_value(example.clone()).unwrap();
+        assert!(head.ok && head.req == 11);
+        let body: CaptureGridReply = serde_json::from_value(example.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(ReplyOk { req: 11, ok: true, body: &body }).unwrap(),
+            example,
+            "a field in the example the type doesn't carry, or the reverse"
+        );
+        assert_eq!((body.rows, body.cols, body.grid.len()), (3, 80, 3));
+        let row = &body.grid[1];
+        assert!(row.wrapped && !body.grid[0].wrapped);
+        assert_eq!(row.runs[0].fg, Some(GridColor::Rgb(0x80, 0xa0, 0xff)));
+        assert_eq!(row.runs[0].bg, Some(GridColor::Palette(236)));
+        assert_eq!(row.runs[1].underline_color, Some(GridColor::Palette(9)));
+        assert_eq!(row.runs[1].attrs, [GridAttr::UnderlineCurly]);
+        assert_eq!(body.grid[0].runs[1].attrs, [GridAttr::Bold]);
+        assert_eq!(body.cursor, Some(GridCursor { row: 2, col: 4, visible: true }));
+    }
+
+    /// (1.7) A grid colour is a palette index (a number) or `"#rrggbb"`; anything else is refused.
+    /// An attribute name from a later minor reads as `Unknown`, and defaults are left out.
+    #[test]
+    fn grid_colours_and_attrs_on_the_wire() {
+        let color = |json: &str| serde_json::from_str::<GridColor>(json).map_err(|e| e.to_string());
+        assert_eq!(color("0"), Ok(GridColor::Palette(0)));
+        assert_eq!(color("255"), Ok(GridColor::Palette(255)));
+        assert_eq!(color(r##""#80A0ff""##), Ok(GridColor::Rgb(0x80, 0xa0, 0xff)));
+        for bad in ["256", "-1", "1.5", r#""red""#, r##""#12345""##, r##""#1234567""##, r#""80a0ff""#, r##""#gg0000""##]
+        {
+            assert!(color(bad).is_err(), "{bad}");
+        }
+        assert_eq!(serde_json::to_string(&GridColor::Rgb(1, 0xab, 255)).unwrap(), r##""#01abff""##);
+        assert_eq!(serde_json::to_string(&GridColor::Palette(7)).unwrap(), "7");
+
+        let run: GridRun = serde_json::from_str(r#"{"text":"x","attrs":["bold","sparkle"],"future":1}"#).unwrap();
+        assert_eq!(run.attrs, [GridAttr::Bold, GridAttr::Unknown]);
+        assert_eq!(
+            serde_json::to_string(&GridRun { text: "a".into(), ..Default::default() }).unwrap(),
+            r#"{"text":"a"}"#
+        );
+        assert_eq!(serde_json::to_string(&GridRow::default()).unwrap(), r#"{"runs":[]}"#);
+        let r: CaptureGridReply = serde_json::from_str(r#"{"rows":1,"cols":2,"grid":[{"runs":[]}]}"#).unwrap();
+        assert_eq!(r.cursor, None);
     }
 
     #[test]

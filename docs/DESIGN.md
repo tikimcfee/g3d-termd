@@ -373,10 +373,10 @@ new file.
 ## Status as built (2026-11-12)
 
 What the code has of [Status](#status), and where it departs from it. Protocol 1.1 is whole: the
-daemon announces `proto` `[1, 6]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
+daemon announces `proto` `[1, 7]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
 `key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size, 1.6
-`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves) and the
-feature `status`.
+`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves, 1.7 `capture`'s `"grid"`) and
+the feature `status`.
 
 **The daemon** (`crates/g3d-termd/src/status.rs`, the types in `g3d-wire`'s `Status`):
 

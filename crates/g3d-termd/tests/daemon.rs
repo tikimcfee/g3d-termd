@@ -54,10 +54,11 @@ fn handshake_refuses_another_major() {
             "paste",
             "option_as_alt",
             "mouse",
-            "paste_stream"
+            "paste_stream",
+            "capture_grid"
         ]
     );
-    assert_eq!(c.welcome.proto, [1, 6]);
+    assert_eq!(c.welcome.proto, [1, 7]);
     // 1.1: the namespace's identity, the brain's generation, the holder.
     assert_eq!(c.welcome.instance.as_ref().map(String::len), Some(16));
     assert_eq!(c.welcome.generation, Some(1));
@@ -1252,6 +1253,23 @@ fn a_capture_too_large_as_json_is_refused_and_the_connection_stays() {
     assert_eq!(fits.rows, u64::from(under) + 24);
     assert!(frame::json_len(&fits) <= max - 64, "{} B", frame::json_len(&fits));
     assert!(frame::json_len(&fits) > max * 9 / 10, "the capture that fits is near the limit");
+
+    // (1.7) A grid is checked the same way: a run per cell here, so the whole history is over.
+    let grid = |c: &mut Client, history_rows| {
+        c.request::<CaptureGridReply>(Op::Capture(Capture {
+            id: "big".into(),
+            format: Some(CaptureFormat::Grid),
+            history_rows: Some(history_rows),
+            unwrap: None,
+        }))
+    };
+    let err = grid(&mut c, LINES).expect_err("a grid over max_frame was sent");
+    assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
+    assert!(err.to_string().contains("runs"), "{err}");
+    let _: Empty = c.request(Op::Ping).unwrap();
+    let g = grid(&mut c, 100).unwrap();
+    assert_eq!((g.rows, g.grid.len()), (124, 124));
+    assert_eq!(g.grid[0].runs.len(), 100, "{:?}", g.grid[0]);
 }
 
 /// A resize the emulator can't make is an error to whoever asked, and changes nothing: not the

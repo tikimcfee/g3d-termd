@@ -1,11 +1,14 @@
 //! Building `REPAINT` bytes and `capture` text from a terminal (PROTOCOL.md, "REPAINT").
 
+use g3d_wire::msg::{CaptureGridReply, GridAttr, GridColor, GridCursor, GridRow, GridRun};
 use libghostty_vt::Terminal;
 use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
+use libghostty_vt::style::{Style, StyleColor, Underline};
 
 /// Every repaint starts here: leave the alternate screen, soft-reset, put back the modes a
 /// soft reset leaves alone (autowrap on; mouse reporting, focus events, bracketed paste and
@@ -166,4 +169,158 @@ pub fn capture(t: &Term, vt: bool, history_rows: u32, unwrap: bool) -> (String, 
         unwrap,
     );
     (String::from_utf8_lossy(&bytes).into_owned(), u64::from(rows + n))
+}
+
+/// One cell of a line being read for a grid capture: where its text starts in the line's text,
+/// its style (with a bg-only cell's colour as its `bg`), and whether it draws no character.
+struct GridCell {
+    at: usize,
+    style: Style,
+    blank: bool,
+}
+
+/// A wire colour from a style colour; `None` when unset.
+fn grid_color(c: StyleColor) -> Option<GridColor> {
+    match c {
+        StyleColor::None => None,
+        StyleColor::Palette(i) => Some(GridColor::Palette(i.0)),
+        StyleColor::Rgb(c) => Some(GridColor::Rgb(c.r, c.g, c.b)),
+    }
+}
+
+/// A run of `text` in style `s`.
+fn grid_run(text: &str, s: Style) -> GridRun {
+    let flags = [
+        (s.bold, GridAttr::Bold),
+        (s.faint, GridAttr::Faint),
+        (s.italic, GridAttr::Italic),
+        (s.blink, GridAttr::Blink),
+        (s.inverse, GridAttr::Inverse),
+        (s.invisible, GridAttr::Invisible),
+        (s.strikethrough, GridAttr::Strikethrough),
+        (s.overline, GridAttr::Overline),
+    ];
+    let mut attrs: Vec<GridAttr> = flags.iter().filter(|(on, _)| *on).map(|(_, a)| *a).collect();
+    match s.underline {
+        Underline::None => {}
+        Underline::Single => attrs.push(GridAttr::Underline),
+        Underline::Double => attrs.push(GridAttr::UnderlineDouble),
+        Underline::Curly => attrs.push(GridAttr::UnderlineCurly),
+        Underline::Dotted => attrs.push(GridAttr::UnderlineDotted),
+        Underline::Dashed => attrs.push(GridAttr::UnderlineDashed),
+        // A kind added after this was written: still an underline.
+        _ => attrs.push(GridAttr::Underline),
+    }
+    GridRun {
+        text: text.to_owned(),
+        fg: grid_color(s.fg_color),
+        bg: grid_color(s.bg_color),
+        underline_color: grid_color(s.underline_color),
+        attrs,
+    }
+}
+
+/// A line's cells as runs: trailing cells that are blank and default-styled dropped unless the
+/// row is `wrapped` (it goes on in the next: its blanks are inside the line), then each maximal
+/// span of one style as a run.
+fn grid_row(text: &str, cells: &[GridCell], default: Style, wrapped: bool) -> GridRow {
+    let end = if wrapped {
+        cells.len()
+    } else {
+        cells.iter().rposition(|c| !(c.blank && c.style == default)).map_or(0, |i| i + 1)
+    };
+    let text_end = cells.get(end).map_or(text.len(), |c| c.at);
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < end {
+        let s = cells[i].style;
+        let j = (i..end).find(|&j| cells[j].style != s).unwrap_or(end);
+        let to = if j < end { cells[j].at } else { text_end };
+        runs.push(grid_run(&text[cells[i].at..to], s));
+        i = j;
+    }
+    GridRow { wrapped, runs }
+}
+
+/// The screen plus up to `history_rows` scrollback rows as cells (PROTOCOL.md, `capture`'s
+/// `"grid"`). Reads every cell through a grid ref in this one pass: a ref is valid only until
+/// the terminal changes, and the caller holds the terminal throughout.
+pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridReply {
+    let cols = t.cols().expect("cols");
+    let rows = u32::from(t.rows().expect("rows"));
+    let total = t.total_rows().expect("total_rows") as u32;
+    let n = history_rows.min(total - rows);
+    let top = total - rows - n;
+    let default = Style::default();
+    // The cursor in screen coordinates (its own are the active area's, the screen's last rows).
+    let (cur_x, cur_y) =
+        (u32::from(t.cursor_x().expect("cursor_x")), total - rows + u32::from(t.cursor_y().expect("cursor_y")));
+    let visible = t.is_cursor_visible().expect("cursor visible");
+
+    let mut grid = Vec::new();
+    let mut cursor = None;
+    let mut text = String::new();
+    let mut cells: Vec<GridCell> = Vec::with_capacity(usize::from(cols));
+    let mut chars = vec!['\0'; 16];
+    let mut line_top = top;
+    for y in top..total {
+        if y == cur_y {
+            cursor = Some(GridCursor {
+                row: grid.len() as u64,
+                col: u64::from(y - line_top) * u64::from(cols) + u64::from(cur_x),
+                visible,
+            });
+        }
+        let mut wrapped = false;
+        for x in 0..cols {
+            let g = t.grid_ref(Point::Screen(Coordinate { x, y })).expect("a point on the screen");
+            if x == 0 {
+                wrapped = g.row().and_then(|r| r.is_wrapped()).expect("row wrap");
+            }
+            let cell = g.cell().expect("cell");
+            // A wide character's second cell, or the blank a wide character that didn't fit left
+            // at a row's end: the character is in its own cell (or the next row's).
+            if matches!(cell.wide().expect("cell width"), CellWide::SpacerTail | CellWide::SpacerHead) {
+                continue;
+            }
+            let mut style = if cell.has_styling().expect("cell styling") { g.style().expect("style") } else { default };
+            let tag = cell.content_tag().expect("content tag");
+            match tag {
+                CellContentTag::BgColorPalette => {
+                    style.bg_color = StyleColor::Palette(cell.bg_color_palette().expect("bg"))
+                }
+                CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(cell.bg_color_rgb().expect("bg")),
+                _ => {}
+            }
+            let at = text.len();
+            let blank = if !cell.has_text().expect("has text") {
+                text.push(' ');
+                true
+            } else if tag == CellContentTag::CodepointGrapheme {
+                let len = match g.graphemes(&mut chars) {
+                    Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                        chars.resize(required, '\0');
+                        g.graphemes(&mut chars)
+                    }
+                    r => r,
+                }
+                .expect("graphemes");
+                text.extend(&chars[..len]);
+                false
+            } else {
+                let c = char::from_u32(cell.codepoint().expect("codepoint")).unwrap_or(char::REPLACEMENT_CHARACTER);
+                text.push(c);
+                c == ' '
+            };
+            cells.push(GridCell { at, style, blank });
+        }
+        if unwrap && wrapped && y + 1 < total {
+            continue;
+        }
+        grid.push(grid_row(&text, &cells, default, wrapped && !unwrap));
+        text.clear();
+        cells.clear();
+        line_top = y + 1;
+    }
+    CaptureGridReply { rows: u64::from(rows + n), cols, grid, cursor }
 }

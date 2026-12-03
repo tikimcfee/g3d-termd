@@ -1,4 +1,4 @@
-# The termd wire, version 1.6
+# The termd wire, version 1.7
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -21,8 +21,9 @@ a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_st
 trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
 marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
 why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
-`no_descriptors`, the `too_many` code). The daemon on branch `termd` speaks all of 1.6 and
-announces `proto` `[1, 6]`.
+`no_descriptors`, the `too_many` code). What is marked **(1.7)** is new in 1.7: `capture`'s
+`"grid"` format, the cells as data (the feature `capture_grid`). The daemon speaks all of 1.7
+and announces `proto` `[1, 7]`.
 
 ## At a glance
 
@@ -183,10 +184,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 6], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 7], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -200,7 +201,7 @@ The daemon replies `WELCOME`:
 - `features`: what this daemon supports beyond the 1.0 core. A client checks a feature
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
-  `paste_stream` (1.5), `cells` (packed cells, reserved).
+  `paste_stream` (1.5), `capture_grid` (1.7), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -554,12 +555,64 @@ Feature `capture`. Returns the screen as text without subscribing.
 {"req": 10, "op": "capture", "id": "t1", "format": "plain", "history_rows": 100, "unwrap": false}
 ```
 
-`format` is `"plain"` (text only, trailing spaces trimmed) or `"vt"` (text with SGR
-styles). `unwrap: true` joins rows the terminal soft-wrapped. Reply:
-`{"req": 10, "ok": true, "text": "...", "rows": 124}`. The reply is limited by
+`format` is `"plain"` (text only, trailing spaces trimmed), `"vt"` (text with SGR
+styles) or (1.7, feature `capture_grid`) `"grid"` (the cells as data, below). `unwrap: true`
+joins rows the terminal soft-wrapped. Reply for `"plain"` and `"vt"`:
+`{"req": 10, "ok": true, "text": "...", "rows": 124}`. `rows` counts the terminal rows read:
+the screen's and up to `history_rows` of scrollback. The reply is limited by
 `max_frame` as it is sent: the text as JSON, where an ESC of `"vt"`'s styles is six bytes
 and a quote or backslash two, so the limit comes sooner than the text's own size. Ask for
 fewer rows if you get `too_large`; the connection stays.
+
+`"vt"` is a replay program, not text to show: written into a terminal of the same size it
+rebuilds the screen (blank cells become cursor moves, `ESC[nC`), and filtered or printed
+elsewhere it is wrong. A client that draws the screen itself, or shows it in a place that is
+not a terminal of that size, asks for `"grid"`, which sends no control sequences at all.
+
+#### `"grid"` (1.7)
+
+Feature `capture_grid`. A client that doesn't find it in `WELCOME.features` doesn't send
+`"grid"` (a 1.6 daemon answers `bad_request`). The reply has `rows` as above, the terminal's
+`cols`, `grid` and `cursor`, and no `text`:
+
+```json
+{"req": 11, "ok": true, "rows": 3, "cols": 80,
+ "grid": [
+  {"runs": [{"text": "hello "}, {"text": "world", "fg": 2, "attrs": ["bold"]}]},
+  {"wrapped": true, "runs": [{"text": "> ", "fg": "#80a0ff", "bg": 236}, {"text": "漢字 é", "attrs": ["underline_curly"], "underline_color": 9}]},
+  {"runs": [{"text": "more"}]}
+ ],
+ "cursor": {"row": 2, "col": 4, "visible": true}}
+```
+
+- `grid` has one entry per row read, top to bottom; with `unwrap: true`, one per line (rows the
+  terminal soft-wrapped are joined into one entry, as `"plain"` joins them).
+- A row's `runs` are its cells, left to right, in maximal spans of one style. `text` is the
+  cells' characters: a wide character is in it once (its second cell adds nothing), a grapheme
+  cluster whole (`e` and U+0301 are two code points of one cell), and a cell with no character
+  is a space, so a gap inside a line is spaces. A cell that only has a background (an erase in a
+  colour) is a space in a run with that `bg`.
+- Trailing cells that are blank and in the default style are left out, as `"plain"` trims
+  trailing spaces; a blank with a colour or attribute stays. An empty row is `"runs": []`.
+- `fg`, `bg`, `underline_color`: a palette index (a number, 0–255) or `"#rrggbb"`, as the
+  program set it; absent when unset (the terminal's default). termd doesn't resolve the palette:
+  the reader maps indexes to its own colours (or to the terminal's, which `REPAINT` restores).
+- `attrs`: the run's flags, from `bold`, `faint`, `italic`, `blink`, `inverse`, `invisible`,
+  `strikethrough`, `overline`, and at most one underline kind: `underline` (single),
+  `underline_double`, `underline_curly`, `underline_dotted`, `underline_dashed`. Absent when
+  none. A later minor may add names: a reader ignores one it doesn't know (and may read one that
+  starts with `underline` as an underline).
+- `wrapped: true`: the row goes on in the next (the terminal soft-wrapped it). Absent when false,
+  and never set with `unwrap: true`. A wrapped row keeps its trailing blanks, which are inside
+  the line.
+- `cursor`: where the cursor is. `row` indexes `grid`; `col` is the cell column in that entry,
+  counted from its start (with `unwrap`, across the joined rows: a cursor on the second row of
+  an 80-column line at column 3 is `col` 83). `col` counts cells, not characters of `text`: a
+  wide character is two. `visible` is DEC mode 25. This daemon always sends it (the screen, where
+  the cursor is, is always read); a reader treats it as optional. On the alternate screen
+  everything describes that screen.
+
+The `max_frame` check above applies to the grid as JSON; `too_large`'s message counts its runs.
 
 ### `key` (1.2)
 
@@ -841,7 +894,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 6],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 7],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1388,6 +1441,10 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.7**: `capture`'s `"grid"` format and the feature `capture_grid`: the cells as data, rows
+  of style runs with their colours unresolved, the soft wraps and the cursor, and no control
+  sequences, for a reader that draws the screen itself (`"vt"` is a replay program for a
+  terminal of the same size). Additive: a 1.6 client never asks for it and is served as before.
 - **1.6**: a namespace that leaves on purpose tells every connection: `ERROR` `exiting` to each
   that doesn't follow the status document (a follower already had `daemon.exiting`), and both say
   why: `daemon.exit_reason` (`"stop"`, `"sigterm"`, `"idle"`) in the follower's last document, the

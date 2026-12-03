@@ -56,7 +56,7 @@ pub const SCRUB: &[&str] = &[
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
     "AI_AGENT",
-    // gomuxai's agent identity (its `agent` CLI sets both in each agent's session): a program
+    // rmuxai's agent identity (its `agent` CLI sets both in each agent's session): a program
     // that reads them (`agent send`, `agent state`, its status hook) acts as that agent.
     "AGENT_NAME",
     "AGENT_HOST",

@@ -614,7 +614,7 @@ fn a_callers_environment_is_the_base_and_none_is_the_sessions() {
     assert_eq!(tagged(&mut c, "clean")["DISPLAY"], (":0".into(), EnvSource::Session, Some(SOURCE_VIA.into())));
 }
 
-/// A terminal made from a gomuxai agent's shell (`g3d new` there) is not that agent: the
+/// A terminal made from an rmuxai agent's shell (`g3d new` there) is not that agent: the
 /// `AGENT_NAME` and `AGENT_HOST` its `agent` CLI set in the caller's environment stay out, and
 /// `termd.toml`'s `pass` brings them back when a person asks.
 #[test]

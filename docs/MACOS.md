@@ -36,7 +36,7 @@ this file has the why and the measurements behind them.
 | Peer credentials | `getpeereid` answers `ENOTCONN` once the client has closed | `SO_PEERCRED` still answers | Such a connection is dropped without a log line (a readiness probe that only connects did this on every test). |
 | `TIOCSWINSZ` on a fresh master | `ENOTTY` until the slave has been opened | Works at once | The slave is opened first, on both. |
 | PTY buffer with no reader | 1,024 bytes (the slave's write blocks past it) | 13.8 KB | Nothing to change; it's why the queued count matters above. |
-| Canonical-mode line length (`MAX_CANON`) | 1,023 bytes. A longer line loses its excess with a BEL per byte (`IMAXBEL`), and its line end too, so the reader keeps waiting | 4,095 | Nothing to change: it's the kernel's line discipline, and termd writes the bytes it was given, unsplit. It bites only a program reading in canonical mode (`read`, `head -n1`, Python's `input()`). Shells' line editors, vim and Claude Code run raw, and raw input of any size arrives whole (a daemon test sends one 256 KiB `INPUT`). This is the limit gomuxai hit. |
+| Canonical-mode line length (`MAX_CANON`) | 1,023 bytes. A longer line loses its excess with a BEL per byte (`IMAXBEL`), and its line end too, so the reader keeps waiting | 4,095 | Nothing to change: it's the kernel's line discipline, and termd writes the bytes it was given, unsplit. It bites only a program reading in canonical mode (`read`, `head -n1`, Python's `input()`). Shells' line editors, vim and Claude Code run raw, and raw input of any size arrives whole (a daemon test sends one 256 KiB `INPUT`). This is the limit gomuxai (now rmuxai) hit. |
 | Parent-death signal | None | `prctl` | termd uses none: the brain sees the hold link close, and shells see their PTY hang up. |
 | `$XDG_RUNTIME_DIR`, `/run/user/<uid>` | Neither exists | logind's | The socket lives in `/tmp/g3d-<uid>` (next section). |
 | Unix socket path | `sun_path` is 104 bytes | 108 | termd refuses a path over 100 bytes, on both. |
@@ -84,7 +84,7 @@ what it answers. Proven by `tests/env.rs`, `tests/attach.rs` and by hand.
     `__CFBundleIdentifier` are gone.
   - Unlisted names ride along, as in tmux: `XPC_FLAGS` and `OSLogRateLimit` (any app's child
     has them), and whatever the caller's own starter left. The Terminal.app here was evidently
-    started from an agent's shell (its windows have `TMUX` and `CLAUDE_CODE_*`): they carry `AGENT_NAME`, `AGENT_HOST` (gomuxai's),
+    started from an agent's shell (its windows have `TMUX` and `CLAUDE_CODE_*`): they carry `AGENT_NAME`, `AGENT_HOST` (rmuxai's),
     `GIT_EDITOR=true` and `COREPACK_ENABLE_AUTO_PIN` (Claude Code's) and `SSH_CONNECTION`, and so
     did the terminal it created; `CLAUDE_CODE_*`, `CLAUDECODE`, `TMUX` and `TMUX_PANE` were
     scrubbed. That is the caller rule working as specified; whether those names belong on the

@@ -26,7 +26,7 @@ docs/                 PROTOCOL.md (public), DESIGN.md, MACOS.md, CHECKS.md
 Makefile              `make` = release build + install into G3D_BIN_DIR; `make check`
 ```
 
-Known clients outside this repository: rmuxai's `agent-termd` (gomuxai's terminal backend, on the
+Known clients outside this repository: rmuxai's `agent-termd` (its terminal backend, on the
 `g3d` and `g3d-wire` crates by git rev) and glyph3d-rs's `termd-client` (its own codec). A change
 to the wire or to those crates' public API is a change for them too.
 

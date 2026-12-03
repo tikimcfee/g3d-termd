@@ -1263,9 +1263,18 @@ fn a_capture_too_large_as_json_is_refused_and_the_connection_stays() {
             unwrap: None,
         }))
     };
+    // It stops reading once it is over, not after building the whole grid: the message says how
+    // far it got.
     let err = grid(&mut c, LINES).expect_err("a grid over max_frame was sent");
     assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
-    assert!(err.to_string().contains("runs"), "{err}");
+    let read: u32 = err
+        .to_string()
+        .split("the first ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no row count in {err}"));
+    assert!(read < LINES / 2, "read {read} of {} rows before refusing: {err}", LINES + 24);
     let _: Empty = c.request(Op::Ping).unwrap();
     let g = grid(&mut c, 100).unwrap();
     assert_eq!((g.rows, g.grid.len()), (124, 124));

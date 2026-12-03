@@ -115,6 +115,9 @@ pub mod code {
     /// (1.6) `create`: the namespace holds as many terminals as the daemon's engine could take
     /// back at its next start within its open-file limit. The message has the arithmetic.
     pub const TOO_MANY: &str = "too_many";
+    /// (1.7) The terminal's engine refused a read the op needed (a grid `capture`). Nothing
+    /// changed: the terminal and its program carry on. The message says what was being read.
+    pub const ENGINE_FAILED: &str = "engine_failed";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";

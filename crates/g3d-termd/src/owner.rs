@@ -1814,10 +1814,24 @@ impl Owner {
                     true
                 }
                 if c.format == Some(CaptureFormat::Grid) {
-                    let g = repaint::capture_grid(&self.term, history_rows, unwrap);
-                    send(out, req, &g, g.rows, || {
-                        format!("{} runs", g.grid.iter().map(|r| r.runs.len()).sum::<usize>())
-                    })
+                    match repaint::capture_grid(&self.term, history_rows, unwrap, frame::DEFAULT_MAX_FRAME) {
+                        Ok(g) => send(out, req, &g, g.rows, || {
+                            format!("{} runs", g.grid.iter().map(|r| r.runs.len()).sum::<usize>())
+                        }),
+                        Err(repaint::GridError::TooLarge { asked, read, bytes, max }) => {
+                            let msg = format!(
+                                "{asked} rows are over max_frame ({max} B) as a reply: the first {read} were {bytes} B \
+                                 already; ask for fewer rows"
+                            );
+                            reply_err(out, req, code::TOO_LARGE, msg);
+                            false
+                        }
+                        Err(repaint::GridError::Engine(e)) => {
+                            crate::log(&format!("terminal {}: a grid capture failed reading {e}", self.tref.id));
+                            reply_err(out, req, code::ENGINE_FAILED, format!("reading {e}"));
+                            false
+                        }
+                    }
                 } else {
                     let vt = c.format == Some(CaptureFormat::Vt);
                     let (text, rows) = repaint::capture(&self.term, vt, history_rows, unwrap);

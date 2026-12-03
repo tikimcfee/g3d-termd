@@ -249,6 +249,7 @@ Error codes, the same for every op:
 | `alt_screen` | `view` on a terminal showing its alternate screen, which has no scrollback |
 | `spawn_failed` | the program could not be started; `message` says why |
 | `too_many` | (1.6) `create`: the namespace holds as many terminals as the daemon could take back at its next start (after a crash, at an upgrade) within its open-file limit. `message` has the arithmetic: how many it holds and can hold, what each costs then, and the limit. A terminal that ends makes room for one; a higher limit (the daemon's hard `RLIMIT_NOFILE`) takes a new namespace |
+| `engine_failed` | (1.7) the terminal's engine refused a read the op needed (a `"grid"` `capture`: a cell it could not resolve). Nothing changed: the terminal and its program carry on, and `message` says what was being read. Trying again later may succeed |
 | `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
 | `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
@@ -576,22 +577,32 @@ Feature `capture_grid`. A client that doesn't find it in `WELCOME.features` does
 `cols`, `grid` and `cursor`, and no `text`:
 
 ```json
-{"req": 11, "ok": true, "rows": 3, "cols": 80,
+{"req": 11, "ok": true, "rows": 3, "cols": 12,
  "grid": [
   {"runs": [{"text": "hello "}, {"text": "world", "fg": 2, "attrs": ["bold"]}]},
-  {"wrapped": true, "runs": [{"text": "> ", "fg": "#80a0ff", "bg": 236}, {"text": "漢字 é", "attrs": ["underline_curly"], "underline_color": 9}]},
+  {"wrapped": true, "runs": [{"text": "> ", "fg": "#80a0ff", "bg": 236}, {"text": "漢字 é", "attrs": ["underline_curly"], "underline_color": 9}, {"text": "abcd"}]},
   {"runs": [{"text": "more"}]}
  ],
  "cursor": {"row": 2, "col": 4, "visible": true}}
 ```
 
+(A 12-column terminal: the wrapped row carries all its 12 cells, `漢` and `字` two each.)
+
 - `grid` has one entry per row read, top to bottom; with `unwrap: true`, one per line (rows the
-  terminal soft-wrapped are joined into one entry, as `"plain"` joins them).
+  terminal soft-wrapped are joined into one entry, as `"plain"` joins them). With `unwrap`, the
+  first entry can start mid-line, as `"plain"`'s first line can: the rows read begin where
+  `history_rows` reaches, which may be a wrapped line's second row.
 - A row's `runs` are its cells, left to right, in maximal spans of one style. `text` is the
   cells' characters: a wide character is in it once (its second cell adds nothing), a grapheme
   cluster whole (`e` and U+0301 are two code points of one cell), and a cell with no character
   is a space, so a gap inside a line is spaces. A cell that only has a background (an erase in a
-  colour) is a space in a run with that `bg`.
+  colour) is a space in a run with that `bg`. The cell a wide character that didn't fit left at
+  the end of a wrapped row is a space too, so every cell is in `text` but a wide character's
+  second.
+- `text` holds no control characters: no C0 (ESC among them), DEL or C1. A cell the program put
+  one in is U+FFFD. Any other Unicode the program printed is there as it printed it, format
+  characters included (bidi overrides, a ZWJ inside a grapheme cluster): a reader that shows
+  text somewhere they act (a terminal, a web page) handles them as it would any program output.
 - Trailing cells that are blank and in the default style are left out, as `"plain"` trims
   trailing spaces; a blank with a colour or attribute stays. An empty row is `"runs": []`.
 - `fg`, `bg`, `underline_color`: a palette index (a number, 0–255) or `"#rrggbb"`, as the
@@ -608,11 +619,15 @@ Feature `capture_grid`. A client that doesn't find it in `WELCOME.features` does
 - `cursor`: where the cursor is. `row` indexes `grid`; `col` is the cell column in that entry,
   counted from its start (with `unwrap`, across the joined rows: a cursor on the second row of
   an 80-column line at column 3 is `col` 83). `col` counts cells, not characters of `text`: a
-  wide character is two. `visible` is DEC mode 25. This daemon always sends it (the screen, where
-  the cursor is, is always read); a reader treats it as optional. On the alternate screen
-  everything describes that screen.
+  wide character is two. The cursor can be past the end of its row's runs (in the trimmed blanks,
+  or on an empty row): a reader that draws it pads the row with blanks to `col`. `visible` is
+  DEC mode 25. This daemon always sends it (the screen, where the cursor is, is always read); a
+  reader treats it as optional. On the alternate screen everything describes that screen, which
+  has no scrollback: `rows` is the screen's whatever `history_rows` asks.
 
-The `max_frame` check above applies to the grid as JSON; `too_large`'s message counts its runs.
+The `max_frame` check above applies to the grid as JSON. The daemon stops reading as soon as
+the rows read so far are over it, and answers `too_large`; its message says how far it got. A
+cell the engine can't read answers `engine_failed`, and the terminal carries on.
 
 ### `key` (1.2)
 

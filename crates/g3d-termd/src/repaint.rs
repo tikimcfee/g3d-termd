@@ -1,5 +1,6 @@
 //! Building `REPAINT` bytes and `capture` text from a terminal (PROTOCOL.md, "REPAINT").
 
+use g3d_wire::frame;
 use g3d_wire::msg::{CaptureGridReply, GridAttr, GridColor, GridCursor, GridRow, GridRun};
 use libghostty_vt::Terminal;
 use libghostty_vt::color::Rgb;
@@ -242,20 +243,41 @@ fn grid_row(text: &str, cells: &[GridCell], default: Style, wrapped: bool) -> Gr
     GridRow { wrapped, runs }
 }
 
+/// Why a grid capture has no reply.
+#[derive(Debug)]
+pub enum GridError {
+    /// The reply would be over `max` bytes as JSON: found once the first `read` of the `asked`
+    /// rows came to `bytes`, before reading the rest.
+    TooLarge { asked: u64, read: u64, bytes: usize, max: usize },
+    /// libghostty refused a read: what was read, where, and its error.
+    Engine(String),
+}
+
+/// A character as a grid's `text` carries it: a control character (C0, DEL, C1), which the
+/// engine may have stored in a cell, is U+FFFD, so `text` never holds one.
+fn shown(c: char) -> char {
+    if c.is_control() { char::REPLACEMENT_CHARACTER } else { c }
+}
+
 /// The screen plus up to `history_rows` scrollback rows as cells (PROTOCOL.md, `capture`'s
 /// `"grid"`). Reads every cell through a grid ref in this one pass: a ref is valid only until
-/// the terminal changes, and the caller holds the terminal throughout.
-pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridReply {
-    let cols = t.cols().expect("cols");
-    let rows = u32::from(t.rows().expect("rows"));
-    let total = t.total_rows().expect("total_rows") as u32;
-    let n = history_rows.min(total - rows);
-    let top = total - rows - n;
+/// the terminal changes, and the caller holds the terminal throughout. Stops with `TooLarge` as
+/// soon as the rows read so far are over `max` bytes as JSON, so a capture that can't be sent
+/// is never built whole.
+pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool, max: usize) -> Result<CaptureGridReply, GridError> {
+    use libghostty_vt::screen::cell::{Codepoint, ContentTag, HasStyling, HasText, Wide};
+    let fail = |what: String| move |e: libghostty_vt::Error| GridError::Engine(format!("{what}: {e}"));
+    let cols = t.cols().map_err(fail("cols".into()))?;
+    let rows = u32::from(t.rows().map_err(fail("rows".into()))?);
+    let total = t.total_rows().map_err(fail("total rows".into()))? as u32;
+    let n = history_rows.min(total.saturating_sub(rows));
+    let (active, top) = (total - rows, total - rows - n);
+    let asked = u64::from(rows + n);
     let default = Style::default();
     // The cursor in screen coordinates (its own are the active area's, the screen's last rows).
-    let (cur_x, cur_y) =
-        (u32::from(t.cursor_x().expect("cursor_x")), total - rows + u32::from(t.cursor_y().expect("cursor_y")));
-    let visible = t.is_cursor_visible().expect("cursor visible");
+    let cur_x = u32::from(t.cursor_x().map_err(fail("cursor x".into()))?);
+    let cur_y = active + u32::from(t.cursor_y().map_err(fail("cursor y".into()))?);
+    let visible = t.is_cursor_visible().map_err(fail("cursor visibility".into()))?;
 
     let mut grid = Vec::new();
     let mut cursor = None;
@@ -263,6 +285,8 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridRep
     let mut cells: Vec<GridCell> = Vec::with_capacity(usize::from(cols));
     let mut chars = vec!['\0'; 16];
     let mut line_top = top;
+    // The reply's JSON so far: its fields and brackets (an overestimate), then each row's own.
+    let mut bytes = 128;
     for y in top..total {
         if y == cur_y {
             cursor = Some(GridCursor {
@@ -273,27 +297,38 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridRep
         }
         let mut wrapped = false;
         for x in 0..cols {
-            let g = t.grid_ref(Point::Screen(Coordinate { x, y })).expect("a point on the screen");
+            // Screen rows by the active area, history rows by the history: libghostty resolves
+            // a point by walking its pages from that area's top.
+            let p = if y >= active {
+                Point::Active(Coordinate { x, y: y - active })
+            } else {
+                Point::History(Coordinate { x, y })
+            };
+            let at_cell = || format!("the cell at column {x} of row {y}");
+            let g = t.grid_ref(p).map_err(fail(at_cell()))?;
             if x == 0 {
-                wrapped = g.row().and_then(|r| r.is_wrapped()).expect("row wrap");
+                wrapped = g.row().and_then(|r| r.is_wrapped()).map_err(fail(format!("row {y}")))?;
             }
-            let cell = g.cell().expect("cell");
-            // A wide character's second cell, or the blank a wide character that didn't fit left
-            // at a row's end: the character is in its own cell (or the next row's).
-            if matches!(cell.wide().expect("cell width"), CellWide::SpacerTail | CellWide::SpacerHead) {
+            let cell = g.cell().map_err(fail(at_cell()))?;
+            let (wide, styled, tag, has_text, cp) =
+                cell.get_multi((Wide, HasStyling, ContentTag, HasText, Codepoint)).map_err(fail(at_cell()))?;
+            // A wide character's second cell: the character is in its first. (A spacer head, the
+            // cell a wide character that didn't fit left at a row's end, is a blank like any.)
+            if wide == CellWide::SpacerTail {
                 continue;
             }
-            let mut style = if cell.has_styling().expect("cell styling") { g.style().expect("style") } else { default };
-            let tag = cell.content_tag().expect("content tag");
+            let mut style = if styled { g.style().map_err(fail(at_cell()))? } else { default };
             match tag {
                 CellContentTag::BgColorPalette => {
-                    style.bg_color = StyleColor::Palette(cell.bg_color_palette().expect("bg"))
+                    style.bg_color = StyleColor::Palette(cell.bg_color_palette().map_err(fail(at_cell()))?)
                 }
-                CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(cell.bg_color_rgb().expect("bg")),
+                CellContentTag::BgColorRgb => {
+                    style.bg_color = StyleColor::Rgb(cell.bg_color_rgb().map_err(fail(at_cell()))?)
+                }
                 _ => {}
             }
             let at = text.len();
-            let blank = if !cell.has_text().expect("has text") {
+            let blank = if !has_text {
                 text.push(' ');
                 true
             } else if tag == CellContentTag::CodepointGrapheme {
@@ -304,11 +339,11 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridRep
                     }
                     r => r,
                 }
-                .expect("graphemes");
-                text.extend(&chars[..len]);
+                .map_err(fail(at_cell()))?;
+                text.extend(chars[..len].iter().map(|&c| shown(c)));
                 false
             } else {
-                let c = char::from_u32(cell.codepoint().expect("codepoint")).unwrap_or(char::REPLACEMENT_CHARACTER);
+                let c = shown(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
                 text.push(c);
                 c == ' '
             };
@@ -317,10 +352,15 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool) -> CaptureGridRep
         if unwrap && wrapped && y + 1 < total {
             continue;
         }
-        grid.push(grid_row(&text, &cells, default, wrapped && !unwrap));
+        let row = grid_row(&text, &cells, default, wrapped && !unwrap);
+        bytes += frame::json_len(&row) + 1;
+        if bytes > max {
+            return Err(GridError::TooLarge { asked, read: u64::from(y + 1 - top), bytes, max });
+        }
+        grid.push(row);
         text.clear();
         cells.clear();
         line_top = y + 1;
     }
-    CaptureGridReply { rows: u64::from(rows + n), cols, grid, cursor }
+    Ok(CaptureGridReply { rows: asked, cols, grid, cursor })
 }

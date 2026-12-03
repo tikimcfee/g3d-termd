@@ -174,3 +174,59 @@ fn a_grid_capture_has_history_and_wrapped_rows_joined_with_unwrap() {
     assert_eq!(rows(&g)[0], json!({"runs": [{"text": "0123456789abc"}]}));
     assert_eq!(g.cursor, Some(GridCursor { row: 0, col: 11, visible: true }));
 }
+
+/// A control character the engine stored in a cell (DEL prints as a narrow character) is U+FFFD
+/// in `text`: a grid never carries one, whatever the engine keeps.
+#[test]
+fn a_grid_capture_has_no_control_characters() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    show(&mut c, "del", 20, 3, "a\x7fb\u{85}c END");
+    let g = grid_when(&mut c, "del", 0, false, "END");
+    let text: String = g.grid[0].runs.iter().map(|r| r.text.as_str()).collect();
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+    assert!(text.starts_with("a\u{fffd}b"), "{text:?}");
+}
+
+/// A wide character that doesn't fit at the end of a row goes to the next and leaves a blank
+/// cell (a spacer head) behind: that cell is a space, so the wrapped row has all its cells and
+/// the cursor's column, counted in cells, matches the text with and without `unwrap`.
+#[test]
+fn a_wide_character_at_the_wrap_column_leaves_a_space() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    show(&mut c, "wide", 10, 3, "123456789漢x");
+    let g = grid_when(&mut c, "wide", 0, false, "漢x");
+    assert_eq!(
+        rows(&g)[..2],
+        [json!({"wrapped": true, "runs": [{"text": "123456789 "}]}), json!({"runs": [{"text": "漢x"}]})]
+    );
+    assert_eq!(g.cursor, Some(GridCursor { row: 1, col: 3, visible: true }));
+
+    let g = grid(&mut c, "wide", 0, true);
+    assert_eq!(rows(&g)[0], json!({"runs": [{"text": "123456789 漢x"}]}));
+    // 9 + the space + 漢's two cells + x: the cursor is after x, at cell 13 of the line.
+    assert_eq!(g.cursor, Some(GridCursor { row: 0, col: 13, visible: true }));
+}
+
+/// On the alternate screen the grid is that screen, which has no scrollback, whatever
+/// `history_rows` asks; a cursor in a row's trimmed blanks is past its runs.
+#[test]
+fn a_grid_capture_of_the_alternate_screen() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let screen = "m0\r\nm1\r\nm2\r\nm3\r\nm4\r\nm5\x1b[?1049h\x1b[Halt\x1b[3;1HEND\x1b[2;7H";
+    show(&mut c, "alt", 10, 4, screen);
+    let g = grid_when(&mut c, "alt", 100, false, "END");
+    assert_eq!((g.rows, g.grid.len()), (4, 4));
+    assert_eq!(
+        rows(&g),
+        [
+            json!({"runs": [{"text": "alt"}]}),
+            json!({"runs": []}),
+            json!({"runs": [{"text": "END"}]}),
+            json!({"runs": []}),
+        ]
+    );
+    assert_eq!(g.cursor, Some(GridCursor { row: 1, col: 6, visible: true }));
+}

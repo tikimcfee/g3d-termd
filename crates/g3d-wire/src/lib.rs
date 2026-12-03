@@ -346,7 +346,13 @@ mod tests {
             example,
             "a field in the example the type doesn't carry, or the reverse"
         );
-        assert_eq!((body.rows, body.cols, body.grid.len()), (3, 80, 3));
+        assert_eq!((body.rows, body.cols, body.grid.len()), (3, 12, 3));
+        // A wrapped row carries all its cells (a wide character two): the example is whole.
+        let width = |t: &str| {
+            t.chars().map(|c| if c == '漢' || c == '字' { 2 } else { 1 }).sum::<u16>()
+                - t.chars().filter(|&c| c == '\u{301}').count() as u16
+        };
+        assert_eq!(body.grid[1].runs.iter().map(|r| width(&r.text)).sum::<u16>(), body.cols);
         let row = &body.grid[1];
         assert!(row.wrapped && !body.grid[0].wrapped);
         assert_eq!(row.runs[0].fg, Some(GridColor::Rgb(0x80, 0xa0, 0xff)));

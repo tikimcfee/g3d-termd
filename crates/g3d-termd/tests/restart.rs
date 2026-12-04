@@ -663,3 +663,128 @@ fn the_holders_death_ends_every_shell_loudly() {
     );
     assert!(d.log().contains("the holder closed the link"), "the brain says why it left: {}", d.log());
 }
+
+/// A daemon for the hold link's send tests: terminals saved every 100 ms, `env` its hooks.
+#[cfg(feature = "test-hooks")]
+fn link_daemon(env: &'static [(&'static str, &'static str)], extra: &[&str]) -> Daemon {
+    let mut args = vec!["--idle-exit", "0", "--snapshot-interval-ms", "100"];
+    args.extend_from_slice(extra);
+    Daemon::start_cmd(&args, move |cmd, _| {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+    })
+}
+
+/// `cat` terminals with output, each with a saved screen (so a brain's start is handed each with
+/// its PTY and its saved screens), then the brain killed: the next one starts from the holder.
+#[cfg(feature = "test-hooks")]
+fn saved_cats_then_crash(d: &Daemon, ids: &[&str]) -> (String, Vec<CreateReply>) {
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let ts: Vec<CreateReply> =
+        ids.iter().map(|id| create(&mut c, id, &["sh", "-c", "seq 1 50; exec cat"], 40, 5)).collect();
+    wait_until(15, "every terminal's screen saved", || {
+        let st: StatusReply = c.request(Op::Status).unwrap();
+        ids.iter().all(|id| st.status.terminals.iter().any(|t| t.id == *id && t.saved_seq.is_some_and(|s| s > 0)))
+    });
+    kill(brain, libc::SIGKILL);
+    (instance, ts)
+}
+
+/// The terminal answers: typed text comes back from `cat`.
+#[cfg(feature = "test-hooks")]
+fn answers(c: &mut Client, id: &str) {
+    let s = subscribe(c, id, Role::Attach, None);
+    c.input(s.handle, b"still here\r").unwrap();
+    let mut seen = Seen::default();
+    read_until(c, &mut seen, 10, |s| contains(&s.output, b"still here\r\nstill here"));
+}
+
+/// A send with fds that the link says is full with `EMSGSIZE` (macOS does, while the peer hasn't
+/// read enough: `link::is_full`) waits for room and goes, both ways: the holder's to a starting
+/// brain (welcome, each terminal) and the brain's to the holder (saved screens). Taken for a
+/// broken link, it stopped a handover midway and every brain after it waited for the rest.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_link_full_with_emsgsize_waits_for_room_both_ways() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_FULL", "4")], &[]);
+    let (instance, ts) = saved_cats_then_crash(&d, &["a", "b", "c"]);
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "the next brain", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(2)
+    });
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    assert_eq!(st.status.terminals.len(), 3);
+    let log = d.log();
+    assert!(!log.contains("refused") && !log.contains("dropping its link"), "{log}");
+    assert!(log.contains("restored 3 terminal(s)") && !log.contains("3 blank"), "{log}");
+    for (t, id) in ts.iter().zip(["a", "b", "c"]) {
+        assert!(pid_alive(t.pid));
+        answers(&mut c, id);
+    }
+}
+
+/// A terminal the link refuses with its saved screens goes with its PTY alone: the brain starts
+/// it blank and it serves on.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_with_its_saved_screens_goes_with_its_pty_alone() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:1")], &[]);
+    let (instance, _) = saved_cats_then_crash(&d, &["a", "b"]);
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "the next brain", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(2)
+    });
+    let log = d.log();
+    assert!(log.contains("terminal a with its PTY and") && log.contains("sending it with its PTY alone"), "{log}");
+    assert!(log.contains("restored 2 terminal(s): 0 exact, 0 from snapshots, 2 blank"), "{log}");
+    answers(&mut c, "a");
+    answers(&mut c, "b");
+}
+
+/// A terminal the link refuses even alone is left out of that brain's start, not every terminal
+/// with it: the brain serves, its program keeps running in the holder.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_alone_is_left_out_and_the_brain_serves() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")], &[]);
+    let (instance, ts) = saved_cats_then_crash(&d, &["a", "b"]);
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "the next brain", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(2)
+    });
+    let log = d.log();
+    assert!(log.contains("this brain goes without it"), "{log}");
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    assert!(st.status.terminals.is_empty(), "{:?}", st.status.terminals);
+    assert!(ts.iter().all(|t| pid_alive(t.pid)), "the programs run on in the holder");
+    create(&mut c, "new", &["cat"], 40, 5);
+    answers(&mut c, "new");
+}
+
+/// What a brain can't start without (its welcome) refused by the link: the brain is killed at
+/// once and the refusal said, so the restarts count to `brain_failed` in seconds, where a brain
+/// left waiting met only the watchdog, 30 s at a time, forever.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_refused_welcome_kills_the_brain_at_once_and_says_why() {
+    let d = link_daemon(
+        &[("G3D_TERMD_TEST_SEND_REFUSE", "welcome:1")],
+        &["--brain-start-burst", "3", "--brain-restart-delay-ms", "50", "--brain-failed-backoff", "600"],
+    );
+    let t0 = Instant::now();
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    let log = d.log();
+    assert!(log.contains("sending \"welcome\" with 2 fd(s) was refused") && log.contains("killing it"), "{log}");
+    assert!(!log.contains("watchdog"), "{log}");
+}

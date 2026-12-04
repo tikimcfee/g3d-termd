@@ -28,6 +28,23 @@ pub fn open_now() -> Option<u64> {
     Some(listed.saturating_sub(1)) // the listing's own
 }
 
+/// The descriptors this process has open beyond stdio and `hold` (the hold link), by number:
+/// at a brain's start, what it inherited that the holder didn't mean it to (all it means is the
+/// link; everything else of the holder's is close-on-exec, and comes over the link). `None`
+/// where they can't be listed.
+pub fn inherited(hold: i32) -> Option<Vec<i32>> {
+    let listed: Vec<i32> =
+        std::fs::read_dir("/dev/fd").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    // The listing's own descriptor is closed by now: what is still open was there before it.
+    // SAFETY: F_GETFD only asks whether the number is open.
+    Some(
+        listed
+            .into_iter()
+            .filter(|&fd| fd > 2 && fd != hold && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+            .collect(),
+    )
+}
+
 /// What a brain starting with this namespace's terminals keeps free beside them: its own
 /// comings and goings while it restores (the log reopened, a file read).
 pub const START_RESERVE: u64 = 8;

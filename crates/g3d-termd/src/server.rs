@@ -175,8 +175,22 @@ async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
 
 /// `g3d-termd --brain`: take what the holder hands over, restore every terminal, serve.
 pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, log_path: PathBuf) -> ! {
+    // Before this brain opens anything of its own.
+    let inherited = fds::inherited(fd);
     g3d_hold::log::set_role("brain");
     g3d_hold::log::set_file(&log_path, args.log_max_bytes);
+    // All a brain is meant to inherit is its hold link: what the holder hands it comes over that.
+    // Anything more is the holder's, open here by mistake (a PTY that then never hangs up).
+    match inherited {
+        Some(v) if !v.is_empty() => crate::log(&format!(
+            "open files: started with {} descriptor(s) beyond stdio and the hold link, which the holder \
+             should have kept to itself: {:?}",
+            v.len(),
+            &v[..v.len().min(32)]
+        )),
+        Some(_) => {}
+        None => crate::log("open files: /dev/fd can't be listed; what this brain inherited is unknown"),
+    }
     // SAFETY: plain signal dispositions, set before any other thread exists.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);

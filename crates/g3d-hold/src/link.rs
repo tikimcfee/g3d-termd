@@ -48,6 +48,10 @@ pub fn send_some(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
     let flags = SendFlags::NOSIGNAL;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let flags = SendFlags::empty();
+    #[cfg(feature = "test-hooks")]
+    if !fds.is_empty() && test_send_full() {
+        return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+    }
     loop {
         match rustix::net::sendmsg(sock, &[IoSlice::new(bytes)], &mut control, flags) {
             Ok(n) => return Ok(n),
@@ -57,14 +61,63 @@ pub fn send_some(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
     }
 }
 
+/// The link has no room for this send now: send it again once the socket is writable. macOS
+/// also says so, for a send with fds, with `EMSGSIZE`: on a unix stream socket XNU shrinks the
+/// sender's limit (`sb_hiwat`, 8 KiB by default) by every byte the peer hasn't read yet, and
+/// `sosendcheck` refuses a message whose control part (16 bytes for one fd) is larger than what
+/// is left, with `EMSGSIZE`, ahead of its would-block test (xnu-12377, `uipc_usrreq.c`
+/// `uipc_send`, `uipc_socket.c` `sosendcheck`). It passes once the peer reads. A holder that took
+/// it for a broken link stopped mid-handover, with a brain waiting for the rest until the
+/// watchdog, at every restart. The control part of one message here (16 fds at most) is far
+/// below any send limit, so on this link `EMSGSIZE` with fds never means anything else.
+pub fn is_full(e: &io::Error, with_fds: bool) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || (with_fds && e.raw_os_error() == Some(libc::EMSGSIZE))
+}
+
 /// Sends a whole message on a blocking socket.
 pub fn send_blocking(sock: BorrowedFd<'_>, msg: &serde_json::Value, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     let bytes = encode(msg, fds.len());
-    let mut off = send_some(sock, &bytes, fds)?;
+    let mut off = loop {
+        match send_some(sock, &bytes, fds) {
+            // A blocking send that is full waits in the kernel; `EMSGSIZE` (macOS) doesn't: wait
+            // for room here, then send again.
+            Err(e) if is_full(&e, !fds.is_empty()) => wait_writable(sock)?,
+            r => break r?,
+        }
+    };
     while off < bytes.len() {
         off += send_some(sock, &bytes[off..], &[])?;
     }
     Ok(())
+}
+
+/// Until `sock` is writable (the peer has read enough).
+fn wait_writable(sock: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        match poll(&mut [PollFd::new(&sock, PollFlags::OUT)], None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): `G3D_TERMD_TEST_SEND_FULL=<n>` makes this
+/// process's first `n` sends with fds fail with `EMSGSIZE`, as macOS fails them while the peer
+/// hasn't read (`is_full`).
+#[cfg(feature = "test-hooks")]
+fn test_send_full() -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LEFT: AtomicI64 = AtomicI64::new(-1);
+    if LEFT.load(Ordering::SeqCst) == -1 {
+        let n = (std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1"))
+            .then(|| std::env::var("G3D_TERMD_TEST_SEND_FULL").ok()?.parse::<i64>().ok())
+            .flatten()
+            .unwrap_or(0);
+        let _ = LEFT.compare_exchange(-1, n, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    LEFT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1)).is_ok()
 }
 
 /// Sets close-on-exec on an fd that arrived without it (macOS has no `MSG_CMSG_CLOEXEC`).

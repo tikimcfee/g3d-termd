@@ -136,6 +136,47 @@ fn take_lock(socket: &Path) -> std::fs::File {
     f
 }
 
+fn holder_info_path(socket: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.holder", socket.display()))
+}
+
+/// Advertises this holder's rescue signal (`SIGUSR1`) beside `<socket>.lock` with its own
+/// exclusive `flock`. Keeping `<socket>.lock` strictly `<pid>\n` preserves older clients and
+/// scripts; holding `flock` on `<socket>.holder` with `FD_CLOEXEC` (never passed across `execv`)
+/// proves to a rescue client that the live process holding `<socket>.lock` is a holder whose
+/// `SIGUSR1` handler is installed — immune to stale files, PID reuse, and downgrades to older
+/// binaries.
+fn advertise_holder(socket: &Path, version: &str, instance: &str, upgrades: u64) -> Option<std::fs::File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let path = holder_info_path(socket);
+    let fd = match rustix::fs::open(&path, OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            log(&format!("holder info {}: {e}; rescue signal will not be advertised", path.display()));
+            return None;
+        }
+    };
+    let mut f = std::fs::File::from(fd);
+    // Blocking flock: we already own `<socket>.lock`, so only a rescue client probing for a few
+    // microseconds could contend briefly.
+    if let Err(e) = rustix::fs::flock(&f, FlockOperation::LockExclusive) {
+        log(&format!("lock {}: {e}; rescue signal will not be advertised", path.display()));
+        return None;
+    }
+    let body = json!({
+        "pid": std::process::id(),
+        "instance": instance,
+        "rescue": "USR1",
+        "version": version,
+        "upgrades": upgrades,
+    });
+    let _ = f.set_len(0);
+    let _ = f.rewind();
+    let _ = writeln!(f, "{body}");
+    Some(f)
+}
+
 /// Double-forks into the background (DESIGN.md, "Who starts it"). Runs before anything else.
 fn daemonize(log_path: &Path, keep: &[i32]) {
     use std::os::unix::fs::PermissionsExt;
@@ -203,7 +244,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 
 /// The signals the holder handles: blocked across its re-exec, so one that arrives then waits for
 /// the new image's handlers (a blocked signal stays pending across `execve`).
-const HANDLED: [i32; 3] = [libc::SIGCHLD, libc::SIGHUP, libc::SIGTERM];
+const HANDLED: [i32; 4] = [libc::SIGCHLD, libc::SIGHUP, libc::SIGTERM, libc::SIGUSR1];
 
 fn mask_handled(how: i32) {
     // SAFETY: a signal set we own, applied to this (single-threaded) process.
@@ -316,6 +357,10 @@ struct Peer {
     out: VecDeque<(Vec<u8>, Vec<Kept>, usize)>,
     eof: bool,
     hello: bool,
+    /// True once this brain has sent at least one `alive` (meaning it finished startup and is
+    /// serving connections). A brain that has never sent `alive` serves nobody and may be killed
+    /// by a rescue `SIGUSR1`.
+    served: bool,
     /// Its hold protocol minor, from its hello: what it understands of what later minors added.
     hold_minor: u64,
     engine: String,
@@ -453,6 +498,23 @@ struct Upgrade {
     holder: Option<PathBuf>,
 }
 
+/// Rescue re-exec (`SIGUSR1`, `g3d upgrade --holder --rescue`): re-exec the holder into `self.exe`
+/// without a serving brain, keeping every terminal.
+enum Rescue {
+    /// Killing an unserving brain before checking the record and re-execing.
+    KillingBrain,
+    /// Running the trial `--check-holder-record` against `self.exe` (bounded by `upgrade_deadline`).
+    Checking { deadline: Instant },
+}
+
+/// A holder re-exec ready to run once pending signals already read have been handled (`reexec`).
+struct ExecDue {
+    binary: PathBuf,
+    old_brain: Option<i32>,
+    /// True after a brain's clean handoff (`g3d upgrade --holder`); false on a rescue re-exec.
+    handoff: bool,
+}
+
 /// A `--check-holder-record` run of a holder upgrade's binary: its pid, its answer (stdout and
 /// stderr) as it arrives, and its end.
 struct Check {
@@ -553,6 +615,9 @@ struct Holder {
     listener: Kept,
     /// The namespace's lock, held until the namespace leaves ([`Holder::leave_path`]).
     lock: Option<std::fs::File>,
+    /// `<socket>.holder`: locked (`flock`) while this holder runs, advertising rescue re-exec.
+    /// Always `FD_CLOEXEC` (never passed across `execv`).
+    holder_info: Option<std::fs::File>,
     marks: Kept,
     sig: OwnedFd,
     nofile: libc::rlim_t,
@@ -564,6 +629,7 @@ struct Holder {
     brain: Option<Peer>,
     candidate: Option<Peer>,
     upgrade: Option<Upgrade>,
+    rescue: Option<Rescue>,
     /// Brains started (1 for the first); the running brain's generation.
     generation: u64,
     /// Brains replaced, by cause: crashed (exited without a handoff), killed by the watchdog, or
@@ -591,9 +657,9 @@ struct Holder {
     candidate_lost: Option<(String, i32)>,
     /// SIGTERM: the brain was asked to shut down; past this, the holder does it itself.
     shutdown_at: Option<Instant>,
-    /// A holder upgrade's old brain has gone: the re-exec into this binary, done once the signals
-    /// already delivered have been handled (`reexec`), so none is lost across the exec.
-    exec_due: Option<(PathBuf, i32)>,
+    /// A holder re-exec ready to run once the signals already delivered have been handled
+    /// (`reexec`), so none is lost across the exec.
+    exec_due: Option<ExecDue>,
     /// When the namespace last had no brain and no terminals.
     idle_since: Option<Instant>,
     restamped: Instant,
@@ -645,6 +711,8 @@ pub fn run(cfg: Config) -> ! {
     let _ = writeln!(lock, "{}", std::process::id());
     let nofile = raise_nofile(false);
     let sig = install_signals();
+    let instance = random_hex();
+    let holder_info = advertise_holder(&cfg.socket, &cfg.version, &instance, 0);
     let marks = shm::create("g3d-termd seq_marks", cfg.max_terminals * MARK_BYTES)
         .unwrap_or_else(|e| die(&format!("seq_marks: {e}")));
     #[cfg(target_os = "linux")]
@@ -676,10 +744,11 @@ pub fn run(cfg: Config) -> ! {
         exe,
         listener: Rc::new(listener),
         lock: Some(lock),
+        holder_info,
         marks: Rc::new(marks),
         sig,
         nofile,
-        instance: random_hex(),
+        instance,
         started_at: ms_now(),
         terms: BTreeMap::new(),
         next_handle: 1,
@@ -687,6 +756,7 @@ pub fn run(cfg: Config) -> ! {
         brain: None,
         candidate: None,
         upgrade: None,
+        rescue: None,
         generation: 0,
         restarts: Restarts::default(),
         next_start: json!({"reason": "first"}),
@@ -743,6 +813,8 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
     let sig = install_signals();
     // The previous image blocked them for its exec: what arrived since is delivered now.
     mask_handled(libc::SIG_UNBLOCK);
+    let holder_info =
+        lock.is_some().then(|| advertise_holder(&cfg.socket, &cfg.version, &rec.instance, rec.upgrades)).flatten();
     #[cfg(target_os = "linux")]
     // SAFETY: as in run().
     unsafe {
@@ -829,8 +901,9 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         .map(|l| Leftover { handle: l.handle, id: l.id.clone(), pid: l.pid, tree: tree(&l.tree), since: l.since })
         .collect();
     log(&format!(
-        "{} holder resumed from {} (hold {}.{}): {} terminal(s), instance {}, brain generation {} next",
+        "{} holder resumed{} from {} (hold {}.{}): {} terminal(s), instance {}, brain generation {} next",
         cfg.version,
+        if rec.handoff { "" } else { " (rescue)" },
         rec.version,
         rec.hold[0],
         rec.hold[1],
@@ -852,6 +925,7 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         exe,
         listener: Rc::new(listener),
         lock,
+        holder_info,
         marks: Rc::new(marks),
         sig,
         nofile: rec.nofile,
@@ -863,6 +937,7 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         brain: None,
         candidate: None,
         upgrade: None,
+        rescue: None,
         generation: rec.generation,
         restarts: Restarts {
             crash: rec.restarts.crash,
@@ -1014,8 +1089,8 @@ impl Holder {
                 self.exits.drain();
                 self.check_trees();
             }
-            if let Some((binary, old)) = self.exec_due.take() {
-                self.reexec(&binary, old);
+            if let Some(due) = self.exec_due.take() {
+                self.reexec(due);
             }
         }
     }
@@ -1038,6 +1113,9 @@ impl Holder {
         at.extend(self.refused.front().map(|r| r.1));
         at.extend(self.shutdown_at);
         at.extend(self.upgrade.as_ref().map(|u| u.deadline));
+        if let Some(Rescue::Checking { deadline }) = self.rescue {
+            at.push(deadline);
+        }
         for c in &self.closing {
             if c.stage == 0 {
                 at.push(c.at + self.cfg.kill_term_after);
@@ -1068,13 +1146,18 @@ impl Holder {
         while self.refused.front().is_some_and(|r| now >= r.1) {
             self.refused.pop_front();
         }
-        if self.restart_at.is_some_and(|t| now >= t) && self.brain.is_none() && self.ending.is_none() {
+        if self.restart_at.is_some_and(|t| now >= t)
+            && self.brain.is_none()
+            && self.ending.is_none()
+            && self.rescue.is_none()
+        {
             self.restart_at = None;
             self.start_brain();
         }
         if let Some((_, at)) = &self.failed
             && now >= *at
             && self.brain.is_none()
+            && self.rescue.is_none()
         {
             self.failed = None;
             log("retrying the failed brain");
@@ -1092,6 +1175,12 @@ impl Holder {
         {
             let why = format!("the candidate was not ready within {:?}", self.cfg.upgrade_deadline);
             self.abort_upgrade(&why);
+        }
+        if let Some(Rescue::Checking { deadline }) = self.rescue
+            && now >= deadline
+        {
+            let why = format!("the binary's record check did not answer within {:?}", self.cfg.upgrade_deadline);
+            self.abort_rescue(&why);
         }
         if !self.cfg.watchdog.is_zero() {
             for w in [Who::Brain, Who::Candidate] {
@@ -1137,7 +1226,11 @@ impl Holder {
         }
         if now.duration_since(self.restamped) >= Duration::from_secs(3600) && self.lock.is_some() {
             self.restamped = now;
-            for p in [self.cfg.socket.clone(), PathBuf::from(format!("{}.lock", self.cfg.socket.display()))] {
+            for p in [
+                self.cfg.socket.clone(),
+                PathBuf::from(format!("{}.lock", self.cfg.socket.display())),
+                holder_info_path(&self.cfg.socket),
+            ] {
                 if let Ok(c) = CString::new(p.as_os_str().as_bytes()) {
                     // SAFETY: utimes(path, NULL) sets both times to now.
                     unsafe { libc::utimes(c.as_ptr(), std::ptr::null()) };
@@ -1146,7 +1239,7 @@ impl Holder {
         }
         // Idle exit while no brain runs (a running brain applies it itself). A leftover keeps the
         // namespace: its end would end the person's job.
-        if self.brain.is_none() && self.terms.is_empty() && self.leftovers.is_empty() {
+        if self.brain.is_none() && self.terms.is_empty() && self.leftovers.is_empty() && self.rescue.is_none() {
             let s = *self.idle_since.get_or_insert(now);
             if !self.cfg.idle_exit.is_zero() && now.duration_since(s) >= self.cfg.idle_exit {
                 self.end(&format!("no terminals, no leftovers and no brain for {:?}", self.cfg.idle_exit));
@@ -1172,7 +1265,9 @@ impl Holder {
         match s {
             libc::SIGCHLD => self.reap(),
             libc::SIGHUP => {
-                if self.brain.is_none() {
+                if self.rescue.is_some() {
+                    log("SIGHUP: rescue re-exec is running; ignored");
+                } else if self.brain.is_none() {
                     log("SIGHUP: starting the brain now");
                     self.failed = None;
                     self.restart_at = None;
@@ -1183,6 +1278,7 @@ impl Holder {
                     log("SIGHUP: the brain is running; nothing to retry");
                 }
             }
+            libc::SIGUSR1 => self.start_rescue(),
             libc::SIGTERM => {
                 if self.shutdown_at.is_some() || self.ending.is_some() {
                     return;
@@ -1193,6 +1289,12 @@ impl Holder {
                 // its commit ends when the old brain has gone (`brain_exited`).
                 if self.upgrade.as_ref().is_some_and(|u| u.stage != Stage::Committing) {
                     self.abort_upgrade("SIGTERM: the namespace is ending");
+                }
+                if self.rescue.take().is_some() {
+                    if let Some(c) = self.check.take() {
+                        c.kill();
+                    }
+                    log("rescue aborted: SIGTERM: the namespace is ending");
                 }
                 self.leave_path();
                 match &mut self.brain {
@@ -1274,6 +1376,7 @@ impl Holder {
             out: VecDeque::new(),
             eof: false,
             hello: false,
+            served: false,
             hold_minor: 0,
             engine: String::new(),
             last_alive: now,
@@ -1330,7 +1433,8 @@ impl Holder {
     fn refuse_connections(&mut self) {
         let why = self.failed.as_ref().map(|f| f.0.clone()).unwrap_or_default();
         let msg = format!(
-            "termd's brain is not running: {why}; the shells are alive; log {}; holder pid {} (SIGHUP retries now)",
+            "termd's brain is not running: {why}; the shells are alive; log {}; holder pid {} \
+             (SIGHUP retries now; g3d upgrade --holder --rescue re-execs the holder)",
             self.cfg.log.display(),
             std::process::id()
         );
@@ -1613,7 +1717,13 @@ impl Holder {
                     }
                 }
             }
-            "alive" => {}
+            "alive" => {
+                if w == Who::Brain
+                    && let Some(b) = &mut self.brain
+                {
+                    b.served = true;
+                }
+            }
             "spawn" if w == Who::Brain => self.spawn(&m),
             "kill" if w == Who::Brain => {
                 let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -1926,6 +2036,10 @@ impl Holder {
             .as_ref()
             .and_then(|u| u.holder.clone())
             .ok_or_else(|| std::io::Error::other("no holder upgrade"))?;
+        self.run_check_binary(&binary, last, "upgrade")
+    }
+
+    fn run_check_binary(&mut self, binary: &Path, last: bool, who: &str) -> std::io::Result<()> {
         let rec = self.record(last);
         let rfd = shm::create_from("g3d-termd holder record", &record::encode(&rec))?;
         let mut keep = rec.fds();
@@ -1966,12 +2080,71 @@ impl Holder {
         drop(wr);
         drop(rfd);
         log(&format!(
-            "upgrade: {} reads the {} record (pid {pid})",
+            "{who}: {} reads the {} record (pid {pid})",
             binary.display(),
             if last { "final" } else { "trial" }
         ));
         self.check = Some(Check { pid, out: rd, buf: Vec::new(), eof: false, status: None, last });
         Ok(())
+    }
+
+    /// Rescue re-exec (`SIGUSR1`, `g3d upgrade --holder --rescue`): re-execs the holder into the
+    /// binary on disk (`self.exe`) keeping every terminal, without a serving brain. Refuses a
+    /// serving brain (`served == true`); kills and reaps an unserving/wedged brain first; runs
+    /// the trial `--check-holder-record` before committing to `execv`.
+    fn start_rescue(&mut self) {
+        if self.ending.is_some() || self.shutdown_at.is_some() {
+            log("SIGUSR1: the namespace is ending; ignored");
+            return;
+        }
+        if self.rescue.is_some() || self.exec_due.is_some() {
+            log("SIGUSR1: rescue re-exec is already running; ignored");
+            return;
+        }
+        if self.upgrade.is_some() {
+            log("SIGUSR1: an upgrade is already running; ignored");
+            return;
+        }
+        if let Some(b) = &self.brain {
+            if b.served {
+                log(&format!("SIGUSR1: brain pid {} is serving; use g3d upgrade --holder", b.pid));
+                return;
+            }
+            log(&format!(
+                "SIGUSR1: brain pid {} has not answered alive; killing it before rescue re-exec into {}",
+                b.pid,
+                self.exe.display()
+            ));
+            self.restart_at = None;
+            self.failed = None;
+            self.rescue = Some(Rescue::KillingBrain);
+            b.signal(libc::SIGKILL);
+            return;
+        }
+        log(&format!("SIGUSR1: rescue re-exec into {}; it reads a trial record first", self.exe.display()));
+        self.restart_at = None;
+        self.start_rescue_check();
+    }
+
+    fn start_rescue_check(&mut self) {
+        let exe = self.exe.clone();
+        self.rescue = Some(Rescue::Checking { deadline: Instant::now() + self.cfg.upgrade_deadline });
+        if let Err(e) = self.run_check_binary(&exe, false, "rescue") {
+            self.abort_rescue(&format!("the record check could not start: {e}"));
+        }
+    }
+
+    fn abort_rescue(&mut self, why: &str) {
+        if self.rescue.take().is_none() {
+            return;
+        }
+        if let Some(c) = self.check.take() {
+            c.kill();
+        }
+        log(&format!("rescue FAILED: {why}; this holder keeps every terminal alive"));
+        if self.failed.is_none() && self.brain.is_none() && self.restart_at.is_none() && self.ending.is_none() {
+            self.restart_at = Some(Instant::now() + self.cfg.restart_delay);
+        }
     }
 
     fn read_check(&mut self) {
@@ -2015,10 +2188,24 @@ impl Holder {
                 .map(str::to_owned)
                 .unwrap_or_else(|| text.trim().lines().last().unwrap_or("").to_owned());
             let (_, how) = describe_status(c.status.unwrap_or(0));
-            return self.abort_upgrade(&format!("the new holder refused this holder's record ({how}): {why}"));
+            let msg = format!("the new holder refused this holder's record ({how}): {why}");
+            if self.rescue.is_some() {
+                return self.abort_rescue(&msg);
+            }
+            return self.abort_upgrade(&msg);
         }
         let a = answer.expect("ok above");
         let version = a.get("version").and_then(Value::as_str).unwrap_or("?").to_owned();
+        if self.rescue.is_some() {
+            log(&format!("rescue: {version} reads this holder's record; re-execing into {}", self.exe.display()));
+            self.rescue = None;
+            self.failed = None;
+            for t in self.terms.values_mut() {
+                t.known = false;
+            }
+            self.exec_due = Some(ExecDue { binary: self.exe.clone(), old_brain: None, handoff: false });
+            return;
+        }
         if !c.last {
             let engine = a.get("engine").and_then(Value::as_str).unwrap_or("").to_owned();
             log(&format!("upgrade: {version} reads this holder's record; the brain hands over ({engine})"));
@@ -2039,11 +2226,11 @@ impl Holder {
         }
     }
 
-    /// The holder upgrade's re-exec, once its old brain has gone and every signal read so far has
-    /// been handled. The handled signals are blocked first and the self-pipe drained: a SIGTERM
-    /// in it ends the namespace instead (the exec never happens); any other is raised again, to
-    /// wait, blocked, for the new image's handlers.
-    fn reexec(&mut self, binary: &Path, old_brain: i32) {
+    /// The holder's re-exec, once any old brain has gone and every signal read so far has been
+    /// handled. The handled signals are blocked first and the self-pipe drained: a SIGTERM in it
+    /// ends the namespace instead (the exec never happens); any other (except a duplicate SIGUSR1)
+    /// is raised again, to wait, blocked, for the new image's handlers.
+    fn reexec(&mut self, due: ExecDue) {
         if self.ending.is_some() {
             return;
         }
@@ -2068,28 +2255,42 @@ impl Holder {
         caught.sort_unstable();
         caught.dedup();
         for s in caught {
+            // Don't carry a duplicate SIGUSR1 across the exec into the new image, or it would
+            // rescue-re-exec again before its first brain answers alive.
+            if s == libc::SIGUSR1 {
+                continue;
+            }
             // SAFETY: raising a blocked signal leaves it pending, for the next image.
             unsafe { libc::raise(s) };
         }
-        let why = self.exec_holder(binary, old_brain);
+        let why = self.exec_holder(&due);
         // Pending signals reach this image's handlers again.
         mask_handled(libc::SIG_UNBLOCK);
-        log(&format!(
-            "upgrade FAILED: the holder could not re-exec into {}: {why}; this holder carries on, and a brain \
-             of its own starts from the handoff",
-            binary.display()
-        ));
-        self.upgrade_failed = Some(format!("the holder could not re-exec into {}: {why}", binary.display()));
-        self.next_start = json!({"reason": "upgrade"});
-        self.restart_at = Some(Instant::now());
+        if due.handoff {
+            log(&format!(
+                "upgrade FAILED: the holder could not re-exec into {}: {why}; this holder carries on, and a brain \
+                 of its own starts from the handoff",
+                due.binary.display()
+            ));
+            self.upgrade_failed = Some(format!("the holder could not re-exec into {}: {why}", due.binary.display()));
+            self.next_start = json!({"reason": "upgrade"});
+            self.restart_at = Some(Instant::now());
+        } else {
+            log(&format!(
+                "rescue FAILED: the holder could not re-exec into {}: {why}; this holder keeps every terminal alive",
+                due.binary.display()
+            ));
+            self.upgrade_failed = Some(format!("the holder could not re-exec into {}: {why}", due.binary.display()));
+            self.restart_at = Some(Instant::now() + self.cfg.restart_delay);
+        }
     }
 
-    /// Re-execs this process into `binary` with a record of itself (`--holder-resume <fd>`): the
-    /// same pid, so every shell stays its child and every fd it keeps stays open. Returns only if
-    /// the exec failed, and why, with every fd's close-on-exec flag back as it was.
-    fn exec_holder(&mut self, binary: &Path, old_brain: i32) -> String {
+    /// Re-execs this process into `due.binary` with a record of itself (`--holder-resume <fd>`):
+    /// the same pid, so every shell stays its child and every fd it keeps stays open. Returns
+    /// only if the exec failed, and why, with every fd's close-on-exec flag back as it was.
+    fn exec_holder(&mut self, due: &ExecDue) -> String {
         self.upgrades += 1;
-        let rec = self.record(true);
+        let rec = self.record(due.handoff);
         let rfd = match shm::create_from("g3d-termd holder record", &record::encode(&rec)) {
             Ok(f) => f,
             Err(e) => {
@@ -2109,16 +2310,24 @@ impl Holder {
         args.push(CString::new(rfd.as_raw_fd().to_string()).expect("no NUL"));
         let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
-        let Ok(path) = CString::new(binary.as_os_str().as_bytes()) else {
+        let Ok(path) = CString::new(due.binary.as_os_str().as_bytes()) else {
             self.upgrades -= 1;
             return "the path holds NUL".into();
         };
-        log(&format!(
-            "upgrade: brain pid {old_brain} handed over; the holder (pid {}) re-execs into {} with {} terminal(s)",
-            std::process::id(),
-            binary.display(),
-            rec.terms.len()
-        ));
+        match due.old_brain {
+            Some(old_brain) => log(&format!(
+                "upgrade: brain pid {old_brain} handed over; the holder (pid {}) re-execs into {} with {} terminal(s)",
+                std::process::id(),
+                due.binary.display(),
+                rec.terms.len()
+            )),
+            None => log(&format!(
+                "rescue: the holder (pid {}) re-execs into {} with {} terminal(s)",
+                std::process::id(),
+                due.binary.display(),
+                rec.terms.len()
+            )),
+        }
         for &fd in &keep {
             // SAFETY: fds this holder owns, kept open across the exec.
             unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
@@ -2228,6 +2437,19 @@ impl Holder {
             self.end("SIGTERM");
             return;
         }
+        if matches!(self.rescue, Some(Rescue::KillingBrain)) {
+            log(&format!("rescue: unserving brain pid {} reaped ({text}); checking the binary on disk", old.pid));
+            for t in self.terms.values_mut() {
+                t.known = false;
+            }
+            let gone: Vec<u32> =
+                self.terms.values().filter(|t| t.master.is_none() && t.exit.is_some()).map(|t| t.handle).collect();
+            for h in gone {
+                self.remove(h);
+            }
+            self.start_rescue_check();
+            return;
+        }
         if let Some(binary) =
             self.upgrade.as_ref().filter(|u| u.stage == Stage::Committing).and_then(|u| u.holder.clone())
         {
@@ -2239,7 +2461,7 @@ impl Holder {
                 t.known = false;
             }
             self.restarts.upgrade += 1;
-            self.exec_due = Some((binary, old.pid));
+            self.exec_due = Some(ExecDue { binary, old_brain: Some(old.pid), handoff: true });
             return;
         }
         if self.upgrade.as_ref().is_some_and(|u| u.stage == Stage::Committing) && self.candidate.is_some() {
@@ -2317,6 +2539,7 @@ impl Holder {
         self.restart_at = None;
         self.failed = None;
         self.upgrade = None;
+        self.rescue = None;
         for p in [&self.brain, &self.candidate].into_iter().flatten() {
             p.signal(libc::SIGKILL);
         }
@@ -2531,6 +2754,8 @@ impl Holder {
             return;
         }
         let _ = std::fs::remove_file(&self.cfg.socket);
+        let _ = std::fs::remove_file(holder_info_path(&self.cfg.socket));
+        self.holder_info = None;
         // Dropping the file closes it, which releases the flock; the lock file stays (a new
         // holder may already have opened it).
         self.lock = None;

@@ -124,6 +124,16 @@ fn verify_peer_uid(sock: &UnixStream, want_uid: u32) -> io::Result<()> {
 impl Client {
     /// Connects and says `HELLO` as `name`, verifying the socket directory and peer UID first.
     pub fn connect(path: &Path, name: &str) -> Result<Self, ClientError> {
+        Self::connect_with_timeout(path, name, None)
+    }
+
+    /// Connects and says `HELLO` as `name`, timing out if `WELCOME` does not arrive within
+    /// `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
+    pub fn connect_timeout(path: &Path, name: &str, timeout: Duration) -> Result<Self, ClientError> {
+        Self::connect_with_timeout(path, name, Some(timeout))
+    }
+
+    fn connect_with_timeout(path: &Path, name: &str, timeout: Option<Duration>) -> Result<Self, ClientError> {
         let uid = rustix::process::getuid().as_raw();
         check_socket_parent(path, uid)?;
         let sock = UnixStream::connect(path)?;
@@ -131,7 +141,16 @@ impl Client {
             drop(sock);
             return Err(ClientError::Io(e));
         }
-        Self::handshake(sock, name)
+        if let Some(t) = timeout {
+            sock.set_read_timeout(Some(t))?;
+            sock.set_write_timeout(Some(t))?;
+        }
+        let c = Self::handshake(sock, name)?;
+        if timeout.is_some() {
+            c.sock.set_read_timeout(None)?;
+            c.sock.set_write_timeout(None)?;
+        }
+        Ok(c)
     }
 
     pub fn handshake(mut sock: UnixStream, name: &str) -> Result<Self, ClientError> {

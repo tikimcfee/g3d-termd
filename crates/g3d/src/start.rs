@@ -67,6 +67,76 @@ pub fn connect(target: &Target, name: &str) -> Result<Client, ClientError> {
     Client::connect(&target.socket(), name)
 }
 
+/// Connects to the target's daemon, failing with `WouldBlock` / `TimedOut` if `WELCOME` does not
+/// arrive within `timeout`.
+pub fn connect_timeout(target: &Target, name: &str, timeout: Duration) -> Result<Client, ClientError> {
+    Client::connect_timeout(&target.socket(), name, timeout)
+}
+
+/// What a holder advertises in `<socket>.holder` while it runs (under its own exclusive `flock`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderRescue {
+    pub pid: i32,
+    pub instance: Option<String>,
+    pub version: String,
+    pub upgrades: u64,
+}
+
+/// Checks whether the live holder serving `socket` advertises rescue re-exec (`SIGUSR1`).
+///
+/// Both `<socket>.lock` and `<socket>.holder` must be exclusively `flock`-locked by a live
+/// process, their pids must match, and `<socket>.holder` must name `"rescue": "USR1"`. This
+/// guarantees we never send `SIGUSR1` to an older holder whose default action for `SIGUSR1` kills
+/// every shell, even if a stale `.holder` file was left behind or a PID was reused.
+pub fn check_holder_rescue(socket: &Path) -> Result<HolderRescue, String> {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use std::io::Read;
+
+    let open_locked = |path: &Path, what: &str| -> Result<String, String> {
+        let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())
+            .map_err(|e| format!("{what} ({}): {e}", path.display()))?;
+        let mut f = std::fs::File::from(fd);
+        match rustix::fs::flock(&f, FlockOperation::NonBlockingLockShared) {
+            Err(rustix::io::Errno::AGAIN) => {}
+            Ok(()) => return Err(format!("{what} ({}) is not locked by a live holder", path.display())),
+            Err(e) => return Err(format!("lock check on {what} ({}): {e}", path.display())),
+        }
+        let mut s = String::new();
+        f.read_to_string(&mut s).map_err(|e| format!("read {what} ({}): {e}", path.display()))?;
+        Ok(s)
+    };
+
+    let lock_path = PathBuf::from(format!("{}.lock", socket.display()));
+    let lock_text = open_locked(&lock_path, "namespace lock")?;
+    let lock_pid: i32 = lock_text.trim().parse().map_err(|_| format!("{} names no holder pid", lock_path.display()))?;
+    if lock_pid <= 0 {
+        return Err(format!("{} holds invalid pid {lock_pid}", lock_path.display()));
+    }
+
+    let info_path = PathBuf::from(format!("{}.holder", socket.display()));
+    let info_text = open_locked(&info_path, "holder rescue advertisement")?;
+    let v: serde_json::Value =
+        serde_json::from_str(info_text.trim()).map_err(|e| format!("parse {}: {e}", info_path.display()))?;
+    let info_pid = v.get("pid").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+    if info_pid != lock_pid {
+        return Err(format!(
+            "{} names pid {info_pid}, but {} names pid {lock_pid}",
+            info_path.display(),
+            lock_path.display()
+        ));
+    }
+    let rescue = v.get("rescue").and_then(serde_json::Value::as_str).unwrap_or("");
+    if rescue != "USR1" {
+        return Err(format!("{} does not advertise SIGUSR1 rescue (got {rescue:?})", info_path.display()));
+    }
+    Ok(HolderRescue {
+        pid: lock_pid,
+        instance: v.get("instance").and_then(serde_json::Value::as_str).map(str::to_owned),
+        version: v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned(),
+        upgrades: v.get("upgrades").and_then(serde_json::Value::as_u64).unwrap_or(0),
+    })
+}
+
 /// Nothing listens at the socket: the namespace is gone (or never was).
 pub fn not_running(e: &ClientError) -> bool {
     matches!(e, ClientError::Io(io) if matches!(io.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
@@ -156,5 +226,92 @@ pub fn reconnect(
             Err(_) => {}
         }
         wait = (wait * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn lock_file(path: &Path, body: &str) -> std::fs::File {
+        let fd = rustix::fs::open(path, OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
+            .unwrap();
+        let mut f = std::fs::File::from(fd);
+        rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
+        f.set_len(0).unwrap();
+        write!(f, "{body}").unwrap();
+        f
+    }
+
+    #[test]
+    fn check_holder_rescue_requires_locked_matching_advertisement() {
+        let dir = PathBuf::from(format!("/tmp/g3d-rescue-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+        let sock = dir.join("termd-test.sock");
+        let lock_path = PathBuf::from(format!("{}.lock", sock.display()));
+        let info_path = PathBuf::from(format!("{}.holder", sock.display()));
+        let pid = std::process::id() as i32;
+
+        // 1. Missing lock and advertisement: refused.
+        assert!(check_holder_rescue(&sock).is_err());
+
+        // 2. Older holder: .lock locked, no .holder file -> refused.
+        let _lock = lock_file(&lock_path, &format!("{pid}\n"));
+        let err = check_holder_rescue(&sock).unwrap_err();
+        assert!(err.contains("holder rescue advertisement"), "{err}");
+
+        // 3. Stale unlocked .holder (even with matching pid!) -> refused.
+        std::fs::write(
+            &info_path,
+            format!(r#"{{"pid":{pid},"instance":"abc","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":0}}"#),
+        )
+        .unwrap();
+        let err = check_holder_rescue(&sock).unwrap_err();
+        assert!(err.contains("not locked"), "{err}");
+
+        // 4. Locked .holder with mismatched pid -> refused.
+        {
+            let _wrong = lock_file(
+                &info_path,
+                &format!(
+                    r#"{{"pid":{},"instance":"abc","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":0}}"#,
+                    pid + 1
+                ),
+            );
+            let err = check_holder_rescue(&sock).unwrap_err();
+            assert!(err.contains("names pid"), "{err}");
+        }
+
+        // 5. Locked .holder with unknown rescue value -> refused.
+        {
+            let _wrong = lock_file(
+                &info_path,
+                &format!(
+                    r#"{{"pid":{pid},"instance":"abc","rescue":"USR2","version":"g3d-termd/0.1.0","upgrades":0}}"#
+                ),
+            );
+            let err = check_holder_rescue(&sock).unwrap_err();
+            assert!(err.contains("does not advertise SIGUSR1"), "{err}");
+        }
+
+        // 6. Locked .lock + locked .holder with matching pid and USR1 -> accepted.
+        {
+            let _good = lock_file(
+                &info_path,
+                &format!(
+                    r#"{{"pid":{pid},"instance":"abc","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":2}}"#
+                ),
+            );
+            let info = check_holder_rescue(&sock).unwrap();
+            assert_eq!(info.pid, pid);
+            assert_eq!(info.instance.as_deref(), Some("abc"));
+            assert_eq!(info.upgrades, 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

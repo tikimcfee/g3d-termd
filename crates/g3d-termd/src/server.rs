@@ -204,6 +204,16 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
         crate::log(&format!("test hook: {p} exists; this brain exits at start"));
         std::process::exit(3);
     }
+    #[cfg(feature = "test-hooks")]
+    if test_hooks
+        && let Ok(p) = std::env::var("G3D_TERMD_TEST_BRAIN_HANG_FILE")
+        && std::path::Path::new(&p).exists()
+    {
+        crate::log(&format!("test hook: {p} exists; this brain hangs before serving"));
+        loop {
+            std::thread::park();
+        }
+    }
     // The holder starts every process with the soft open-file limit the daemon was started with,
     // this brain too. It holds each terminal's PTY master and its owner thread's wake, and every
     // client connection: a shell's limit (256 on macOS) is about eighty terminals.

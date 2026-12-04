@@ -579,3 +579,87 @@ fn upgrade_says_so_when_the_namespace_ends_during_it() {
     assert!(err.contains("the namespace ended meanwhile"), "{err}");
     let _ = d.child.wait();
 }
+
+/// `g3d upgrade --holder --rescue`: refused while a brain serves, named by plain `g3d upgrade
+/// --holder` when no brain serves, and re-execs a failed holder in place keeping every terminal.
+#[test]
+fn upgrade_holder_rescue_cli_refuses_serving_names_rescue_and_recovers_failed_holder() {
+    let d = Daemon::spawn(
+        &[
+            "--env-source",
+            "daemon",
+            "--brain-start-burst",
+            "2",
+            "--brain-restart-delay-ms",
+            "50",
+            "--brain-failed-backoff",
+            "600",
+        ],
+        |cmd, dir| {
+            cmd.env("G3D_TERMD_TEST_HOOKS", "1").env("G3D_TERMD_TEST_BRAIN_FAIL_FILE", dir.join("fail"));
+        },
+    );
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let holder = d.child.id();
+    let brain = c.welcome.pid.unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "a".into(),
+            argv: Some(vec!["cat".into()]),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        }))
+        .unwrap();
+    drop(c);
+
+    // 1. Serving brain: --rescue refuses and points at plain `g3d upgrade --holder`.
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["upgrade", "--holder", "--rescue"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "should refuse while brain serves");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("is serving") && err.contains("g3d upgrade --holder"), "{err}");
+
+    // 2. Enter brain_failed.
+    std::fs::write(d.dir.join("fail"), "").unwrap();
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let until = Instant::now() + Duration::from_secs(10);
+    while !matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)) {
+        assert!(Instant::now() < until, "never reached brain_failed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. Plain `g3d upgrade --holder` with no serving brain names `--rescue`.
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["upgrade", "--holder"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "plain upgrade --holder must fail with no brain");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--rescue"), "{err}");
+
+    // 4. `g3d upgrade --holder --rescue` re-execs the holder in place and restores the terminal.
+    std::fs::remove_file(d.dir.join("fail")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["upgrade", "--holder", "--rescue"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "rescue failed:\nstdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("rescued the holder"), "{stdout}");
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    assert_eq!(st.status.daemon.holder.pid, holder);
+    assert_eq!(st.status.daemon.holder.upgrades, 1);
+    assert_eq!(st.status.terminals.len(), 1);
+    assert_eq!(st.status.terminals[0].id, "a");
+}

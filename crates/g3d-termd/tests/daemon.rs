@@ -196,7 +196,9 @@ fn input_bigger_than_the_pty_queue_arrives_whole() {
     create(&mut c, "t", &["sh", "-c", &script], 80, 24);
     let s = subscribe(&mut c, "t", Role::Attach, None);
     let mut seen = Seen::default();
-    read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"READY"));
+    // On the screen, raw mode set: as output, or in the subscription's repaint when the program
+    // printed it before the subscribe (a loaded machine).
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
     // Text and newlines: nothing a raw tty still acts on (XON/XOFF, with IXON on).
     let data: Vec<u8> = (0..N).map(|i| b"abcdefghijklmnopqrstuvwxyz0123456789\n"[i % 37]).collect();
     c.input(s.handle, &data).unwrap();
@@ -1538,7 +1540,9 @@ fn input_refused_as_input_full_is_not_counted_in_in_bps() {
     create(&mut c, "deaf", &["sh", "-c", "stty raw -echo; printf READY; exec sleep 100"], 80, 24);
     let s = subscribe(&mut c, "deaf", Role::Attach, None);
     let mut seen = Seen::default();
-    read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"READY"));
+    // On the screen, raw mode set: as output, or in the subscription's repaint when the program
+    // printed it before the subscribe (a loaded machine).
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
     // The rate is bytes over a window that opens at the terminal's start. Once that is more than
     // a second ago, a rate (bytes a second) can't be more than the bytes taken.
     std::thread::sleep(Duration::from_millis(1200));

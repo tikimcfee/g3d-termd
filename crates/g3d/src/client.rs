@@ -6,12 +6,14 @@ use g3d_wire::{
     Event, Frame, FrameDecoder, Hello, Op, ReplyErr, ReplyHead, Request, TermInfo, TerminalChange,
     TerminalsFollowReply, Welcome, WireError,
 };
+use rustix::fd::OwnedFd;
 use serde::de::DeserializeOwned;
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -50,6 +52,25 @@ impl ClientError {
     }
 }
 
+/// Result of probing a daemon socket with a deadline ([`Client::probe`]). Distinguishes a
+/// verified peer's `ERROR brain_failed` or a verified-dir backlog/handshake timeout from unsafe
+/// directories, peer UID mismatches, or protocol errors — without relying on bare
+/// `io::ErrorKind::TimedOut`.
+pub enum Probe {
+    /// Connected and completed `WELCOME` with a verified peer.
+    Connected(Box<Client>),
+    /// Connected to a verified peer, which answered `ERROR brain_failed`.
+    BrainFailed(WireError),
+    /// Verified socket directory, and either the listener's backlog stayed full across the
+    /// deadline or a verified peer did not answer `WELCOME` within the deadline.
+    Unanswered(String),
+    /// Nothing listens at the socket (`NotFound` / `ConnectionRefused`).
+    NotRunning(io::Error),
+    /// Any other failure (unsafe socket directory, symlink, peer UID mismatch, protocol error,
+    /// unexpected EOF, etc.): must not proceed to rescue signaling.
+    Error(ClientError),
+}
+
 pub struct Client {
     sock: UnixStream,
     dec: FrameDecoder,
@@ -58,34 +79,151 @@ pub struct Client {
     pub welcome: Welcome,
 }
 
-pub(crate) fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+/// Opens `dir` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verifies via `fstat` on the open
+/// descriptor that it is owned by `uid` with mode `0700` (group/other bits zero). Returning the
+/// open directory fd allows callers to `openat` sibling files without re-resolving the path.
+pub(crate) fn open_verified_dir(dir: &Path, uid: u32) -> io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
     let clean: PathBuf = dir.components().collect();
-    let m = std::fs::symlink_metadata(&clean)?;
-    if !m.file_type().is_dir() {
+    let fd = match rustix::fs::open(
+        &clean,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("termd socket parent {} is not a real directory", clean.display()),
+            ));
+        }
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let m = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    #[allow(clippy::unnecessary_cast)]
+    if (m.st_uid as u32) != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("termd socket parent {} is not a real directory", clean.display()),
+            format!("termd socket directory {} is owned by uid {}, want uid {uid}", clean.display(), m.st_uid),
         ));
     }
-    if m.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("termd socket directory {} is owned by uid {}, want uid {uid}", clean.display(), m.uid()),
-        ));
-    }
-    if m.mode() & 0o077 != 0 {
+    #[allow(clippy::unnecessary_cast)]
+    let mode = (m.st_mode as u32) & 0o7777;
+    if mode & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
                 "termd socket directory {} has unsafe mode {:04o} (group/other access must be 0)",
                 clean.display(),
-                m.mode() & 0o7777
+                mode
             ),
         ));
     }
+    Ok(fd)
+}
+
+/// Strict directory verification for `--rescue`: resolves a bare relative socket path's parent to
+/// `.` so even `--socket foo.sock` must live in a `0700` directory owned by `uid`, and returns
+/// the verified directory fd plus the socket's basename for `openat`.
+pub(crate) fn open_verified_socket_dir(socket: &Path, uid: u32) -> io::Result<(OwnedFd, OsString)> {
+    let name = socket
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid socket path {}", socket.display()))
+        })?
+        .to_os_string();
+    let dir = socket.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let fd = open_verified_dir(dir, uid)?;
+    Ok((fd, name))
+}
+
+fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
+    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let _ = open_verified_dir(dir, uid)?;
     Ok(())
+}
+
+enum ConnectErr {
+    NotRunning(io::Error),
+    BacklogFull,
+    Io(io::Error),
+}
+
+/// Non-blocking `AF_UNIX` `SOCK_STREAM` connect bounded by `deadline`, so a full listener backlog
+/// (where a blocking `connect(2)` on Linux waits indefinitely) times out cleanly instead of
+/// hanging forever.
+fn connect_nonblocking(path: &Path, deadline: Instant) -> Result<UnixStream, ConnectErr> {
+    use rustix::fs::OFlags;
+    use rustix::io::{Errno, FdFlags};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    use std::os::fd::AsRawFd;
+
+    let addr = SocketAddrUnix::new(path).map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+    loop {
+        let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+            .map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+        rustix::io::fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+        rustix::fs::fcntl_setfl(&fd, OFlags::NONBLOCK).map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+        match rustix::net::connect(&fd, &addr) {
+            Ok(()) => {
+                rustix::fs::fcntl_setfl(&fd, OFlags::empty()).map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+                return Ok(UnixStream::from(fd));
+            }
+            Err(e @ (Errno::NOENT | Errno::CONNREFUSED)) => return Err(ConnectErr::NotRunning(io::Error::from(e))),
+            Err(Errno::AGAIN) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ConnectErr::BacklogFull);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            Err(Errno::INPROGRESS) => {
+                let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                let ready = loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(ConnectErr::BacklogFull);
+                    }
+                    let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                    // SAFETY: valid single pollfd owned here.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                    if rc < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(ConnectErr::Io(e));
+                    }
+                    break rc > 0;
+                };
+                if !ready {
+                    return Err(ConnectErr::BacklogFull);
+                }
+                match rustix::net::sockopt::socket_error(&fd) {
+                    Ok(Ok(())) => {
+                        rustix::fs::fcntl_setfl(&fd, OFlags::empty())
+                            .map_err(|e| ConnectErr::Io(io::Error::from(e)))?;
+                        return Ok(UnixStream::from(fd));
+                    }
+                    Ok(Err(Errno::AGAIN)) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(ConnectErr::BacklogFull);
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(50)));
+                    }
+                    Ok(Err(e @ (Errno::NOENT | Errno::CONNREFUSED))) => {
+                        return Err(ConnectErr::NotRunning(io::Error::from(e)));
+                    }
+                    Ok(Err(e)) | Err(e) => return Err(ConnectErr::Io(io::Error::from(e))),
+                }
+            }
+            Err(e) => return Err(ConnectErr::Io(io::Error::from(e))),
+        }
+    }
 }
 
 fn peer_uid(sock: &UnixStream) -> io::Result<u32> {
@@ -122,16 +260,6 @@ fn verify_peer_uid(sock: &UnixStream, want_uid: u32) -> io::Result<()> {
 impl Client {
     /// Connects and says `HELLO` as `name`, verifying the socket directory and peer UID first.
     pub fn connect(path: &Path, name: &str) -> Result<Self, ClientError> {
-        Self::connect_with_timeout(path, name, None)
-    }
-
-    /// Connects and says `HELLO` as `name`, failing with `io::ErrorKind::TimedOut` if `WELCOME`
-    /// does not arrive within `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
-    pub fn connect_timeout(path: &Path, name: &str, timeout: Duration) -> Result<Self, ClientError> {
-        Self::connect_with_timeout(path, name, Some(timeout))
-    }
-
-    fn connect_with_timeout(path: &Path, name: &str, timeout: Option<Duration>) -> Result<Self, ClientError> {
         let uid = rustix::process::getuid().as_raw();
         check_socket_parent(path, uid)?;
         let sock = UnixStream::connect(path)?;
@@ -139,24 +267,77 @@ impl Client {
             drop(sock);
             return Err(ClientError::Io(e));
         }
-        if let Some(t) = timeout {
-            sock.set_read_timeout(Some(t))?;
-            sock.set_write_timeout(Some(t))?;
+        Self::handshake(sock, name)
+    }
+
+    /// Connects and says `HELLO` as `name`, using a non-blocking connect and handshake bounded by
+    /// `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
+    pub fn connect_timeout(path: &Path, name: &str, timeout: Duration) -> Result<Self, ClientError> {
+        match Self::probe(path, name, timeout, false) {
+            Probe::Connected(c) => Ok(*c),
+            Probe::BrainFailed(e) => Err(ClientError::Wire(e)),
+            Probe::Unanswered(why) => Err(ClientError::Io(io::Error::new(io::ErrorKind::TimedOut, why))),
+            Probe::NotRunning(e) => Err(ClientError::Io(e)),
+            Probe::Error(e) => Err(e),
         }
-        let c = match Self::handshake(sock, name) {
-            Ok(c) => c,
-            Err(ClientError::Io(e))
-                if timeout.is_some() && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
-            {
-                return Err(ClientError::Io(io::Error::new(io::ErrorKind::TimedOut, e)));
-            }
-            Err(e) => return Err(e),
+    }
+
+    /// Probes `path` with a single `timeout` covering both a non-blocking `connect` (so a full
+    /// listener backlog cannot hang forever) and the `HELLO`/`WELCOME` handshake.
+    ///
+    /// When `strict_parent` is true (used by `--rescue`), even a bare relative socket path must
+    /// live in a `0700` directory owned by this uid. Only a full backlog on a verified directory
+    /// or a handshake timeout after `verify_peer_uid` produces [`Probe::Unanswered`].
+    pub fn probe(path: &Path, name: &str, timeout: Duration, strict_parent: bool) -> Probe {
+        let uid = rustix::process::getuid().as_raw();
+        let dir_check = if strict_parent {
+            open_verified_socket_dir(path, uid).map(|_| ())
+        } else {
+            check_socket_parent(path, uid)
         };
-        if timeout.is_some() {
-            c.sock.set_read_timeout(None)?;
-            c.sock.set_write_timeout(None)?;
+        if let Err(e) = dir_check {
+            return if e.kind() == io::ErrorKind::NotFound {
+                Probe::NotRunning(e)
+            } else {
+                Probe::Error(ClientError::Io(e))
+            };
         }
-        Ok(c)
+        let deadline = Instant::now() + timeout;
+        let sock = match connect_nonblocking(path, deadline) {
+            Ok(sock) => sock,
+            Err(ConnectErr::NotRunning(e)) => return Probe::NotRunning(e),
+            Err(ConnectErr::BacklogFull) => {
+                return Probe::Unanswered(format!(
+                    "listener backlog stayed full for {} s (no brain accepting)",
+                    timeout.as_secs()
+                ));
+            }
+            Err(ConnectErr::Io(e)) => return Probe::Error(ClientError::Io(e)),
+        };
+        if let Err(e) = verify_peer_uid(&sock, uid) {
+            drop(sock);
+            return Probe::Error(ClientError::Io(e));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Probe::Unanswered(format!("no brain answered within {} s", timeout.as_secs()));
+        }
+        if let Err(e) = sock.set_read_timeout(Some(left)).and_then(|()| sock.set_write_timeout(Some(left))) {
+            return Probe::Error(ClientError::Io(e));
+        }
+        match Self::handshake(sock, name) {
+            Ok(c) => {
+                if let Err(e) = c.sock.set_read_timeout(None).and_then(|()| c.sock.set_write_timeout(None)) {
+                    return Probe::Error(ClientError::Io(e));
+                }
+                Probe::Connected(Box::new(c))
+            }
+            Err(ClientError::Wire(e)) if e.code == g3d_wire::code::BRAIN_FAILED => Probe::BrainFailed(e),
+            Err(ClientError::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                Probe::Unanswered(format!("no brain answered within {} s", timeout.as_secs()))
+            }
+            Err(e) => Probe::Error(e),
+        }
     }
 
     pub fn handshake(mut sock: UnixStream, name: &str) -> Result<Self, ClientError> {
@@ -383,15 +564,61 @@ impl SetEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
     fn short_tmp_dir(tag: &str) -> PathBuf {
-        let dir = PathBuf::from(format!("/tmp/g3d-cli-{tag}-{}", std::process::id()));
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let tmpl = CString::new(format!("/tmp/g3d-cli-{tag}-XXXXXX")).unwrap();
+        let mut buf = tmpl.into_bytes_with_nul();
+        // SAFETY: mutable NUL-terminated mkdtemp template.
+        let ptr = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+        assert!(!ptr.is_null(), "mkdtemp failed: {}", io::Error::last_os_error());
+        buf.pop();
+        PathBuf::from(std::ffi::OsStr::from_bytes(&buf))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_times_out_cleanly_on_full_unix_listener_backlog() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let dir = short_tmp_dir("backlog");
+        let sock_path = dir.join("termd-full.sock");
+        let ln = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        let addr = SocketAddrUnix::new(&sock_path).unwrap();
+        rustix::net::bind(&ln, &addr).unwrap();
+        rustix::net::listen(&ln, 1).unwrap();
+
+        // Fill the listener's backlog (without ever accepting) until non-blocking connect hits EAGAIN.
+        let mut fillers = Vec::new();
+        for _ in 0..64 {
+            let c = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+            rustix::fs::fcntl_setfl(&c, rustix::fs::OFlags::NONBLOCK).unwrap();
+            match rustix::net::connect(&c, &addr) {
+                Ok(()) => fillers.push(c),
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("unexpected connect error while filling backlog: {e}"),
+            }
+        }
+        assert!(!fillers.is_empty(), "expected at least one queued connection");
+
+        let at = Instant::now();
+        match Client::probe(&sock_path, "test", Duration::from_millis(200), true) {
+            Probe::Unanswered(why) => {
+                assert!(why.contains("backlog"), "expected backlog reason, got: {why}");
+            }
+            Probe::Connected(_) => panic!("unexpected Connected"),
+            Probe::BrainFailed(e) => panic!("unexpected BrainFailed: {e}"),
+            Probe::NotRunning(e) => panic!("unexpected NotRunning: {e}"),
+            Probe::Error(e) => panic!("unexpected Error: {e}"),
+        }
+        assert!(at.elapsed() < Duration::from_secs(3), "probe hung for {:?}", at.elapsed());
+
+        drop(fillers);
+        drop(ln);
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
-        dir
     }
 
     #[test]

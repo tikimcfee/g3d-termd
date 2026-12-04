@@ -389,7 +389,22 @@ fn start_from_exe(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().unwrap();
+    // Retry briefly on ETXTBSY: in parallel Rust tests, a sibling thread's fork() can transiently
+    // hold a newly copied executable's writable fd open until its child calls execve().
+    let mut child = None;
+    for attempt in 0..20 {
+        match cmd.spawn() {
+            Ok(c) => {
+                child = Some(c);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 19 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("spawn {}: {e}", exe.display()),
+        }
+    }
+    let child = child.expect("spawned");
     let d = Daemon { dir, socket, child: Some(child), detached: None };
     wait_until(5, "daemon socket", || std::os::unix::net::UnixStream::connect(&d.socket).is_ok());
     d
@@ -525,7 +540,7 @@ fn rescue_reexecs_past_a_wedged_unserving_brain() {
     assert!(st.errors.iter().any(|e| e.code == "brain_crash"), "rescue should open brain_crash: {:?}", st.errors);
     assert!(alive(w.pid) && parent_and_tty(w.pid) == before && !hup.exists());
     let log = d.log();
-    assert!(log.contains("has not answered alive (after 1 unserved failure(s)); killing it"), "{log}");
+    assert!(log.contains("has not answered alive (after 1 unserved failure(s), 1 watchdog kill(s))"), "{log}");
     assert!(log.contains("holder resumed (rescue)"), "{log}");
 }
 
@@ -728,8 +743,9 @@ fn sigterm_during_rescue_check_aborts_rescue_and_ends_namespace() {
     wait_until(5, "terminal ended", || !alive(a.pid));
 }
 
-/// An external process holding `LOCK_SH` on `<socket>.holder` during a holder re-exec must never
-/// hang `resume()`: advertising is skipped with a log line and the holder serves every shell.
+/// An external process holding a shared `fcntl` read lock on `<socket>.holder` during a holder
+/// re-exec must never hang `resume()`: advertising is skipped immediately (no retry/sleep) with a
+/// log line and the holder serves every shell.
 #[test]
 fn external_shared_lock_on_holder_file_does_not_hang_resume() {
     use std::os::fd::AsRawFd;
@@ -740,7 +756,7 @@ fn external_shared_lock_on_holder_file_does_not_hang_resume() {
     let holder = d.pid();
     let a = create(&mut c, "a", &["cat"], 40, 5);
 
-    // Delay --holder-resume briefly so the helper thread reliably acquires LOCK_SH as soon as
+    // Delay --holder-resume briefly so the helper thread reliably acquires F_RDLCK as soon as
     // execv closes the old holder's FD_CLOEXEC `.holder` descriptor.
     let slow_resume = d.dir.join("slow-resume.sh");
     std::fs::write(
@@ -756,9 +772,16 @@ fn external_shared_lock_on_holder_file_does_not_hang_resume() {
     let (rel_tx, rel_rx) = std::sync::mpsc::channel();
     let locker = std::thread::spawn(move || {
         let f = std::fs::File::open(&info_path).unwrap();
-        // Blocks until execv closes the old holder's LOCK_EX, then holds LOCK_SH across resume().
-        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH) };
-        assert_eq!(rc, 0, "flock LOCK_SH failed");
+        let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+        fl.l_type = libc::F_RDLCK as libc::c_short;
+        fl.l_whence = libc::SEEK_SET as libc::c_short;
+        #[cfg(target_os = "linux")]
+        const SETLKW: libc::c_int = libc::F_OFD_SETLKW;
+        #[cfg(not(target_os = "linux"))]
+        const SETLKW: libc::c_int = libc::F_SETLKW;
+        // Blocks until execv closes the old holder's F_WRLCK, then holds F_RDLCK across resume().
+        let rc = unsafe { libc::fcntl(f.as_raw_fd(), SETLKW, &fl) };
+        assert_eq!(rc, 0, "fcntl F_RDLCK failed: {}", std::io::Error::last_os_error());
         let _ = acq_tx.send(());
         let _ = rel_rx.recv();
         drop(f);
@@ -767,9 +790,9 @@ fn external_shared_lock_on_holder_file_does_not_hang_resume() {
 
     let _: UpgradeReply = c.request(holder_upgrade(&slow_resume)).unwrap();
     drop(c);
-    acq_rx.recv_timeout(Duration::from_secs(10)).expect("helper acquired LOCK_SH during execv");
+    acq_rx.recv_timeout(Duration::from_secs(10)).expect("helper acquired F_RDLCK during execv");
 
-    // Holder must NOT hang waiting for LOCK_EX; it must serve promptly.
+    // Holder must NOT hang waiting for F_WRLCK; it must serve promptly.
     let mut c = d.reconnect(&instance);
     let st = status(&mut c);
     assert_eq!(st.daemon.holder.pid, holder);
@@ -791,6 +814,68 @@ fn external_shared_lock_on_holder_file_does_not_hang_resume() {
 
     let _ = rel_tx.send(());
     locker.join().unwrap();
+}
+
+/// A brain that sends `alive` and then wedges repeatedly (killed by the watchdog after serving)
+/// stays rescuable via `watchdog_kills` even after the next brain's first `alive`, until a brain
+/// serves cleanly for longer than one watchdog period.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn rescue_reexecs_past_a_served_then_wedged_watchdog_loop() {
+    const WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
+    let d = Daemon::start_with(&["--idle-exit", "0", "--brain-watchdog", "2", "--brain-restart-delay-ms", "50"]);
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let holder = d.pid();
+    let brain1 = c.welcome.pid.unwrap();
+    let hup = d.dir.join("hup");
+    let w = hup_watcher(&mut c, "watcher", &hup);
+    let cat = create(&mut c, "cat", &["cat"], 40, 5);
+    let before = [(w.pid, parent_and_tty(w.pid)), (cat.pid, parent_and_tty(cat.pid))];
+
+    // 1. Wedge gen 1 AFTER it is already serving: watchdog kills it (watchdog_kills -> 1).
+    let s = subscribe(&mut c, "cat", Role::Attach, None);
+    c.input(s.handle, WEDGE_INPUT).unwrap();
+    wait_until(15, "watchdog killed served gen 1", || !alive(brain1));
+    drop(c);
+    // Connect once so we know gen 2 sent `alive` (served == true), then immediately send SIGUSR1
+    // before a full 2 s watchdog period of clean serving has elapsed: watchdog_kills == 1 must
+    // enable rescue even though gen 2 already sent `alive`.
+    let c2 = d.reconnect(&instance);
+    assert_eq!(c2.welcome.generation, Some(2));
+    drop(c2);
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "rescued holder's brain gen 3", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(3)
+    });
+    let st = status(&mut c);
+    assert_eq!(st.daemon.holder.pid, holder);
+    assert_eq!(st.daemon.holder.upgrades, 1);
+    for (pid, pt) in &before {
+        assert!(alive(*pid) && &parent_and_tty(*pid) == pt);
+    }
+    assert!(!hup.exists());
+    assert!(d.log().contains("unrecovered watchdog kill(s); killing it before rescue re-exec"), "{}", d.log());
+
+    // 2. Now trigger a watchdog kill on gen 3, let gen 4 serve cleanly longer than one watchdog
+    // period (> 2 s), and confirm watchdog_kills resets so SIGUSR1 is refused again.
+    let brain3 = c.welcome.pid.unwrap();
+    let s3 = subscribe(&mut c, "cat", Role::Attach, None);
+    c.input(s3.handle, WEDGE_INPUT).unwrap();
+    wait_until(15, "watchdog killed gen 3", || !alive(brain3));
+    drop(c);
+    let mut c4 = d.reconnect(&instance);
+    assert_eq!(c4.welcome.generation, Some(4));
+    // Serve cleanly past one watchdog period (2 s) + heartbeat margin so watchdog_kills resets to 0.
+    std::thread::sleep(Duration::from_millis(2600));
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+    wait_until(5, "serving refusal logged after clean watchdog period", || {
+        d.log().contains("is serving; use g3d upgrade --holder")
+    });
+    assert_eq!(status(&mut c4).daemon.holder.upgrades, 1, "must not re-exec after serving cleanly past watchdog");
 }
 
 /// A healthy serving brain (`alive` received) strictly refuses `SIGUSR1`: nothing re-execs and

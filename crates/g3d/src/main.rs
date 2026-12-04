@@ -16,7 +16,7 @@
 //!   g3d stop
 
 use clap::{Parser, Subcommand};
-use g3d::client::{Client, ClientError};
+use g3d::client::{Client, ClientError, Probe};
 use g3d::start::{self, Target};
 use g3d_wire::frame::{self, ty};
 use g3d_wire::*;
@@ -737,30 +737,24 @@ fn wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Clien
     }
 }
 
-fn is_timeout(e: &ClientError) -> bool {
-    matches!(e, ClientError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
-}
-
 /// `g3d upgrade --holder --rescue`: re-execs a holder whose brain is not serving into the binary
 /// on disk by sending `SIGUSR1`, after verifying the socket directory, peer UID, and
-/// `<socket>.holder`'s `flock` advertisement.
+/// `<socket>.holder`'s `fcntl` lock advertisement.
 fn rescue_holder(target: &Target) {
     const RESCUE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-    // Only proceed to signal on BRAIN_FAILED from a verified peer or a WELCOME timeout on a
-    // verified socket. Any other error (unsafe socket dir, peer UID mismatch, protocol error, etc.)
-    // fails loudly without touching .lock/.holder or signaling any pid.
-    let why = match start::connect_timeout(target, "g3d", RESCUE_PROBE_TIMEOUT) {
-        Ok(c) => die(format!(
+    // Only proceed to signal on BRAIN_FAILED from a verified peer or a full-backlog / WELCOME
+    // timeout on a verified directory/socket. Any other error fails loudly without touching
+    // .lock/.holder or signaling any pid.
+    let why = match start::probe_rescue(target, "g3d", RESCUE_PROBE_TIMEOUT) {
+        Probe::Connected(c) => die(format!(
             "brain generation {} (pid {}) is serving; use `g3d upgrade --holder` for an exact handoff",
             c.welcome.generation.unwrap_or(0),
             c.welcome.pid.unwrap_or(0)
         )),
-        Err(e) if start::not_running(&e) => {
-            die(format!("no daemon at {} (g3d new <id> starts one)", target.socket().display()))
-        }
-        Err(e) if e.code() == Some(code::BRAIN_FAILED) => format!("{e}"),
-        Err(e) if is_timeout(&e) => "no brain answered within 10 s".to_owned(),
-        Err(e) => die(format!("{}: {e}", target.socket().display())),
+        Probe::NotRunning(_) => die(format!("no daemon at {} (g3d new <id> starts one)", target.socket().display())),
+        Probe::BrainFailed(e) => format!("{e}"),
+        Probe::Unanswered(why) => why,
+        Probe::Error(e) => die(format!("{}: {e}", target.socket().display())),
     };
     let info = start::signal_holder_rescue(&target.socket()).unwrap_or_else(|err| {
         die(format!(
@@ -795,56 +789,55 @@ fn upgrade(target: &Target, binary: Option<PathBuf>, holder: bool, rescue: bool)
         return;
     }
     let binary = binary.map(|b| std::fs::canonicalize(&b).unwrap_or_else(|e| die(format!("{}: {e}", b.display()))));
-    let conn = if holder {
-        start::connect_timeout(target, "g3d", Duration::from_secs(15))
-    } else {
-        start::connect(target, "g3d")
-    };
-    let mut c = match conn {
-        Ok(c) => c,
-        Err(e) if holder && e.code() == Some(code::BRAIN_FAILED) => {
-            match start::check_holder_rescue(&target.socket()) {
+    let mut c = if holder {
+        match start::probe(target, "g3d", Duration::from_secs(15)) {
+            Probe::Connected(c) => *c,
+            Probe::BrainFailed(e) => match start::check_holder_rescue(&target.socket()) {
                 Ok(info) => die(format!(
                     "no brain is serving ({e}); holder pid {} advertises rescue re-exec: \
-                 run `g3d upgrade --holder --rescue` (terminals restore from their saved screens)",
+                     run `g3d upgrade --holder --rescue` (terminals restore from their saved screens)",
                     info.pid
                 )),
                 Err(why) => die(format!(
                     "no brain is serving ({e}); this holder cannot re-exec without a running brain ({why})"
                 )),
+            },
+            Probe::Unanswered(reason) => match start::check_holder_rescue(&target.socket()) {
+                Ok(info) => die(format!(
+                    "{reason} (the brain may be busy starting or wedged; check the log); \
+                     if it is stuck, holder pid {} advertises rescue re-exec: `g3d upgrade --holder --rescue` \
+                     (terminals restore from their saved screens)",
+                    info.pid
+                )),
+                Err(why) => die(format!("{reason}; this holder cannot re-exec without a running brain ({why})")),
+            },
+            Probe::NotRunning(e) => die(format!("{}: {e}", target.socket().display())),
+            Probe::Error(e) => die(format!("{}: {e}", target.socket().display())),
+        }
+    } else {
+        match start::connect(target, "g3d") {
+            Ok(c) => c,
+            Err(e) if e.code() == Some(code::BRAIN_FAILED) => {
+                let lock = format!("{}.lock", target.socket().display());
+                let pid: i32 = std::fs::read_to_string(&lock)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or_else(|| die(format!("the brain is failed and {lock} names no holder pid")));
+                eprintln!("g3d: the brain is failed ({e}); retrying it now (SIGHUP to holder pid {pid})");
+                let _ = rustix::process::kill_process(
+                    rustix::process::Pid::from_raw(pid).unwrap_or_else(|| die("bad pid")),
+                    rustix::process::Signal::HUP,
+                );
+                let c = wait_brain(target, None, 0);
+                println!(
+                    "brain generation {} (pid {}) serves",
+                    c.welcome.generation.unwrap_or(0),
+                    c.welcome.pid.unwrap_or(0)
+                );
+                return;
             }
+            Err(e) => die(format!("{}: {e}", target.socket().display())),
         }
-        Err(e) if holder && is_timeout(&e) => match start::check_holder_rescue(&target.socket()) {
-            Ok(info) => die(format!(
-                "no brain answered within 15 s (the brain may be busy starting or wedged; check the log); \
-                 if it is stuck, holder pid {} advertises rescue re-exec: `g3d upgrade --holder --rescue` \
-                 (terminals restore from their saved screens)",
-                info.pid
-            )),
-            Err(why) => die(format!(
-                "no brain answered within 15 s; this holder cannot re-exec without a running brain ({why})"
-            )),
-        },
-        Err(e) if e.code() == Some(code::BRAIN_FAILED) => {
-            let lock = format!("{}.lock", target.socket().display());
-            let pid: i32 = std::fs::read_to_string(&lock)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or_else(|| die(format!("the brain is failed and {lock} names no holder pid")));
-            eprintln!("g3d: the brain is failed ({e}); retrying it now (SIGHUP to holder pid {pid})");
-            let _ = rustix::process::kill_process(
-                rustix::process::Pid::from_raw(pid).unwrap_or_else(|| die("bad pid")),
-                rustix::process::Signal::HUP,
-            );
-            let c = wait_brain(target, None, 0);
-            println!(
-                "brain generation {} (pid {}) serves",
-                c.welcome.generation.unwrap_or(0),
-                c.welcome.pid.unwrap_or(0)
-            );
-            return;
-        }
-        Err(e) => die(format!("{}: {e}", target.socket().display())),
     };
     if !c.welcome.features.iter().any(|f| f == "upgrade") {
         die(format!(

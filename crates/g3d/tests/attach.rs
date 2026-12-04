@@ -665,22 +665,21 @@ fn upgrade_holder_rescue_cli_refuses_serving_names_rescue_and_recovers_failed_ho
     assert_eq!(st.status.terminals[0].id, "a");
 }
 
-/// `g3d upgrade --holder --rescue` pointed at an unsafe (0755) socket directory must fail on the
-/// directory check and never read `.lock`/`.holder` or signal the pid they name.
-#[test]
-fn upgrade_holder_rescue_refuses_unsafe_socket_dir_without_signaling_pid() {
+fn mkdtemp(prefix: &str) -> std::path::PathBuf {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let tmpl = CString::new(format!("/tmp/{prefix}-XXXXXX")).unwrap();
+    let mut buf = tmpl.into_bytes_with_nul();
+    // SAFETY: mutable NUL-terminated mkdtemp template.
+    let ptr = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+    assert!(!ptr.is_null(), "mkdtemp failed: {}", std::io::Error::last_os_error());
+    buf.pop();
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf))
+}
+
+fn plant_forged_holder(dir: &std::path::Path, pid: u32) -> (std::path::PathBuf, std::fs::File, std::fs::File) {
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    let dir = std::path::PathBuf::from(format!("/tmp/g3d-rescue-0755-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    // A bystander process whose pid is planted into forged locked .lock and .holder files.
-    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
-    let pid = bystander.id();
     let sock = dir.join("termd-forged.sock");
     let lock_path = std::path::PathBuf::from(format!("{}.lock", sock.display()));
     let info_path = std::path::PathBuf::from(format!("{}.holder", sock.display()));
@@ -688,9 +687,31 @@ fn upgrade_holder_rescue_refuses_unsafe_socket_dir_without_signaling_pid() {
     assert_eq!(unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
     writeln!(lf, "{pid}").unwrap();
     let mut hf = std::fs::File::create(&info_path).unwrap();
-    assert_eq!(unsafe { libc::flock(hf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    #[cfg(target_os = "linux")]
+    const SETLK: libc::c_int = libc::F_OFD_SETLK;
+    #[cfg(not(target_os = "linux"))]
+    const SETLK: libc::c_int = libc::F_SETLK;
+    assert_eq!(unsafe { libc::fcntl(hf.as_raw_fd(), SETLK, &fl) }, 0);
     writeln!(hf, r#"{{"pid":{pid},"instance":"forged","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":0}}"#)
         .unwrap();
+    (sock, lf, hf)
+}
+
+/// `g3d upgrade --holder --rescue` pointed at an unsafe (0755) socket directory must fail on the
+/// directory check and never read `.lock`/`.holder` or signal the pid they name.
+#[test]
+fn upgrade_holder_rescue_refuses_unsafe_socket_dir_without_signaling_pid() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = mkdtemp("g3d-rescue-0755");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A bystander process whose pid is planted into forged locked .lock and .holder files.
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let (sock, lf, hf) = plant_forged_holder(&dir, bystander.id());
 
     let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
         .arg("--socket")
@@ -710,4 +731,118 @@ fn upgrade_holder_rescue_refuses_unsafe_socket_dir_without_signaling_pid() {
     drop(hf);
     drop(lf);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `g3d upgrade --holder --rescue` pointed through a symlinked directory must fail on the
+/// `O_NOFOLLOW` directory check and never signal the pid planted inside.
+#[test]
+fn upgrade_holder_rescue_refuses_symlink_socket_dir_without_signaling_pid() {
+    let real = mkdtemp("g3d-rescue-real");
+    let link_parent = mkdtemp("g3d-rescue-sym");
+    let link = link_parent.join("sym");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let (_real_sock, lf, hf) = plant_forged_holder(&real, bystander.id());
+    let sym_sock = link.join("termd-forged.sock");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&sym_sock)
+        .args(["upgrade", "--holder", "--rescue"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must fail on symlinked socket dir");
+    assert!(err.contains("not a real directory"), "expected symlink error, got: {err}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(bystander.try_wait().unwrap().is_none(), "bystander process must not have been signaled");
+
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    drop(hf);
+    drop(lf);
+    let _ = std::fs::remove_dir_all(&real);
+    let _ = std::fs::remove_dir_all(&link_parent);
+}
+
+/// `g3d upgrade --holder --rescue` against a wedged brain (after an unserved failure): times out
+/// on the 10 s `WELCOME` probe, sends `SIGUSR1`, re-execs the holder in place, and restores every
+/// terminal.
+#[test]
+fn upgrade_holder_rescue_cli_times_out_on_wedged_brain_and_rescues() {
+    let d = Daemon::spawn(
+        &["--env-source", "daemon", "--brain-watchdog", "30", "--brain-restart-delay-ms", "50"],
+        |cmd, dir| {
+            cmd.env("G3D_TERMD_TEST_HOOKS", "1")
+                .env("G3D_TERMD_TEST_BRAIN_FAIL_FILE", dir.join("fail"))
+                .env("G3D_TERMD_TEST_BRAIN_HANG_FILE", dir.join("hang"));
+        },
+    );
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let holder = d.child.id();
+    let brain1 = c.welcome.pid.unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "a".into(),
+            argv: Some(vec!["cat".into()]),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        }))
+        .unwrap();
+    drop(c);
+
+    // 1. Fail gen 2 unserved (unserved_failures -> 1) with `hang` already armed so gen 3 parks
+    // as soon as we remove `fail`.
+    let fail = d.dir.join("fail");
+    let hang = d.dir.join("hang");
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(&hang, "").unwrap();
+    unsafe { libc::kill(brain1 as i32, libc::SIGKILL) };
+    let log_path = d.dir.join("daemon.log");
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("exit code 3") {
+            let _ = std::fs::remove_file(&fail);
+            break;
+        }
+        assert!(Instant::now() < until, "gen 2 never exited unserved:\n{log}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains("this brain hangs before serving") {
+            break;
+        }
+        assert!(Instant::now() < until, "gen 3 never parked:\n{log}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Remove `hang` now: gen 3 stays parked (30 s watchdog) while the rescued holder's brain will
+    // start cleanly right away with zero race.
+    std::fs::remove_file(&hang).unwrap();
+
+    // 2. `g3d upgrade --holder --rescue` times out on the 10 s WELCOME probe, sends SIGUSR1, and
+    // rescues the holder in place.
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["upgrade", "--holder", "--rescue"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "CLI rescue failed:\nstdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("no brain answered within 10 s") && stderr.contains("sent SIGUSR1"), "{stderr}");
+    assert!(stdout.contains("rescued the holder"), "{stdout}");
+
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    assert_eq!(st.status.daemon.holder.pid, holder);
+    assert_eq!(st.status.daemon.holder.upgrades, 1);
+    assert_eq!(st.status.daemon.brain.last_start.reason, "crash");
+    assert_eq!(st.status.terminals.len(), 1);
+    assert_eq!(st.status.terminals[0].id, "a");
 }

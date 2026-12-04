@@ -141,13 +141,14 @@ fn holder_info_path(socket: &Path) -> PathBuf {
 }
 
 /// Advertises this holder's rescue signal (`SIGUSR1`) beside `<socket>.lock` with its own
-/// exclusive `flock`. Keeping `<socket>.lock` strictly `<pid>\n` preserves older clients and
-/// scripts; holding `flock` on `<socket>.holder` with `FD_CLOEXEC` (never passed across `execv`)
-/// proves to a rescue client that the live process holding `<socket>.lock` is a holder whose
-/// `SIGUSR1` handler is installed — immune to stale files, PID reuse, and downgrades to older
-/// binaries.
+/// exclusive `fcntl` write lock (`F_OFD_SETLK` on Linux, `F_SETLK` on macOS). Keeping
+/// `<socket>.lock` strictly `<pid>\n` preserves older clients and scripts; holding an exclusive
+/// `O_CLOEXEC` lock on `<socket>.holder` (never passed across `execv`, and never re-opened by the
+/// holder) proves to a rescue client via read-only `F_OFD_GETLK` / `F_GETLK` (which takes no lock,
+/// so no contention or retry is needed) that the live holder has `SIGUSR1` installed — immune to
+/// stale files, PID reuse, and downgrades to older binaries.
 fn advertise_holder(socket: &Path, version: &str, instance: &str, upgrades: u64) -> Option<std::fs::File> {
-    use rustix::fs::{FlockOperation, Mode, OFlags};
+    use rustix::fs::{Mode, OFlags};
     let path = holder_info_path(socket);
     let fd = match rustix::fs::open(&path, OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC, Mode::from_raw_mode(0o600))
     {
@@ -158,29 +159,22 @@ fn advertise_holder(socket: &Path, version: &str, instance: &str, upgrades: u64)
         }
     };
     let mut f = std::fs::File::from(fd);
-    // Non-blocking flock with a short bounded retry: a rescue client probing for a few
-    // microseconds clears quickly, whereas a stopped or external LOCK_SH holder must never hang
-    // the holder's single thread.
-    let mut locked = false;
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                locked = true;
-                break;
-            }
-            Err(rustix::io::Errno::AGAIN) if attempt < 4 => {
-                last_err = Some(rustix::io::Errno::AGAIN);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                last_err = Some(e);
-                break;
-            }
-        }
-    }
-    if !locked {
-        let e = last_err.unwrap_or(rustix::io::Errno::AGAIN);
+    // SAFETY: zeroed libc::flock is valid; fields are set by name so OS layout differences hold.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+    #[cfg(target_os = "linux")]
+    const CMD: libc::c_int = libc::F_OFD_SETLK;
+    #[cfg(not(target_os = "linux"))]
+    const CMD: libc::c_int = libc::F_SETLK;
+    // Non-blocking lock with zero retry/sleep: clients query read-only with F_OFD_GETLK / F_GETLK
+    // without taking a lock, so a healthy rescue client never contends with us.
+    // SAFETY: valid open fd and initialized flock struct.
+    if unsafe { libc::fcntl(f.as_raw_fd(), CMD, &fl) } == -1 {
+        let e = std::io::Error::last_os_error();
         log(&format!("lock {}: {e}; rescue signal will not be advertised", path.display()));
         return None;
     }
@@ -377,10 +371,9 @@ struct Peer {
     out: VecDeque<Out>,
     eof: bool,
     hello: bool,
-    /// True once this brain has sent at least one `alive` (meaning it finished startup and is
-    /// serving connections). A brain that has never sent `alive` serves nobody and may be killed
-    /// by a rescue `SIGUSR1` once a prior brain has already failed unserved (`unserved_failures > 0`).
-    served: bool,
+    /// When this brain sent its first `alive` (meaning it finished startup and began serving).
+    /// Used together with `unserved_failures` and `watchdog_kills` to decide rescue eligibility.
+    served_since: Option<Instant>,
     /// Its hold protocol minor, from its hello: what it understands of what later minors added.
     hold_minor: u64,
     engine: String,
@@ -401,6 +394,10 @@ struct Peer {
 }
 
 impl Peer {
+    fn served(&self) -> bool {
+        self.served_since.is_some()
+    }
+
     /// Signals it, unless it has been reaped.
     fn signal(&self, sig: i32) {
         if !self.reaped {
@@ -783,8 +780,9 @@ struct Holder {
     listener: Kept,
     /// The namespace's lock, held until the namespace leaves ([`Holder::leave_path`]).
     lock: Option<std::fs::File>,
-    /// `<socket>.holder`: locked (`flock`) while this holder runs, advertising rescue re-exec.
-    /// Always `FD_CLOEXEC` (never passed across `execv`).
+    /// `<socket>.holder`: exclusively locked (`F_OFD_SETLK` on Linux, `F_SETLK` on macOS) while
+    /// this holder runs, advertising rescue re-exec. Always `FD_CLOEXEC` (never passed across
+    /// `execv`, never re-opened by the holder).
     holder_info: Option<std::fs::File>,
     marks: Kept,
     sig: OwnedFd,
@@ -799,10 +797,15 @@ struct Holder {
     upgrade: Option<Upgrade>,
     rescue: Option<Rescue>,
     /// Consecutive brain starts that ended without ever sending `alive` (reset when a brain
-    /// serves). While 0, rescue refuses a starting brain (letting a healthy restore finish or the
-    /// watchdog end a wedged one); once > 0, the namespace is already in an unserving failure loop
-    /// and rescue kills the unserving brain at once.
+    /// serves). While 0 (and `watchdog_kills == 0`), rescue refuses a starting brain (letting a
+    /// healthy restore finish or the watchdog end a wedged one); once > 0, the namespace is
+    /// already in an unserving failure loop and rescue kills the unserving brain at once.
     unserved_failures: u32,
+    /// Watchdog kills since the last brain served cleanly for a full watchdog period. Counts
+    /// watchdog kills regardless of whether the dead brain had sent `alive`, so a brain that sends
+    /// one `alive` and then wedges repeatedly stays rescuable until a brain serves cleanly longer
+    /// than `cfg.watchdog`.
+    watchdog_kills: u32,
     /// Brains started (1 for the first); the running brain's generation.
     generation: u64,
     /// Brains replaced, by cause: crashed (exited without a handoff), killed by the watchdog, or
@@ -934,6 +937,7 @@ pub fn run(cfg: Config) -> ! {
         upgrade: None,
         rescue: None,
         unserved_failures: 0,
+        watchdog_kills: 0,
         generation: 0,
         restarts: Restarts::default(),
         next_start: json!({"reason": "first"}),
@@ -1120,6 +1124,7 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         upgrade: None,
         rescue: None,
         unserved_failures: 0,
+        watchdog_kills: 0,
         generation: rec.generation,
         restarts: Restarts {
             crash: rec.restarts.crash,
@@ -1559,7 +1564,7 @@ impl Holder {
             out: VecDeque::new(),
             eof: false,
             hello: false,
-            served: false,
+            served_since: None,
             hold_minor: 0,
             engine: String::new(),
             last_alive: now,
@@ -1908,8 +1913,11 @@ impl Holder {
                 if w == Who::Brain
                     && let Some(b) = &mut self.brain
                 {
-                    b.served = true;
+                    let since = *b.served_since.get_or_insert_with(Instant::now);
                     self.unserved_failures = 0;
+                    if !self.cfg.watchdog.is_zero() && since.elapsed() >= self.cfg.watchdog {
+                        self.watchdog_kills = 0;
+                    }
                 }
             }
             "spawn" if w == Who::Brain => self.spawn(&m),
@@ -2302,11 +2310,25 @@ impl Holder {
             return;
         }
         if let Some(b) = &self.brain {
-            if b.served {
-                log(&format!("SIGUSR1: brain pid {} is serving; use g3d upgrade --holder", b.pid));
+            if b.served() {
+                if self.watchdog_kills == 0 {
+                    log(&format!("SIGUSR1: brain pid {} is serving; use g3d upgrade --holder", b.pid));
+                    return;
+                }
+                log(&format!(
+                    "SIGUSR1: brain pid {} sent alive but namespace has {} unrecovered watchdog kill(s); killing it \
+                     before rescue re-exec into {}",
+                    b.pid,
+                    self.watchdog_kills,
+                    self.exe.display()
+                ));
+                self.restart_at = None;
+                self.failed = None;
+                self.rescue = Some(Rescue::KillingBrain);
+                b.signal(libc::SIGKILL);
                 return;
             }
-            if self.unserved_failures == 0 {
+            if self.unserved_failures == 0 && self.watchdog_kills == 0 {
                 if self.cfg.watchdog.is_zero() {
                     log(&format!(
                         "SIGUSR1: brain pid {} is starting (watchdog is off); if it is wedged, kill pid {} and run \
@@ -2322,10 +2344,11 @@ impl Holder {
                 return;
             }
             log(&format!(
-                "SIGUSR1: brain pid {} has not answered alive (after {} unserved failure(s)); killing it before \
-                 rescue re-exec into {}",
+                "SIGUSR1: brain pid {} has not answered alive (after {} unserved failure(s), {} watchdog kill(s)); \
+                 killing it before rescue re-exec into {}",
                 b.pid,
                 self.unserved_failures,
+                self.watchdog_kills,
                 self.exe.display()
             ));
             self.restart_at = None;
@@ -2651,9 +2674,8 @@ impl Holder {
             return;
         }
         if matches!(self.rescue, Some(Rescue::KillingBrain)) {
-            self.last_exit =
-                format!("pid {} (generation {generation}) killed by rescue before answering alive ({text})", old.pid);
-            log(&format!("rescue: unserving brain pid {} reaped ({text}); checking the binary on disk", old.pid));
+            self.last_exit = format!("pid {} (generation {generation}) killed by rescue ({text})", old.pid);
+            log(&format!("rescue: brain pid {} reaped ({text}); checking the binary on disk", old.pid));
             self.restarts.crash += 1;
             self.next_start = json!({"reason": "crash", "exit": describe_status(status).0});
             for t in self.terms.values_mut() {
@@ -2698,7 +2720,10 @@ impl Holder {
             return;
         }
         let watchdog = old.aborted.is_some();
-        if old.served {
+        if watchdog {
+            self.watchdog_kills = self.watchdog_kills.saturating_add(1);
+        }
+        if old.served() {
             self.unserved_failures = 0;
         } else {
             self.unserved_failures = self.unserved_failures.saturating_add(1);

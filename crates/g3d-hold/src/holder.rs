@@ -324,10 +324,7 @@ struct Peer {
     aborted: Option<Instant>,
     /// `waitpid` has returned it: its pid may be another process's now, so it is never signalled.
     reaped: bool,
-    /// Test hook (`test_reap_first`): messages read from its link and held back unhandled, as if
-    /// still in the socket; and that its link is read no more until it is reaped.
-    #[cfg(feature = "test-hooks")]
-    held: Vec<link::Msg>,
+    /// Test hook (`test_reap_first`): its link is read no more until it is reaped.
     #[cfg(feature = "test-hooks")]
     deaf: bool,
 }
@@ -390,13 +387,41 @@ fn test_full_table() -> Vec<OwnedFd> {
     }
 }
 
-/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1` and `G3D_TERMD_TEST_REAP_FIRST=1`): a brain's
-/// `exit_namespace`, and whatever follows it on the link, is held back unread until the brain
-/// has been reaped, as when the holder handles its `SIGCHLD` before reading its last words.
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): `G3D_TERMD_TEST_REAP_FIRST` names a message
+/// (`exit_namespace`, `ready`). The holder reads a brain's (or candidate's) link only up to the
+/// first one of those and then not at all until it has reaped that process: the message and what
+/// follows it stay in the socket, as when the holder handles a `SIGCHLD` before it reads the last
+/// words sent before it.
 #[cfg(feature = "test-hooks")]
-fn test_reap_first() -> bool {
-    std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1")
-        && std::env::var("G3D_TERMD_TEST_REAP_FIRST").as_deref() == Ok("1")
+fn test_reap_first() -> Option<String> {
+    if std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() != Ok("1") {
+        return None;
+    }
+    std::env::var("G3D_TERMD_TEST_REAP_FIRST").ok().filter(|n| !n.is_empty())
+}
+
+/// How much of a peer's link the next read may take under `test_reap_first`; `None`: none now.
+/// Each read takes only bytes already looked at, so the named message, when it comes, is never
+/// read with what came before it; once it is next, the link is read no more until the reap.
+#[cfg(feature = "test-hooks")]
+fn test_read_max(p: &mut Peer) -> Option<usize> {
+    let Some(name) = test_reap_first().filter(|_| !p.reaped) else { return Some(usize::MAX) };
+    if p.deaf {
+        return None;
+    }
+    match link::peek_before(p.sock.as_fd(), &name) {
+        Ok(Some(k)) if k.found && k.before == 0 => {
+            log(&format!("test hook: pid {}'s {name:?} stays unread until it is reaped", p.pid));
+            p.deaf = true;
+            None
+        }
+        Ok(Some(k)) if k.found => Some(k.before),
+        // All of it (none of it is the named message), or (0) the link's end.
+        Ok(Some(k)) => Some(k.waiting),
+        // Nothing waits: no read, which could take the named message arriving now.
+        Ok(None) => None,
+        Err(_) => Some(usize::MAX),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -438,6 +463,17 @@ struct Check {
     status: Option<i32>,
     /// The final record (after the handoff), whose check commits; else the trial.
     last: bool,
+}
+
+impl Check {
+    /// `SIGKILL`, unless `waitpid` has returned it (it is kept until its output's EOF too): its
+    /// pid may be another process's by then.
+    fn kill(&self) {
+        if self.status.is_none() {
+            // SAFETY: our own child, not yet reaped, so its pid is still its own.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1060,6 +1096,12 @@ impl Holder {
         if !self.cfg.watchdog.is_zero() {
             for w in [Who::Brain, Who::Candidate] {
                 let wd = self.cfg.watchdog;
+                // Silent past the watchdog, as far as this holder has read: what waits unread on
+                // its link is read first (timers are judged before the link in a wakeup), so a
+                // holder that was itself stalled doesn't abort a brain whose `alive` waits there.
+                if self.peer(w).is_some_and(|p| p.aborted.is_none() && now.duration_since(p.last_alive) >= wd) {
+                    self.read_peer(w);
+                }
                 let Some(p) = self.peer(w) else { continue };
                 match p.aborted {
                     None if now.duration_since(p.last_alive) >= wd => {
@@ -1238,8 +1280,6 @@ impl Holder {
             aborted: None,
             reaped: false,
             #[cfg(feature = "test-hooks")]
-            held: Vec::new(),
-            #[cfg(feature = "test-hooks")]
             deaf: false,
         })
     }
@@ -1349,14 +1389,14 @@ impl Holder {
             #[cfg(feature = "test-hooks")]
             let full_table = test_full_table();
             let Some(p) = self.peer(w) else { return };
-            #[cfg(feature = "test-hooks")]
-            if p.deaf && !p.reaped {
-                return;
-            }
             if p.eof {
                 return;
             }
-            let fill = p.rd.fill(p.sock.as_fd());
+            #[cfg(feature = "test-hooks")]
+            let Some(max) = test_read_max(p) else { return };
+            #[cfg(not(feature = "test-hooks"))]
+            let max = usize::MAX;
+            let fill = p.rd.fill_max(p.sock.as_fd(), max);
             #[cfg(feature = "test-hooks")]
             drop(full_table);
             let mut msgs = Vec::new();
@@ -1382,38 +1422,16 @@ impl Holder {
                 }
             };
             for m in msgs {
-                #[cfg(feature = "test-hooks")]
-                let Some(m) = self.test_hold_back(w, m) else { continue };
-                self.take_msg(w, m);
+                if m.lost_fds {
+                    self.lost_fds(w, &m.body);
+                } else {
+                    self.handle(w, m.body, m.fds);
+                }
             }
             if stop {
                 return;
             }
         }
-    }
-
-    fn take_msg(&mut self, w: Who, m: link::Msg) {
-        if m.lost_fds {
-            self.lost_fds(w, &m.body);
-        } else {
-            self.handle(w, m.body, m.fds);
-        }
-    }
-
-    /// The test hook `test_reap_first`: from a brain's `exit_namespace` on, what it sent is held
-    /// back unhandled (and its link read no more) until it has been reaped; `None` when held.
-    #[cfg(feature = "test-hooks")]
-    fn test_hold_back(&mut self, w: Who, m: link::Msg) -> Option<link::Msg> {
-        let p = self.peer(w)?;
-        if !p.reaped && (p.deaf || (link::name(&m.body) == "exit_namespace" && test_reap_first())) {
-            if !p.deaf {
-                log("test hook: the brain's exit_namespace is held back until the brain is reaped");
-            }
-            p.deaf = true;
-            p.held.push(m);
-            return None;
-        }
-        Some(m)
     }
 
     /// A brain or candidate has exited, and `waitpid` returned it: what it wrote on its link
@@ -1425,10 +1443,6 @@ impl Holder {
     fn read_last_words(&mut self, w: Who) {
         let Some(p) = self.peer(w) else { return };
         p.reaped = true;
-        #[cfg(feature = "test-hooks")]
-        for m in std::mem::take(&mut p.held) {
-            self.take_msg(w, m);
-        }
         self.read_peer(w);
     }
 
@@ -1532,6 +1546,16 @@ impl Holder {
             // it), and what it wrote before the signal landed, read after, doesn't undo that or
             // turn its end into a crash.
             p.last_alive = Instant::now();
+            // Last words read after the reap: what tells the holder the end, saves a screen or
+            // gives a terminal up counts (`exit_namespace`, `snapshot`, `release`, `kill`,
+            // `upgrade_abort`, ...); what would start something for a process that is gone does
+            // not: a `ready` would commit an upgrade to a dead candidate (the running brain hands
+            // over to nobody), a `hello` welcome it, an `upgrade` start a candidate for a dead
+            // brain, a `spawn` start a program whose asker is gone.
+            if p.reaped && matches!(name.as_str(), "hello" | "ready" | "upgrade" | "spawn") {
+                log(&format!("pid {} said {name:?} and exited before it was read; not acted on", p.pid));
+                return;
+            }
         }
         match name.as_str() {
             "hello" => {
@@ -1798,8 +1822,8 @@ impl Holder {
         }
         log(&format!("upgrade FAILED: {why}; the running brain carries on"));
         if let Some(c) = self.check.take() {
-            // SAFETY: our own child, the record check; its reap is a stranger's then.
-            unsafe { libc::kill(c.pid, libc::SIGKILL) };
+            // The record check; its reap (if it is still to come) is a stranger's then.
+            c.kill();
         }
         if let Some(c) = &self.candidate {
             c.signal(libc::SIGKILL);
@@ -2264,8 +2288,7 @@ impl Holder {
                 c.signal(libc::SIGKILL);
             }
             if let Some(c) = self.check.take() {
-                // SAFETY: our own child, a holder upgrade's record check; its reap is a stranger's then.
-                unsafe { libc::kill(c.pid, libc::SIGKILL) };
+                c.kill();
             }
         }
         for t in self.terms.values_mut() {
@@ -2298,8 +2321,7 @@ impl Holder {
             p.signal(libc::SIGKILL);
         }
         if let Some(c) = self.check.take() {
-            // SAFETY: our own child, a holder upgrade's record check.
-            unsafe { libc::kill(c.pid, libc::SIGKILL) };
+            c.kill();
         }
         let live: Vec<u32> = self.terms.values().filter(|t| t.exit.is_none() && !t.killed).map(|t| t.handle).collect();
         for h in live {

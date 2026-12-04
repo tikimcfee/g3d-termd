@@ -117,7 +117,13 @@ pub enum Fill {
 impl Reader {
     /// One `recvmsg`. Blocks on a blocking socket.
     pub fn fill(&mut self, sock: BorrowedFd<'_>) -> io::Result<Fill> {
-        let mut buf = [0u8; 64 * 1024];
+        self.fill_max(sock, usize::MAX)
+    }
+
+    /// One `recvmsg` of at most `max` bytes (and at least one).
+    pub fn fill_max(&mut self, sock: BorrowedFd<'_>, max: usize) -> io::Result<Fill> {
+        let mut whole = [0u8; 64 * 1024];
+        let buf = &mut whole[..max.clamp(1, 64 * 1024)];
         let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(253))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -125,7 +131,7 @@ impl Reader {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let flags = RecvFlags::empty();
         let r = loop {
-            match rustix::net::recvmsg(sock, &mut [IoSliceMut::new(&mut buf)], &mut control, flags) {
+            match rustix::net::recvmsg(sock, &mut [IoSliceMut::new(buf)], &mut control, flags) {
                 Ok(r) => break r,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::AGAIN) => return Ok(Fill::Empty),
@@ -214,6 +220,45 @@ pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
 /// The message name.
 pub fn name(v: &serde_json::Value) -> &str {
     v.get("m").and_then(|m| m.as_str()).unwrap_or("")
+}
+
+/// What waits unread on a link, as [`peek_before`] sees it.
+#[cfg(feature = "test-hooks")]
+pub struct Peeked {
+    /// Bytes of whole messages before the first one named as asked (or before the end of the
+    /// whole messages waiting, when none is).
+    pub before: usize,
+    /// The named message waits, whole, right after them.
+    pub found: bool,
+    /// Bytes waiting (as far as one look sees: up to 64 KiB, and not past a message with fds);
+    /// 0: the link is closed.
+    pub waiting: usize,
+}
+
+/// Test hook support: looks at what waits on `sock` without taking it, for the first message
+/// named `name`. `None`: nothing waits; `waiting` 0: the link is closed.
+#[cfg(feature = "test-hooks")]
+pub fn peek_before(sock: BorrowedFd<'_>, name_of: &str) -> io::Result<Option<Peeked>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = loop {
+        match rustix::net::recv(sock, &mut buf[..], RecvFlags::PEEK) {
+            Ok((n, _)) => break n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+    dec.feed(&buf[..n]);
+    let mut before = 0;
+    while let Ok(Some(f)) = dec.next_frame() {
+        let body: Option<serde_json::Value> = serde_json::from_slice(&f.payload).ok();
+        if body.as_ref().is_some_and(|b| name(b) == name_of) {
+            return Ok(Some(Peeked { before, found: true, waiting: n }));
+        }
+        before += frame::HEADER_LEN + f.payload.len();
+    }
+    Ok(Some(Peeked { before, found: false, waiting: n }))
 }
 
 /// Borrows a list of fds for sending.

@@ -556,12 +556,13 @@ fn the_watchdog_aborts_a_silent_brain() {
 }
 
 /// A `stop` whose `exit_namespace` the holder reads only after it has reaped the brain (the hook
-/// holds it back, as a loaded machine's single wakeup with both does): the namespace leaves, as
-/// `stop` asks, and is not restarted as after a crash.
+/// leaves it in the link's socket, as a loaded machine's single wakeup with both does): the
+/// namespace leaves, as `stop` asks, and is not restarted as after a crash.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_stop_read_after_the_brains_exit_still_ends_the_namespace() {
     let mut d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
-        cmd.env("G3D_TERMD_TEST_REAP_FIRST", "1");
+        cmd.env("G3D_TERMD_TEST_REAP_FIRST", "exit_namespace");
     });
     let mut c = d.client();
     let t = create(&mut c, "a", &["sh", "-c", "exec sleep 100"], 40, 5);
@@ -583,11 +584,54 @@ fn a_stop_read_after_the_brains_exit_still_ends_the_namespace() {
     wait_until(10, "the holder to exit after stop", || d.child.as_mut().unwrap().try_wait().unwrap().is_some());
     d.child = None;
     let log = d.log();
-    assert!(log.contains("test hook: the brain's exit_namespace is held back"), "the hook never fired:\n{log}");
+    assert!(log.contains("\"exit_namespace\" stays unread until it is reaped"), "the hook never fired:\n{log}");
     assert!(!log.contains("brain CRASHED") && !log.contains("generation 2"), "stop was taken for a crash:\n{log}");
     assert!(log.contains("exited: stop"), "{log}");
     assert!(!d.socket.exists());
     wait_until(5, "the terminal's program to end", || !pid_alive(t.pid));
+}
+
+/// An upgrade's candidate that says `ready` and dies, the holder reading the `ready` only after it
+/// has reaped the candidate (the hook leaves it in the socket): a dead candidate is never
+/// committed to. The upgrade fails, and the running brain serves on with its terminal.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_dead_candidates_ready_read_after_its_reap_commits_nothing() {
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, dir| {
+        cmd.env("G3D_TERMD_TEST_REAP_FIRST", "ready");
+        cmd.env("G3D_TERMD_TEST_CANDIDATE_DIES_FILE", dir.join("candidate-dies"));
+        std::fs::write(dir.join("candidate-dies"), "").unwrap();
+    });
+    let mut c = d.client();
+    let brain1 = c.welcome.pid.unwrap();
+    create(&mut c, "a", &["cat"], 40, 5);
+    let s = subscribe(&mut c, "a", Role::Attach, None);
+    let _: UpgradeReply = c.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    let mut seen = Seen::default();
+    let mut failed = None;
+    let until = Instant::now() + Duration::from_secs(15);
+    while failed.is_none() {
+        assert!(Instant::now() < until, "no upgrade_failed:\n{}", d.log());
+        let f = c.next_frame().unwrap();
+        if f.stream == 0 && f.ty == frame::ty::EVENT {
+            if let Ok(Event::UpgradeFailed { message }) = serde_json::from_slice(&f.payload) {
+                failed = Some(message);
+            }
+        } else {
+            seen.take(&f);
+        }
+    }
+    let msg = failed.unwrap();
+    assert!(msg.contains("the candidate exited"), "{msg}");
+    // The same brain, the same connection, the terminal still answers.
+    c.input(s.handle, b"still here\r").unwrap();
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"still here\r\nstill here"));
+    assert!(pid_alive(brain1));
+    assert_eq!(d.client().welcome.generation, Some(1));
+    let log = d.log();
+    assert!(log.contains("\"ready\" stays unread until it is reaped"), "the hook never fired:\n{log}");
+    assert!(log.contains("said \"ready\" and exited before it was read; not acted on"), "{log}");
+    assert!(!log.contains("the running brain hands over") && !log.contains("CRASHED"), "{log}");
 }
 
 #[cfg(feature = "test-hooks")]

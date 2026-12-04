@@ -40,9 +40,10 @@ What the first daemon had, and where it departs from the plan below:
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
   candidate die 100 ms after it says `ready` (the died-after-commit test); `G3D_TERMD_TEST_RECORD_MAJOR_FILE`
   makes `--check-holder-record` read only the next record format (the incompatible-record test);
-  `G3D_TERMD_TEST_REAP_FIRST=1` makes the holder hold a brain's `exit_namespace` back unread until it
-  has reaped the brain (the stop-read-after-exit test). The scrub removes these from programs'
-  environments.
+  `G3D_TERMD_TEST_REAP_FIRST` names a message (`exit_namespace`, `ready`) the holder leaves unread
+  in a brain's or candidate's link until it has reaped that process (it peeks, and reads only what
+  comes before; the stop-read-after-exit and dead-candidate tests). The scrub removes these from
+  programs' environments.
   `exit` carries a signal by name. `on_xtversion` answers `g3d-termd <version>`.
 - **Client** (`crates/g3d`): `attach` (raw tty, query filter, `Ctrl-\` twice to detach,
   `--take` owns the size and follows `SIGWINCH`), `watch` (`Ctrl-C` or the detach chord
@@ -109,9 +110,19 @@ everything it wrote before it exited: when `waitpid` returns a brain or a candid
 first reads its link to the end (the process has gone, so nothing more can come) and handles what
 is there. A wakeup reads the signal pipe first, and under load a brain's last message and its exit
 arrive in the same one: before this, a `stop` whose `exit_namespace` was still unread was taken
-for a crash, and the namespace restarted instead of leaving. A pid `waitpid` has returned is never
-signalled again (it may be another process's by then), and once the watchdog has sent `SIGABRT`,
-what the brain wrote before the signal landed no longer counts it alive.
+for a crash, and the namespace restarted instead of leaving. Last words that tell the end, save a
+screen or give a terminal up count; those that would start something for the process that is gone
+do not (`hello`, `ready`: a dead candidate is never committed to; `upgrade`, `spawn`). A pid
+`waitpid` has returned is never signalled again (it may be another process's by then; the record
+check's included).
+
+The watchdog judges a brain silent only after reading what waits on its link: timers are judged
+before the link in a wakeup, and a holder that was itself stalled past the watchdog would
+otherwise abort a healthy brain whose `alive` sat unread. Once it has sent `SIGABRT`, nothing the
+brain wrote before the signal landed, read after, counts it alive again: the abort is the verdict,
+and `SIGKILL` follows 5 s later whatever comes. So a brain must not catch `SIGABRT` (none does:
+the default action ends it, with a core where cores are on); one stopped under a debugger that
+holds the signal back is killed 5 s on.
 
 It ignores `SIGINT`, `SIGQUIT`, `SIGTSTP` and `SIGPIPE`. Its panic hook logs, then aborts.
 

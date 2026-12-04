@@ -209,9 +209,15 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
         && let Ok(p) = std::env::var("G3D_TERMD_TEST_BRAIN_HANG_FILE")
         && std::path::Path::new(&p).exists()
     {
-        crate::log(&format!("test hook: {p} exists; this brain hangs before serving"));
-        loop {
-            std::thread::park();
+        let ms: Option<u64> = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok());
+        if let Some(ms) = ms.filter(|&ms| ms > 0) {
+            crate::log(&format!("test hook: {p} exists; this brain pauses {ms} ms before serving"));
+            std::thread::sleep(Duration::from_millis(ms));
+        } else {
+            crate::log(&format!("test hook: {p} exists; this brain hangs before serving"));
+            loop {
+                std::thread::park();
+            }
         }
     }
     // The holder starts every process with the soft open-file limit the daemon was started with,

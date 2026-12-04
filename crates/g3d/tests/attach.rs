@@ -660,6 +660,7 @@ fn upgrade_holder_rescue_cli_refuses_serving_names_rescue_and_recovers_failed_ho
     let st: StatusReply = c.request(Op::Status).unwrap();
     assert_eq!(st.status.daemon.holder.pid, holder);
     assert_eq!(st.status.daemon.holder.upgrades, 1);
+    assert_eq!(st.status.daemon.brain.last_start.reason, "crash");
     assert_eq!(st.status.terminals.len(), 1);
     assert_eq!(st.status.terminals[0].id, "a");
 }

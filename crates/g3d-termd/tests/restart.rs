@@ -746,25 +746,27 @@ fn a_terminal_refused_with_its_saved_screens_goes_with_its_pty_alone() {
     answers(&mut c, "b");
 }
 
-/// A terminal the link refuses even alone is left out of that brain's start, not every terminal
-/// with it: the brain serves, its program keeps running in the holder.
+/// A terminal the link refuses even with its PTY alone is no terminal a brain may go without:
+/// the brain is killed at once and the refusal said, each restart the same, so the namespace is
+/// `brain_failed` in seconds (it says so, the shells live on in the holder), never a brain
+/// serving short of a terminal the holder counts as its.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn a_terminal_refused_alone_is_left_out_and_the_brain_serves() {
-    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")], &[]);
-    let (instance, ts) = saved_cats_then_crash(&d, &["a", "b"]);
-    let mut c = d.reconnect(&instance);
-    wait_until(15, "the next brain", || {
-        c = d.reconnect(&instance);
-        c.welcome.generation == Some(2)
-    });
+fn a_terminal_refused_with_its_pty_alone_fails_the_brain_and_keeps_the_shells() {
+    let d = link_daemon(
+        &[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")],
+        &["--brain-start-burst", "3", "--brain-restart-delay-ms", "50", "--brain-failed-backoff", "600"],
+    );
+    let (_, ts) = saved_cats_then_crash(&d, &["a", "b"]);
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
     let log = d.log();
-    assert!(log.contains("this brain goes without it"), "{log}");
-    let st: StatusReply = c.request(Op::Status).unwrap();
-    assert!(st.status.terminals.is_empty(), "{:?}", st.status.terminals);
+    assert!(log.contains("terminal a was refused even with its PTY alone") && log.contains("killing it"), "{log}");
+    assert!(!log.contains("watchdog"), "{log}");
     assert!(ts.iter().all(|t| pid_alive(t.pid)), "the programs run on in the holder");
-    create(&mut c, "new", &["cat"], 40, 5);
-    answers(&mut c, "new");
 }
 
 /// What a brain can't start without (its welcome) refused by the link: the brain is killed at

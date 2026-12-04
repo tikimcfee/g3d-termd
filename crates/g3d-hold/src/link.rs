@@ -70,8 +70,16 @@ pub fn send_some(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
 /// it for a broken link stopped mid-handover, with a brain waiting for the rest until the
 /// watchdog, at every restart. The control part of one message here (16 fds at most) is far
 /// below any send limit, so on this link `EMSGSIZE` with fds never means anything else.
+/// `ENOBUFS` and `ENOMEM` are the kernel short of memory for the send, for now: the same, wait.
 pub fn is_full(e: &io::Error, with_fds: bool) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || (with_fds && e.raw_os_error() == Some(libc::EMSGSIZE))
+    e.kind() == io::ErrorKind::WouldBlock
+        || matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM))
+        || (with_fds && e.raw_os_error() == Some(libc::EMSGSIZE))
+}
+
+/// The peer's end of the link is gone (it closed or died): nothing sent again will arrive.
+pub fn is_gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN))
 }
 
 /// Sends a whole message on a blocking socket.
@@ -395,6 +403,54 @@ mod tests {
         assert_eq!(send_some(a.as_fd(), &msg, &borrow(&fds)).expect("the read made room"), msg.len());
         let m = next(&b, &mut rd);
         assert_eq!((name(&m.body), m.fds.len()), ("x", 3));
+    }
+
+    /// macOS: a send with fds into a link with no room left fails with `EMSGSIZE`, not `EAGAIN`
+    /// (`is_full`), the link doesn't wake as writable while it is full (no spin on POLLOUT), and
+    /// once the peer has read it wakes and takes that send whole.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_says_emsgsize_for_fds_into_a_full_link_and_wakes_once_read() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let (a, b) = pair().unwrap();
+        rustix::fs::fcntl_setfl(&a, rustix::fs::OFlags::NONBLOCK).unwrap();
+        rustix::fs::fcntl_setfl(&b, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        // To the last byte. A plain send goes while it fits, so halving its size on each refusal
+        // finds what is left in a few sends: a fill by single bytes would meet XNU's mbuf limit
+        // (an mbuf a send) first, with bytes still free, and the fds' send would only be EAGAIN.
+        let (mut chunk, mut filled) = (4096, 0);
+        while chunk > 0 {
+            match send_some(a.as_fd(), &vec![b'x'; chunk], &[]) {
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => chunk /= 2,
+                Err(e) => panic!("filling the link: {e} after {filled} B"),
+            }
+        }
+        let fd = null().unwrap();
+        let msg = encode(&json!({"m": "x"}), 1);
+        let e = send_some(a.as_fd(), &msg, &[fd.as_fd()]).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE), "{e} with {filled} B unread");
+        assert!(is_full(&e, true));
+        let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(poll(&mut [PollFd::new(&a, PollFlags::OUT)], Some(&now)).unwrap(), 0, "writable while full");
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        loop {
+            match rustix::io::read(&b, &mut buf) {
+                Ok(n) => read += n,
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("draining: {e}"),
+            }
+        }
+        assert_eq!(read, filled);
+        let second = Timespec { tv_sec: 1, tv_nsec: 0 };
+        assert_eq!(poll(&mut [PollFd::new(&a, PollFlags::OUT)], Some(&second)).unwrap(), 1, "no wake once read");
+        assert_eq!(send_some(a.as_fd(), &msg, &[fd.as_fd()]).unwrap(), msg.len());
+        let mut rd = Reader::default();
+        rustix::fs::fcntl_setfl(&b, rustix::fs::OFlags::empty()).unwrap();
+        let m = next(&b, &mut rd);
+        assert_eq!((name(&m.body), m.fds.len()), ("x", 1));
     }
 
     /// A blocking send with fds into a link the peer reads late waits and goes (macOS fails it

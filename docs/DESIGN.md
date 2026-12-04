@@ -111,14 +111,18 @@ process that outlives the brain. Its whole job, and nothing else:
 The holder's sends to a brain never fail silently. A full link waits for room, and macOS says
 full for a send with fds with `EMSGSIZE`: XNU shrinks a unix stream sender's limit (8 KiB) by what
 the peer hasn't read and refuses fds past it with `EMSGSIZE`, ahead of its would-block test
-(`link::is_full`; the brain's blocking sends wait the same way). Taken for a broken link, that
-once stopped a handover to a starting brain midway, at every restart. A message with fds goes in
-two steps, its frame header alone with the fds first, so a refusal there means none of it went
-and it can go again in a lesser form: a terminal without its saved screens (it starts blank),
-then without the brain (the next brain is handed it again); a started program's PTY not at all
-(the brain hangs it up). Anything else the link can't carry is logged with its errno and the
-brain killed, so it is a crash the holder counts and restarts from. A brain logs at its start any
-descriptor it inherited beyond stdio and its link.
+(`link::is_full`; the brain's blocking sends wait the same way; `ENOBUFS` and `ENOMEM`, the kernel
+short of memory for now, wait too). Taken for a broken link, that once stopped a handover to a
+starting brain midway, at every restart. A link woken as writable whose send still says full is
+logged once (the wake and the send disagree). A message with fds goes in two steps, its frame
+header alone with the fds first, so a refusal there means none of it went and it can go again in
+a lesser form: a terminal without its saved screens (it starts blank); a started program's PTY not
+at all (the brain hangs it up). Anything else the link can't carry (a terminal refused even with
+its PTY alone, a welcome, a peer whose end is gone), and any failure after part of a message, is
+logged with its errno and the brain killed: a crash the holder counts and restarts from, and in
+the end `brain_failed`, never a brain waiting forever or serving short of a terminal the holder
+counts as its. An upgrade's candidate is handed every terminal or is killed (the upgrade aborts).
+A brain logs at its start any descriptor it inherited beyond stdio and its link.
 
 How a brain's exit is taken (the end, a handoff, a watchdog kill, or a crash) is decided on
 everything it wrote before it exited: when `waitpid` returns a brain or a candidate, the holder

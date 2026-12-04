@@ -326,6 +326,10 @@ struct Peer {
     reaped: bool,
     /// An upgrade's candidate (not yet the brain).
     candidate: bool,
+    /// The next flush was woken by POLLOUT.
+    out_woke: bool,
+    /// A POLLOUT wake that found the link still full has been said (until something goes).
+    full_said: bool,
     /// Test hook (`test_reap_first`): its link is read no more until it is reaped.
     #[cfg(feature = "test-hooks")]
     deaf: bool,
@@ -359,6 +363,9 @@ impl Peer {
         if self.eof {
             return;
         }
+        // Woken by POLLOUT (`run`): the link said it had room.
+        let woke = std::mem::take(&mut self.out_woke);
+        let mut moved = false;
         while let Some(o) = self.out.front_mut() {
             let with_fds = o.off == 0 && !o.fds.is_empty();
             let sent = if with_fds {
@@ -382,6 +389,8 @@ impl Peer {
             });
             match sent {
                 Ok(n) => {
+                    moved = true;
+                    self.full_said = false;
                     let o = self.out.front_mut().expect("the message being sent");
                     o.off += n;
                     o.fds.clear(); // sent with the first byte
@@ -389,8 +398,29 @@ impl Peer {
                         self.out.pop_front();
                     }
                 }
-                // Full (macOS says so with EMSGSIZE too, for a send with fds): POLLOUT resumes it.
-                Err(e) if link::is_full(&e, with_fds) => return,
+                // Full (macOS says so with EMSGSIZE too, for a send with fds; ENOBUFS and ENOMEM
+                // are the kernel short of memory for now): POLLOUT resumes it.
+                Err(e) if link::is_full(&e, with_fds) => {
+                    // Woken as writable and still full without a byte gone: the wake and the send
+                    // disagree (memory short with room in the link would wake at once, again and
+                    // again). Said once until something goes.
+                    if woke && !moved && !self.full_said {
+                        self.full_said = true;
+                        log(&format!(
+                            "hold link: brain pid {}: the link woke as writable but its send still says full ({e}); \
+                             trying again at its next wake",
+                            self.pid
+                        ));
+                    }
+                    return;
+                }
+                // The brain's end is gone: nothing to send again in a lesser form.
+                Err(e) if link::is_gone(&e) => {
+                    let o = self.out.front().expect("the message being sent");
+                    let name = link::name(&o.msg).to_owned();
+                    self.lost(&format!("sending {name:?}: its end of the link is gone ({e})"));
+                    return;
+                }
                 Err(e) if with_fds => self.refused(e),
                 Err(e) => {
                     let o = self.out.front().expect("the message being sent");
@@ -408,10 +438,11 @@ impl Peer {
 
     /// The link refused the message at the front, fds and all, before any of it went (`e`): it
     /// goes again in a lesser form where there is one. A terminal without its saved screens
-    /// (the brain starts it blank and the program redraws), and then not at all (this brain
-    /// doesn't serve it; the next brain is handed it again); a started program's PTY not at all
-    /// (the brain hangs the program up, as for any PTY that doesn't arrive). Anything else ends
-    /// the link: the brain is killed, its death seen and counted, never left waiting.
+    /// (the brain starts it blank and the program redraws); a started program's PTY not at all
+    /// (the brain hangs the program up, as for any PTY that doesn't arrive). Anything else, a
+    /// terminal refused even with its PTY alone included, ends the link: the brain is killed, its
+    /// death seen and counted (toward `brain_failed`), never left waiting or serving a namespace
+    /// short of a terminal the holder counts as its.
     fn refused(&mut self, e: std::io::Error) {
         let o = self.out.front_mut().expect("the message refused");
         let name = link::name(&o.msg).to_owned();
@@ -434,15 +465,10 @@ impl Peer {
                     self.pid,
                     n - 1
                 ));
-                Some(1)
+                1
             }
             "term" => {
-                log(&format!(
-                    "hold link: brain pid {}: terminal {id} with its PTY was refused: {e}{errno}; this brain \
-                     goes without it (the next brain is handed it again)",
-                    self.pid
-                ));
-                None
+                return self.lost(&format!("terminal {id} was refused even with its PTY alone: {e}{errno}"));
             }
             "spawned" => {
                 log(&format!(
@@ -450,21 +476,14 @@ impl Peer {
                      without it (the brain hangs its program up)",
                     self.pid
                 ));
-                Some(0)
+                0
             }
             _ => {
                 return self.lost(&format!("sending {name:?} with {n} fd(s) was refused: {e}{errno}"));
             }
         };
-        match lesser {
-            Some(keep) => {
-                o.fds.truncate(keep);
-                o.bytes = link::encode(&o.msg, keep);
-            }
-            None => {
-                self.out.pop_front();
-            }
-        }
+        o.fds.truncate(lesser);
+        o.bytes = link::encode(&o.msg, lesser);
     }
 
     /// The link can't carry what this holder has to send: said, with why, and the brain is
@@ -1120,6 +1139,7 @@ impl Holder {
                 if rev & libc::POLLOUT != 0
                     && let Some(p) = self.peer(*w)
                 {
+                    p.out_woke = true;
                     p.flush();
                 }
                 if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1409,6 +1429,8 @@ impl Holder {
             aborted: None,
             reaped: false,
             candidate,
+            out_woke: false,
+            full_said: false,
             #[cfg(feature = "test-hooks")]
             deaf: false,
         })

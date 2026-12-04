@@ -363,6 +363,66 @@ mod tests {
         assert_eq!(got, [("one".into(), 0, false), ("two".into(), 2, false), ("three".into(), 1, false)]);
     }
 
+    /// A link the peer hasn't read fills, and a send with fds then says so: `is_full` (Linux:
+    /// `EAGAIN`; macOS: `EMSGSIZE`, once less is left of its send limit than the fds' control part)
+    /// and goes once the peer has read. No hook: the kernel's own answer.
+    #[test]
+    fn a_send_with_fds_into_a_full_link_is_full_and_goes_once_the_peer_reads() {
+        let (a, b) = pair().unwrap();
+        rustix::fs::fcntl_setfl(&a, rustix::fs::OFlags::NONBLOCK).unwrap();
+        // macOS's own default, so that Linux fills as soon.
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        let fds = [null().unwrap(), null().unwrap(), null().unwrap()];
+        let msg = encode(&json!({"m": "x", "pad": "y".repeat(200)}), 3);
+        let mut sent = 0;
+        let refused = loop {
+            assert!(sent < 10_000, "the link never filled");
+            match send_some(a.as_fd(), &msg, &borrow(&fds)) {
+                Ok(n) => {
+                    assert_eq!(n, msg.len(), "a message this small goes whole or not at all");
+                    sent += 1;
+                }
+                Err(e) => break e,
+            }
+        };
+        assert!(is_full(&refused, true), "a full link answered {refused} ({:?})", refused.raw_os_error());
+        assert!(sent > 0);
+        let mut rd = Reader::default();
+        for _ in 0..sent {
+            let m = next(&b, &mut rd);
+            assert_eq!((name(&m.body), m.fds.len(), m.lost_fds), ("x", 3, false));
+        }
+        assert_eq!(send_some(a.as_fd(), &msg, &borrow(&fds)).expect("the read made room"), msg.len());
+        let m = next(&b, &mut rd);
+        assert_eq!((name(&m.body), m.fds.len()), ("x", 3));
+    }
+
+    /// A blocking send with fds into a link the peer reads late waits and goes (macOS fails it
+    /// with `EMSGSIZE` instead of blocking: `send_blocking` waits for room itself), every message
+    /// whole and in order with its fds.
+    #[test]
+    fn blocking_sends_with_fds_into_a_link_read_late_all_arrive() {
+        let (a, b) = pair().unwrap();
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        const N: usize = 16;
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut rd = Reader::default();
+            (0..N)
+                .map(|_| {
+                    let m = next(&b, &mut rd);
+                    (m.body["i"].as_u64().unwrap() as usize, m.fds.len(), m.body["pad"].as_str().unwrap().len())
+                })
+                .collect::<Vec<_>>()
+        });
+        let fds = [null().unwrap(), null().unwrap(), null().unwrap()];
+        for i in 0..N {
+            send_blocking(a.as_fd(), &json!({"m": "x", "i": i, "pad": "y".repeat(1000)}), &borrow(&fds)).unwrap();
+        }
+        let got = reader.join().unwrap();
+        assert_eq!(got, (0..N).map(|i| (i, 3, 1000)).collect::<Vec<_>>());
+    }
+
     /// The reader survives any bytes. What a brain writes on the link is the holder's to read, and
     /// a brain can be wrong (a bug, a write torn by its death): garbage costs that brain its link
     /// (`next_msg` or `fill` answers an error, and the holder drops it), never a panic, which in

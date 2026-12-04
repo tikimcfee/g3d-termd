@@ -324,6 +324,8 @@ struct Peer {
     aborted: Option<Instant>,
     /// `waitpid` has returned it: its pid may be another process's now, so it is never signalled.
     reaped: bool,
+    /// An upgrade's candidate (not yet the brain).
+    candidate: bool,
     /// Test hook (`test_reap_first`): its link is read no more until it is reaped.
     #[cfg(feature = "test-hooks")]
     deaf: bool,
@@ -339,6 +341,11 @@ impl Peer {
     }
 
     fn queue(&mut self, msg: Value, fds: Vec<Kept>) {
+        // A link that is gone (`lost`, or its end read) takes nothing more: what was queued
+        // after a lost welcome or terminal would only be said and killed again, one by one.
+        if self.eof {
+            return;
+        }
         let bytes = link::encode(&msg, fds.len());
         self.out.push_back(Out { bytes, fds, off: 0, msg });
         self.flush();
@@ -349,6 +356,9 @@ impl Peer {
     /// small whole or not at all, so a refusal there means none of the message went, and it can
     /// be sent again in a lesser form (`refused`) without the brain reading half of it twice.
     fn flush(&mut self) {
+        if self.eof {
+            return;
+        }
         while let Some(o) = self.out.front_mut() {
             let with_fds = o.off == 0 && !o.fds.is_empty();
             let sent = if with_fds {
@@ -362,8 +372,17 @@ impl Peer {
             } else {
                 link::send_some(self.sock.as_fd(), &o.bytes[o.off..], &[])
             };
+            // Nothing taken of something to send is no send: its fds didn't go with a first byte.
+            let sent = sent.and_then(|n| {
+                if n == 0 {
+                    Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the link took 0 bytes"))
+                } else {
+                    Ok(n)
+                }
+            });
             match sent {
                 Ok(n) => {
+                    let o = self.out.front_mut().expect("the message being sent");
                     o.off += n;
                     o.fds.clear(); // sent with the first byte
                     if o.off == o.bytes.len() {
@@ -399,6 +418,14 @@ impl Peer {
         let n = o.fds.len();
         let id = o.msg.get("id").and_then(Value::as_str).unwrap_or("?").to_owned();
         let errno = e.raw_os_error().map_or_else(String::new, |c| format!(" (errno {c})"));
+        if self.candidate {
+            // An upgrade's candidate is handed every terminal or none: one it went without would
+            // be missing from the namespace after the commit, unsaid (a brain doesn't count its
+            // terminals against `terms_done`). Killed, the upgrade aborts, and the running brain,
+            // which has them all, serves on.
+            return self
+                .lost(&format!("sending {name:?} with {n} fd(s) to the upgrade's candidate was refused: {e}{errno}"));
+        }
         let lesser = match name.as_str() {
             "term" if n > 1 => {
                 log(&format!(
@@ -1381,6 +1408,7 @@ impl Holder {
             last_alive: now,
             aborted: None,
             reaped: false,
+            candidate,
             #[cfg(feature = "test-hooks")]
             deaf: false,
         })
@@ -2348,6 +2376,7 @@ impl Holder {
             // The handoff: the candidate becomes the brain.
             self.upgrade = None;
             let mut c = self.candidate.take().expect("a candidate");
+            c.candidate = false;
             self.generation += 1;
             self.restarts.upgrade += 1;
             self.next_start = json!({"reason": "upgrade"});

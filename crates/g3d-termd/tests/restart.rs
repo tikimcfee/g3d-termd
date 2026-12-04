@@ -788,3 +788,40 @@ fn a_refused_welcome_kills_the_brain_at_once_and_says_why() {
     assert!(log.contains("sending \"welcome\" with 2 fd(s) was refused") && log.contains("killing it"), "{log}");
     assert!(!log.contains("watchdog"), "{log}");
 }
+
+/// An upgrade's candidate is handed every terminal or none: one the link refuses (even alone)
+/// kills the candidate, the upgrade aborts, and the running brain, which has every terminal,
+/// serves on. A candidate that went without it would commit with a terminal missing.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_to_an_upgrades_candidate_aborts_the_upgrade() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")], &[]);
+    let mut c = d.client();
+    let brain1 = c.welcome.pid.unwrap();
+    for id in ["a", "b"] {
+        create(&mut c, id, &["sh", "-c", "seq 1 50; exec cat"], 40, 5);
+    }
+    let _: UpgradeReply = c.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    let mut failed = None;
+    let until = Instant::now() + Duration::from_secs(15);
+    while failed.is_none() {
+        assert!(Instant::now() < until, "no upgrade_failed:\n{}", d.log());
+        let f = c.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == frame::ty::EVENT
+            && let Ok(Event::UpgradeFailed { message }) = serde_json::from_slice(&f.payload)
+        {
+            failed = Some(message);
+        }
+    }
+    let msg = failed.unwrap();
+    assert!(msg.contains("the candidate exited"), "{msg}");
+    let log = d.log();
+    assert!(log.contains("to the upgrade's candidate was refused"), "{log}");
+    assert!(!log.contains("goes without it") && !log.contains("serves; pid"), "{log}");
+    assert!(pid_alive(brain1));
+    let mut n = d.client();
+    assert_eq!(n.welcome.generation, Some(1));
+    answers(&mut n, "a");
+    answers(&mut n, "b");
+}

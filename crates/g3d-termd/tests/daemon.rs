@@ -1403,7 +1403,9 @@ fn a_low_open_file_limit_at_start_does_not_cap_the_terminals() {
     }
     let log = d.log();
     for who in ["holder", "brain"] {
-        let said = log.lines().find(|l| l.contains(who) && l.contains("open files"));
+        // Its limit line: not the first "open files" line, which in a brain started with
+        // descriptors it shouldn't have (a test harness's own, inherited) is the one naming them.
+        let said = log.lines().find(|l| l.contains(who) && l.contains("open files: soft limit"));
         let said = said.unwrap_or_else(|| panic!("the {who} did not log its open-file limit:\n{log}"));
         assert!(said.contains(&format!("soft limit {SOFT} raised to")), "{said}");
     }

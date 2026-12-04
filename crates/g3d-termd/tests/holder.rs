@@ -816,14 +816,14 @@ fn external_shared_lock_on_holder_file_does_not_hang_resume() {
     locker.join().unwrap();
 }
 
-/// A brain that sends `alive` and then wedges repeatedly (killed by the watchdog after serving)
-/// stays rescuable via `watchdog_kills` even after the next brain's first `alive`, until a brain
-/// serves cleanly for longer than one watchdog period.
+/// A brain that sends `alive` and then wedges before serving a full watchdog period (killed by the
+/// watchdog with `!served_clean`) stays rescuable via `watchdog_kills` even after the next brain's
+/// first `alive`, until a brain serves cleanly past the watchdog and clears `watchdog_kills`.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn rescue_reexecs_past_a_served_then_wedged_watchdog_loop() {
     const WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
-    let d = Daemon::start_with(&["--idle-exit", "0", "--brain-watchdog", "2", "--brain-restart-delay-ms", "50"]);
+    let d = Daemon::start_with(&["--idle-exit", "0", "--brain-watchdog", "4", "--brain-restart-delay-ms", "50"]);
     let mut c = d.client();
     let instance = c.welcome.instance.clone().unwrap();
     let holder = d.pid();
@@ -833,14 +833,14 @@ fn rescue_reexecs_past_a_served_then_wedged_watchdog_loop() {
     let cat = create(&mut c, "cat", &["cat"], 40, 5);
     let before = [(w.pid, parent_and_tty(w.pid)), (cat.pid, parent_and_tty(cat.pid))];
 
-    // 1. Wedge gen 1 AFTER it is already serving: watchdog kills it (watchdog_kills -> 1).
+    // 1. Wedge gen 1 shortly after its first `alive` (well before the 4 s watchdog period, so
+    // served_clean == false): watchdog kills it (watchdog_kills -> 1).
     let s = subscribe(&mut c, "cat", Role::Attach, None);
     c.input(s.handle, WEDGE_INPUT).unwrap();
     wait_until(15, "watchdog killed served gen 1", || !alive(brain1));
     drop(c);
     // Connect once so we know gen 2 sent `alive` (served == true), then immediately send SIGUSR1
-    // before a full 2 s watchdog period of clean serving has elapsed: watchdog_kills == 1 must
-    // enable rescue even though gen 2 already sent `alive`.
+    // well before 4 s of clean serving: watchdog_kills == 1 enables rescue even after `alive`.
     let c2 = d.reconnect(&instance);
     assert_eq!(c2.welcome.generation, Some(2));
     drop(c2);
@@ -860,8 +860,9 @@ fn rescue_reexecs_past_a_served_then_wedged_watchdog_loop() {
     assert!(!hup.exists());
     assert!(d.log().contains("unrecovered watchdog kill(s); killing it before rescue re-exec"), "{}", d.log());
 
-    // 2. Now trigger a watchdog kill on gen 3, let gen 4 serve cleanly longer than one watchdog
-    // period (> 2 s), and confirm watchdog_kills resets so SIGUSR1 is refused again.
+    // 2. Wedge gen 3 shortly after start (watchdog_kills -> 1), then let gen 4 serve cleanly until
+    // the holder logs that watchdog_kills cleared (no sleep-based guessing), and confirm SIGUSR1
+    // is refused again.
     let brain3 = c.welcome.pid.unwrap();
     let s3 = subscribe(&mut c, "cat", Role::Attach, None);
     c.input(s3.handle, WEDGE_INPUT).unwrap();
@@ -869,13 +870,57 @@ fn rescue_reexecs_past_a_served_then_wedged_watchdog_loop() {
     drop(c);
     let mut c4 = d.reconnect(&instance);
     assert_eq!(c4.welcome.generation, Some(4));
-    // Serve cleanly past one watchdog period (2 s) + heartbeat margin so watchdog_kills resets to 0.
-    std::thread::sleep(Duration::from_millis(2600));
+    wait_until(15, "watchdog_kills cleared after clean serve", || d.log().contains("served cleanly past the watchdog"));
     unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
     wait_until(5, "serving refusal logged after clean watchdog period", || {
         d.log().contains("is serving; use g3d upgrade --holder")
     });
     assert_eq!(status(&mut c4).daemon.holder.upgrades, 1, "must not re-exec after serving cleanly past watchdog");
+}
+
+/// A brain that served cleanly for a full watchdog period (`served_clean == true`), then suffers a
+/// one-off watchdog kill, must NOT increment `watchdog_kills`: if the next brain is healthy and
+/// takes time to restore, `SIGUSR1` is refused rather than killing it mid-restore.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn rescue_refuses_slow_restore_after_cleanly_served_brains_watchdog_kill() {
+    const WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
+    let d = Daemon::start_env(
+        &["--idle-exit", "0", "--brain-watchdog", "2", "--brain-restart-delay-ms", "50"],
+        &[("G3D_TERMD_TEST_BRAIN_HANG_FILE", "hang")],
+    );
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let holder = d.pid();
+    let brain1 = c.welcome.pid.unwrap();
+    let cat = create(&mut c, "cat", &["cat"], 40, 5);
+    let s = subscribe(&mut c, "cat", Role::Attach, None);
+
+    // Let gen 1 serve cleanly past one full 2 s watchdog period (heartbeat is 333 ms, so 3 s gives
+    // plenty of margin for served_clean == true).
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Arm a 1500 ms slow restore for gen 2, then wedge gen 1 so the watchdog kills it.
+    std::fs::write(d.dir.join("hang"), "1500").unwrap();
+    c.input(s.handle, WEDGE_INPUT).unwrap();
+    wait_until(15, "watchdog killed cleanly-served gen 1", || !alive(brain1));
+    drop(c);
+
+    wait_until(10, "slow-restoring gen 2 started", || d.log().contains("pauses 1500 ms before serving"));
+    std::fs::remove_file(d.dir.join("hang")).unwrap();
+
+    // SIGUSR1 during gen 2's healthy slow restore must be refused (watchdog_kills stayed 0).
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+    wait_until(5, "starting refusal logged", || d.log().contains("is starting; if it is wedged, the watchdog ends it"));
+
+    let mut c2 = d.reconnect(&instance);
+    assert_eq!(c2.welcome.generation, Some(2), "gen 2 finished starting instead of being killed");
+    assert_eq!(status(&mut c2).daemon.holder.upgrades, 0, "holder must not have re-exec'd");
+    let s2 = subscribe(&mut c2, "cat", Role::Attach, None);
+    c2.input(s2.handle, b"clean-wd-kept\r").unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut c2, &mut seen, 10, |s| contains(&s.output, b"clean-wd-kept\r\nclean-wd-kept"));
+    assert!(alive(cat.pid));
 }
 
 /// A healthy serving brain (`alive` received) strictly refuses `SIGUSR1`: nothing re-execs and

@@ -372,8 +372,13 @@ struct Peer {
     eof: bool,
     hello: bool,
     /// When this brain sent its first `alive` (meaning it finished startup and began serving).
-    /// Used together with `unserved_failures` and `watchdog_kills` to decide rescue eligibility.
+    /// Used together with `served_clean`, `unserved_failures`, and `watchdog_kills` to decide
+    /// rescue eligibility.
     served_since: Option<Instant>,
+    /// True once a non-aborted `alive` arrived at least one full watchdog period after
+    /// `served_since`. A watchdog kill of a brain that served cleanly for a full period does not
+    /// increment `watchdog_kills`, preserving startup protection for the next healthy restore.
+    served_clean: bool,
     /// Its hold protocol minor, from its hello: what it understands of what later minors added.
     hold_minor: u64,
     engine: String,
@@ -801,10 +806,10 @@ struct Holder {
     /// healthy restore finish or the watchdog end a wedged one); once > 0, the namespace is
     /// already in an unserving failure loop and rescue kills the unserving brain at once.
     unserved_failures: u32,
-    /// Watchdog kills since the last brain served cleanly for a full watchdog period. Counts
-    /// watchdog kills regardless of whether the dead brain had sent `alive`, so a brain that sends
-    /// one `alive` and then wedges repeatedly stays rescuable until a brain serves cleanly longer
-    /// than `cfg.watchdog`.
+    /// Watchdog kills of brains that never served a full clean watchdog period (`!served_clean`).
+    /// Keeps an alive-then-wedge loop rescuable while preventing a one-off watchdog kill of a
+    /// long-serving brain from enabling rescue against the next healthy slow restore. Cleared
+    /// once a brain serves cleanly longer than `cfg.watchdog`.
     watchdog_kills: u32,
     /// Brains started (1 for the first); the running brain's generation.
     generation: u64,
@@ -1565,6 +1570,7 @@ impl Holder {
             eof: false,
             hello: false,
             served_since: None,
+            served_clean: false,
             hold_minor: 0,
             engine: String::new(),
             last_alive: now,
@@ -1912,11 +1918,19 @@ impl Holder {
             "alive" => {
                 if w == Who::Brain
                     && let Some(b) = &mut self.brain
+                    && b.aborted.is_none()
                 {
                     let since = *b.served_since.get_or_insert_with(Instant::now);
                     self.unserved_failures = 0;
                     if !self.cfg.watchdog.is_zero() && since.elapsed() >= self.cfg.watchdog {
-                        self.watchdog_kills = 0;
+                        b.served_clean = true;
+                        if self.watchdog_kills > 0 {
+                            log(&format!(
+                                "brain pid {} served cleanly past the watchdog ({:?}); clearing {} watchdog kill(s)",
+                                b.pid, self.cfg.watchdog, self.watchdog_kills
+                            ));
+                            self.watchdog_kills = 0;
+                        }
                     }
                 }
             }
@@ -2720,7 +2734,7 @@ impl Holder {
             return;
         }
         let watchdog = old.aborted.is_some();
-        if watchdog {
+        if watchdog && !old.served_clean {
             self.watchdog_kills = self.watchdog_kills.saturating_add(1);
         }
         if old.served() {

@@ -628,10 +628,11 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
     ending namespace, or a first starting brain (`unserved_failures == 0`: refuses so a healthy
     slow restore is never killed; if that brain is actually wedged, the watchdog ends it, after
     which rescue acts — or with the watchdog off, the log names the brain's pid to kill by hand).
-    Watchdog kills increment `watchdog_kills` regardless of whether the dead brain had sent `alive`
-    (reset only once a brain serves cleanly longer than one full watchdog period,
-    `served_since.elapsed() >= watchdog`), so a brain that sends one `alive` and then wedges
-    repeatedly stays rescuable;
+    Watchdog kills increment `watchdog_kills` **only** when the dead brain never served a full
+    clean watchdog period (`served_since` is `None` or no non-aborted `alive` arrived at
+    `>= served_since + watchdog`), and `watchdog_kills` clears once a brain serves cleanly longer
+    than `watchdog`: an alive-then-wedge loop stays rescuable, while a one-off watchdog kill of a
+    long-serving brain does not let rescue kill the next healthy slow-restoring brain;
   - when no brain runs (`brain.is_none()`), when an unserving brain is preceded by at least one
     unserved failure (`unserved_failures > 0`), or while `watchdog_kills > 0`, the holder kills and
     reaps any running brain first (counting it under `restarts.crash`), runs the existing trial
@@ -656,13 +657,17 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
     (even a bare relative `--socket` must live in a `0700` directory owned by this uid, while
     normal client commands keep their existing bare-relative behaviour), opening the socket parent
     by fd (`O_DIRECTORY | O_NOFOLLOW` + `fstat`) and using a non-blocking `AF_UNIX` connect bounded
-    by the 10 s deadline so a full listener backlog cannot hang forever. It proceeds to signal
-    **only** on `Probe::BrainFailed` from a verified peer or `Probe::Unanswered` (full backlog on a
-    verified dir, or handshake timeout after `verify_peer_uid`), dying immediately on unsafe
-    directories, symlinks, peer UID mismatches, or protocol errors. `check_holder_rescue` opens the
-    verified directory fd itself, opens `.lock` and `.holder` via `openat(..., O_NOFOLLOW)`, checks
-    `.lock`'s `flock`, and queries `.holder` read-only with `F_OFD_GETLK` (Linux; `l_pid == -1`,
-    matched to `.lock` via JSON pid inside the `0700` dir) or `F_GETLK` (macOS; verifies
+    by the 10 s deadline so a full listener backlog cannot hang forever. Note that `probe` connects
+    by path after verifying the directory by fd (not exploitable because `signal_holder_rescue`
+    re-verifies the directory by fd via `openat` and pins the holder via `pidfd` on Linux before
+    signaling), and on macOS a full `AF_UNIX` listener backlog typically returns `ECONNREFUSED`
+    (read as `NotRunning` — a false refusal in the safe direction). It proceeds to signal **only**
+    on `Probe::BrainFailed` from a verified peer or `Probe::Unanswered` (full backlog on a verified
+    dir, or handshake timeout after `verify_peer_uid`), dying immediately on unsafe directories,
+    symlinks, peer UID mismatches, or protocol errors. `check_holder_rescue` opens the verified
+    directory fd itself, opens `.lock` and `.holder` via `openat(..., O_NOFOLLOW)`, checks `.lock`'s
+    `flock`, and queries `.holder` read-only with `F_OFD_GETLK` (Linux; `l_pid == -1`, matched to
+    `.lock` via JSON pid inside the `0700` dir) or `F_GETLK` (macOS; verifies
     `l_type == F_WRLCK && l_pid == lock_pid`) without taking any lock on `.holder`, so an older
     holder (where `SIGUSR1` defaults to terminate) is never signaled and clients never contend with
     the holder. On Linux, `signal_holder_rescue` opens `pidfd_open(2)`, re-verifies the directory

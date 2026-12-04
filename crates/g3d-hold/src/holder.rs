@@ -322,9 +322,25 @@ struct Peer {
     last_alive: Instant,
     /// The watchdog sent `SIGABRT` at this time.
     aborted: Option<Instant>,
+    /// `waitpid` has returned it: its pid may be another process's now, so it is never signalled.
+    reaped: bool,
+    /// Test hook (`test_reap_first`): messages read from its link and held back unhandled, as if
+    /// still in the socket; and that its link is read no more until it is reaped.
+    #[cfg(feature = "test-hooks")]
+    held: Vec<link::Msg>,
+    #[cfg(feature = "test-hooks")]
+    deaf: bool,
 }
 
 impl Peer {
+    /// Signals it, unless it has been reaped.
+    fn signal(&self, sig: i32) {
+        if !self.reaped {
+            // SAFETY: our own child, not yet reaped, so its pid is still its own.
+            unsafe { libc::kill(self.pid, sig) };
+        }
+    }
+
     fn queue(&mut self, msg: Value, fds: Vec<Kept>) {
         let bytes = link::encode(&msg, fds.len());
         self.out.push_back((bytes, fds, 0));
@@ -372,6 +388,15 @@ fn test_full_table() -> Vec<OwnedFd> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1` and `G3D_TERMD_TEST_REAP_FIRST=1`): a brain's
+/// `exit_namespace`, and whatever follows it on the link, is held back unread until the brain
+/// has been reaped, as when the holder handles its `SIGCHLD` before reading its last words.
+#[cfg(feature = "test-hooks")]
+fn test_reap_first() -> bool {
+    std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1")
+        && std::env::var("G3D_TERMD_TEST_REAP_FIRST").as_deref() == Ok("1")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -884,6 +909,10 @@ impl Holder {
             fds.push(pfd(self.sig.as_fd(), libc::POLLIN));
             let mut who = Vec::new();
             for (w, p) in [(Who::Brain, &self.brain), (Who::Candidate, &self.candidate)] {
+                #[cfg(feature = "test-hooks")]
+                if p.as_ref().is_some_and(|p| p.deaf) {
+                    continue;
+                }
                 if let Some(p) = p
                     && !p.eof
                 {
@@ -1039,13 +1068,11 @@ impl Holder {
                             p.pid
                         ));
                         p.aborted = Some(now);
-                        // SAFETY: signalling our own child.
-                        unsafe { libc::kill(p.pid, libc::SIGABRT) };
+                        p.signal(libc::SIGABRT);
                     }
                     Some(a) if now.duration_since(a) >= Duration::from_secs(5) => {
                         log(&format!("watchdog: brain pid {} outlived SIGABRT; SIGKILL", p.pid));
-                        // SAFETY: as above.
-                        unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                        p.signal(libc::SIGKILL);
                         p.aborted = Some(now + Duration::from_secs(3600));
                     }
                     _ => {}
@@ -1209,6 +1236,11 @@ impl Holder {
             engine: String::new(),
             last_alive: now,
             aborted: None,
+            reaped: false,
+            #[cfg(feature = "test-hooks")]
+            held: Vec::new(),
+            #[cfg(feature = "test-hooks")]
+            deaf: false,
         })
     }
 
@@ -1311,11 +1343,16 @@ impl Holder {
         });
     }
 
+    /// Reads and handles what a brain (or candidate) has sent, until its link has no more for now.
     fn read_peer(&mut self, w: Who) {
         loop {
             #[cfg(feature = "test-hooks")]
             let full_table = test_full_table();
             let Some(p) = self.peer(w) else { return };
+            #[cfg(feature = "test-hooks")]
+            if p.deaf && !p.reaped {
+                return;
+            }
             if p.eof {
                 return;
             }
@@ -1330,8 +1367,8 @@ impl Holder {
                     Err(e) => {
                         log(&format!("brain pid {}: {e}; dropping its link", p.pid));
                         p.eof = true;
-                        // SAFETY: signalling our own child, whose link is unusable.
-                        unsafe { libc::kill(p.pid, libc::SIGKILL) };
+                        // Its link is unusable.
+                        p.signal(libc::SIGKILL);
                         break;
                     }
                 }
@@ -1345,16 +1382,54 @@ impl Holder {
                 }
             };
             for m in msgs {
-                if m.lost_fds {
-                    self.lost_fds(w, &m.body);
-                } else {
-                    self.handle(w, m.body, m.fds);
-                }
+                #[cfg(feature = "test-hooks")]
+                let Some(m) = self.test_hold_back(w, m) else { continue };
+                self.take_msg(w, m);
             }
             if stop {
                 return;
             }
         }
+    }
+
+    fn take_msg(&mut self, w: Who, m: link::Msg) {
+        if m.lost_fds {
+            self.lost_fds(w, &m.body);
+        } else {
+            self.handle(w, m.body, m.fds);
+        }
+    }
+
+    /// The test hook `test_reap_first`: from a brain's `exit_namespace` on, what it sent is held
+    /// back unhandled (and its link read no more) until it has been reaped; `None` when held.
+    #[cfg(feature = "test-hooks")]
+    fn test_hold_back(&mut self, w: Who, m: link::Msg) -> Option<link::Msg> {
+        let p = self.peer(w)?;
+        if !p.reaped && (p.deaf || (link::name(&m.body) == "exit_namespace" && test_reap_first())) {
+            if !p.deaf {
+                log("test hook: the brain's exit_namespace is held back until the brain is reaped");
+            }
+            p.deaf = true;
+            p.held.push(m);
+            return None;
+        }
+        Some(m)
+    }
+
+    /// A brain or candidate has exited, and `waitpid` returned it: what it wrote on its link
+    /// before it exited is read and handled now, all of it (the process has gone, so its writes
+    /// are all in the socket and nothing more can come), before its exit is judged. Its last words
+    /// decide that: a brain's `exit_namespace` makes its exit the namespace's end, not a crash.
+    /// The `SIGCHLD` may well be handled before them: the self-pipe is read first in a wakeup, and
+    /// under load the link's bytes and the exit arrive in the same one.
+    fn read_last_words(&mut self, w: Who) {
+        let Some(p) = self.peer(w) else { return };
+        p.reaped = true;
+        #[cfg(feature = "test-hooks")]
+        for m in std::mem::take(&mut p.held) {
+            self.take_msg(w, m);
+        }
+        self.read_peer(w);
     }
 
     /// A message whose fds found no room in this holder's descriptor table, so the kernel closed
@@ -1453,8 +1528,10 @@ impl Holder {
     fn handle(&mut self, w: Who, m: Value, fds: Vec<OwnedFd>) {
         let name = link::name(&m).to_owned();
         if let Some(p) = self.peer(w) {
+            // Not `aborted`: a brain the watchdog has sent `SIGABRT` is ending (it doesn't catch
+            // it), and what it wrote before the signal landed, read after, doesn't undo that or
+            // turn its end into a crash.
             p.last_alive = Instant::now();
-            p.aborted = None;
         }
         match name.as_str() {
             "hello" => {
@@ -1477,8 +1554,9 @@ impl Holder {
                             HOLD[0]
                         ));
                     }
-                    // SAFETY: our own child.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    if let Some(p) = self.peer(w) {
+                        p.signal(libc::SIGKILL);
+                    }
                     return;
                 }
                 p.hello = true;
@@ -1724,8 +1802,7 @@ impl Holder {
             unsafe { libc::kill(c.pid, libc::SIGKILL) };
         }
         if let Some(c) = &self.candidate {
-            // SAFETY: our own child.
-            unsafe { libc::kill(c.pid, libc::SIGKILL) };
+            c.signal(libc::SIGKILL);
         }
         if let Some(b) = &mut self.brain {
             b.queue(json!({"m": "upgrade_abort", "why": why}), vec![]);
@@ -2051,6 +2128,11 @@ impl Holder {
                     self.trees.remove_leaf(l);
                 }
             }
+            for w in [Who::Brain, Who::Candidate] {
+                if self.peer(w).is_some_and(|p| p.pid == pid) {
+                    self.read_last_words(w);
+                }
+            }
             if self.check.as_ref().is_some_and(|c| c.pid == pid) {
                 if let Some(c) = &mut self.check {
                     c.status = Some(status);
@@ -2178,9 +2260,12 @@ impl Holder {
                 json!({"reason": if watchdog { "watchdog" } else { "crash" }, "exit": describe_status(status).0});
         }
         if self.upgrade.take().is_some() {
-            for pid in self.candidate.take().map(|c| c.pid).into_iter().chain(self.check.take().map(|c| c.pid)) {
-                // SAFETY: our own children: a candidate brain, a holder upgrade's record check.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            if let Some(c) = self.candidate.take() {
+                c.signal(libc::SIGKILL);
+            }
+            if let Some(c) = self.check.take() {
+                // SAFETY: our own child, a holder upgrade's record check; its reap is a stranger's then.
+                unsafe { libc::kill(c.pid, libc::SIGKILL) };
             }
         }
         for t in self.terms.values_mut() {
@@ -2209,10 +2294,12 @@ impl Holder {
         self.restart_at = None;
         self.failed = None;
         self.upgrade = None;
-        let check = self.check.take().map(|c| c.pid);
-        for pid in [&self.brain, &self.candidate].into_iter().flatten().map(|p| p.pid).chain(check) {
-            // SAFETY: our own children.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        for p in [&self.brain, &self.candidate].into_iter().flatten() {
+            p.signal(libc::SIGKILL);
+        }
+        if let Some(c) = self.check.take() {
+            // SAFETY: our own child, a holder upgrade's record check.
+            unsafe { libc::kill(c.pid, libc::SIGKILL) };
         }
         let live: Vec<u32> = self.terms.values().filter(|t| t.exit.is_none() && !t.killed).map(|t| t.handle).collect();
         for h in live {

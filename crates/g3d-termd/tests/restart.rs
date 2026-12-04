@@ -555,6 +555,41 @@ fn the_watchdog_aborts_a_silent_brain() {
     read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"after\r\nafter"));
 }
 
+/// A `stop` whose `exit_namespace` the holder reads only after it has reaped the brain (the hook
+/// holds it back, as a loaded machine's single wakeup with both does): the namespace leaves, as
+/// `stop` asks, and is not restarted as after a crash.
+#[test]
+fn a_stop_read_after_the_brains_exit_still_ends_the_namespace() {
+    let mut d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        cmd.env("G3D_TERMD_TEST_REAP_FIRST", "1");
+    });
+    let mut c = d.client();
+    let t = create(&mut c, "a", &["sh", "-c", "exec sleep 100"], 40, 5);
+    let mut f = d.client();
+    assert_eq!(f.terminals_follow().unwrap().len(), 1);
+    let _: Empty = c.request(Op::Stop).unwrap();
+    loop {
+        match f.next_set_event().unwrap() {
+            g3d::SetEvent::Change(_) => {}
+            g3d::SetEvent::Leaving { exit_reason } => {
+                assert_eq!(exit_reason.as_deref(), Some(exit_reason::STOP));
+                break;
+            }
+            g3d::SetEvent::Lagged => panic!("a follower of one terminal lagged"),
+        }
+    }
+    // The holder stays the daemon's child until it has exited: a failure here leaves it to the
+    // daemon's drop, which ends it.
+    wait_until(10, "the holder to exit after stop", || d.child.as_mut().unwrap().try_wait().unwrap().is_some());
+    d.child = None;
+    let log = d.log();
+    assert!(log.contains("test hook: the brain's exit_namespace is held back"), "the hook never fired:\n{log}");
+    assert!(!log.contains("brain CRASHED") && !log.contains("generation 2"), "stop was taken for a crash:\n{log}");
+    assert!(log.contains("exited: stop"), "{log}");
+    assert!(!d.socket.exists());
+    wait_until(5, "the terminal's program to end", || !pid_alive(t.pid));
+}
+
 #[cfg(feature = "test-hooks")]
 fn owner_hook(name: &[u8]) -> &'static [u8] {
     match name {

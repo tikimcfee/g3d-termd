@@ -44,8 +44,11 @@ What the first daemon had, and where it departs from the plan below:
   makes `--check-holder-record` read only the next record format (the incompatible-record test);
   `G3D_TERMD_TEST_REAP_FIRST` names a message (`exit_namespace`, `ready`) the holder leaves unread
   in a brain's or candidate's link until it has reaped that process (it peeks, and reads only what
-  comes before; the stop-read-after-exit and dead-candidate tests). The scrub removes these from
-  programs' environments.
+  comes before; the stop-read-after-exit and dead-candidate tests); `G3D_TERMD_TEST_SEND_FULL=<n>`
+  makes a process's first n hold-link sends with fds fail with `EMSGSIZE`, as macOS fails them
+  while the peer hasn't read (the link-full test); `G3D_TERMD_TEST_SEND_REFUSE=<name>:<n>` makes
+  the holder's send of that message with more than n fds fail with `EINVAL` (the refused-send
+  tests). The scrub removes these from programs' environments.
   `exit` carries a signal by name. `on_xtversion` answers `g3d-termd <version>`.
 - **Client** (`crates/g3d`): `attach` (raw tty, query filter, `Ctrl-\` twice to detach,
   `--take` owns the size and follows `SIGWINCH`), `watch` (`Ctrl-C` or the detach chord
@@ -106,6 +109,22 @@ process that outlives the brain. Its whole job, and nothing else:
    `exit_namespace` (`stop`, idle exit), or idle with no brain and no terminals: every tree, and
    every leftover, gets the close rule, and the holder exits once they are empty (an event: a leaf's
    `cgroup.events`, a reap), `--kill-grace` + 2 s at the latest.
+
+The holder's sends to a brain never fail silently. A full link waits for room, and macOS says
+full for a send with fds with `EMSGSIZE`: XNU shrinks a unix stream sender's limit (8 KiB) by what
+the peer hasn't read and refuses fds past it with `EMSGSIZE`, ahead of its would-block test
+(`link::is_full`; the brain's blocking sends wait the same way; `ENOBUFS` and `ENOMEM`, the kernel
+short of memory for now, wait too). Taken for a broken link, that once stopped a handover to a
+starting brain midway, at every restart. A link woken as writable whose send still says full is
+logged once (the wake and the send disagree). A message with fds goes in two steps, its frame
+header alone with the fds first, so a refusal there means none of it went and it can go again in
+a lesser form: a terminal without its saved screens (it starts blank); a started program's PTY not
+at all (the brain hangs it up). Anything else the link can't carry (a terminal refused even with
+its PTY alone, a welcome, a peer whose end is gone), and any failure after part of a message, is
+logged with its errno and the brain killed: a crash the holder counts and restarts from, and in
+the end `brain_failed`, never a brain waiting forever or serving short of a terminal the holder
+counts as its. An upgrade's candidate is handed every terminal or is killed (the upgrade aborts).
+A brain logs at its start any descriptor it inherited beyond stdio and its link.
 
 How a brain's exit is taken (the end, a handoff, a watchdog kill, or a crash) is decided on
 everything it wrote before it exited: when `waitpid` returns a brain or a candidate, the holder

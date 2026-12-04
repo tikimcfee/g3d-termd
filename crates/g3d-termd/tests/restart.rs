@@ -663,3 +663,167 @@ fn the_holders_death_ends_every_shell_loudly() {
     );
     assert!(d.log().contains("the holder closed the link"), "the brain says why it left: {}", d.log());
 }
+
+/// A daemon for the hold link's send tests: terminals saved every 100 ms, `env` its hooks.
+#[cfg(feature = "test-hooks")]
+fn link_daemon(env: &'static [(&'static str, &'static str)], extra: &[&str]) -> Daemon {
+    let mut args = vec!["--idle-exit", "0", "--snapshot-interval-ms", "100"];
+    args.extend_from_slice(extra);
+    Daemon::start_cmd(&args, move |cmd, _| {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+    })
+}
+
+/// `cat` terminals with output, each with a saved screen (so a brain's start is handed each with
+/// its PTY and its saved screens), then the brain killed: the next one starts from the holder.
+#[cfg(feature = "test-hooks")]
+fn saved_cats_then_crash(d: &Daemon, ids: &[&str]) -> (String, Vec<CreateReply>) {
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let ts: Vec<CreateReply> =
+        ids.iter().map(|id| create(&mut c, id, &["sh", "-c", "seq 1 50; exec cat"], 40, 5)).collect();
+    wait_until(15, "every terminal's screen saved", || {
+        let st: StatusReply = c.request(Op::Status).unwrap();
+        ids.iter().all(|id| st.status.terminals.iter().any(|t| t.id == *id && t.saved_seq.is_some_and(|s| s > 0)))
+    });
+    kill(brain, libc::SIGKILL);
+    (instance, ts)
+}
+
+/// The terminal answers: typed text comes back from `cat`.
+#[cfg(feature = "test-hooks")]
+fn answers(c: &mut Client, id: &str) {
+    let s = subscribe(c, id, Role::Attach, None);
+    c.input(s.handle, b"still here\r").unwrap();
+    let mut seen = Seen::default();
+    read_until(c, &mut seen, 10, |s| contains(&s.output, b"still here\r\nstill here"));
+}
+
+/// A send with fds that the link says is full with `EMSGSIZE` (macOS does, while the peer hasn't
+/// read enough: `link::is_full`) waits for room and goes, both ways: the holder's to a starting
+/// brain (welcome, each terminal) and the brain's to the holder (saved screens). Taken for a
+/// broken link, it stopped a handover midway and every brain after it waited for the rest.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_link_full_with_emsgsize_waits_for_room_both_ways() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_FULL", "4")], &[]);
+    let (instance, ts) = saved_cats_then_crash(&d, &["a", "b", "c"]);
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "the next brain", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(2)
+    });
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    assert_eq!(st.status.terminals.len(), 3);
+    let log = d.log();
+    assert!(!log.contains("refused") && !log.contains("dropping its link"), "{log}");
+    assert!(log.contains("restored 3 terminal(s)") && !log.contains("3 blank"), "{log}");
+    for (t, id) in ts.iter().zip(["a", "b", "c"]) {
+        assert!(pid_alive(t.pid));
+        answers(&mut c, id);
+    }
+}
+
+/// A terminal the link refuses with its saved screens goes with its PTY alone: the brain starts
+/// it blank and it serves on.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_with_its_saved_screens_goes_with_its_pty_alone() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:1")], &[]);
+    let (instance, _) = saved_cats_then_crash(&d, &["a", "b"]);
+    let mut c = d.reconnect(&instance);
+    wait_until(15, "the next brain", || {
+        c = d.reconnect(&instance);
+        c.welcome.generation == Some(2)
+    });
+    let log = d.log();
+    assert!(log.contains("terminal a with its PTY and") && log.contains("sending it with its PTY alone"), "{log}");
+    assert!(log.contains("restored 2 terminal(s): 0 exact, 0 from snapshots, 2 blank"), "{log}");
+    answers(&mut c, "a");
+    answers(&mut c, "b");
+}
+
+/// A terminal the link refuses even with its PTY alone is no terminal a brain may go without:
+/// the brain is killed at once and the refusal said, each restart the same, so the namespace is
+/// `brain_failed` in seconds (it says so, the shells live on in the holder), never a brain
+/// serving short of a terminal the holder counts as its.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_with_its_pty_alone_fails_the_brain_and_keeps_the_shells() {
+    let d = link_daemon(
+        &[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")],
+        &["--brain-start-burst", "3", "--brain-restart-delay-ms", "50", "--brain-failed-backoff", "600"],
+    );
+    let (_, ts) = saved_cats_then_crash(&d, &["a", "b"]);
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
+    let log = d.log();
+    assert!(log.contains("terminal a was refused even with its PTY alone") && log.contains("killing it"), "{log}");
+    assert!(!log.contains("watchdog"), "{log}");
+    assert!(ts.iter().all(|t| pid_alive(t.pid)), "the programs run on in the holder");
+}
+
+/// What a brain can't start without (its welcome) refused by the link: the brain is killed at
+/// once and the refusal said, so the restarts count to `brain_failed` in seconds, where a brain
+/// left waiting met only the watchdog, 30 s at a time, forever.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_refused_welcome_kills_the_brain_at_once_and_says_why() {
+    let d = link_daemon(
+        &[("G3D_TERMD_TEST_SEND_REFUSE", "welcome:1")],
+        &["--brain-start-burst", "3", "--brain-restart-delay-ms", "50", "--brain-failed-backoff", "600"],
+    );
+    let t0 = Instant::now();
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    let log = d.log();
+    assert!(log.contains("sending \"welcome\" with 2 fd(s) was refused") && log.contains("killing it"), "{log}");
+    assert!(!log.contains("watchdog"), "{log}");
+}
+
+/// An upgrade's candidate is handed every terminal or none: one the link refuses (even alone)
+/// kills the candidate, the upgrade aborts, and the running brain, which has every terminal,
+/// serves on. A candidate that went without it would commit with a terminal missing.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_terminal_refused_to_an_upgrades_candidate_aborts_the_upgrade() {
+    let d = link_daemon(&[("G3D_TERMD_TEST_SEND_REFUSE", "term:0")], &[]);
+    let mut c = d.client();
+    let brain1 = c.welcome.pid.unwrap();
+    for id in ["a", "b"] {
+        create(&mut c, id, &["sh", "-c", "seq 1 50; exec cat"], 40, 5);
+    }
+    let _: UpgradeReply = c.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    let mut failed = None;
+    let until = Instant::now() + Duration::from_secs(15);
+    while failed.is_none() {
+        assert!(Instant::now() < until, "no upgrade_failed:\n{}", d.log());
+        let f = c.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == frame::ty::EVENT
+            && let Ok(Event::UpgradeFailed { message }) = serde_json::from_slice(&f.payload)
+        {
+            failed = Some(message);
+        }
+    }
+    let msg = failed.unwrap();
+    assert!(msg.contains("the candidate exited"), "{msg}");
+    let log = d.log();
+    assert!(log.contains("to the upgrade's candidate was refused"), "{log}");
+    assert!(!log.contains("goes without it") && !log.contains("serves; pid"), "{log}");
+    assert!(pid_alive(brain1));
+    let mut n = d.client();
+    assert_eq!(n.welcome.generation, Some(1));
+    answers(&mut n, "a");
+    answers(&mut n, "b");
+}

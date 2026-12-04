@@ -4,7 +4,7 @@
 
 pub mod procinfo;
 
-use g3d::Client;
+use g3d::{Client, ClientError};
 use g3d_wire::frame::{self, ty};
 use g3d_wire::*;
 use std::path::PathBuf;
@@ -310,20 +310,25 @@ impl Seen {
     }
 }
 
-/// Reads frames into `seen` until `done` says so (or panics after `secs`).
+/// Reads frames into `seen` until `done` says so (or panics after `secs`). The deadline is the
+/// wait: a read that times out (the client's own read timeout, there for requests) is read again
+/// until it passes, so a test that fails says what it waited for and what it saw by then. The
+/// client keeps a frame read in part across a timeout.
 pub fn read_until(c: &mut Client, seen: &mut Seen, secs: u64, mut done: impl FnMut(&Seen) -> bool) {
     let until = Instant::now() + Duration::from_secs(secs);
     while !done(seen) {
         assert!(
             Instant::now() < until,
-            "timed out; output so far: {:?}; frames end {:?}",
+            "timed out after {secs} s; output so far: {:?}; frames end {:?}",
             String::from_utf8_lossy(&seen.output[seen.output.len().saturating_sub(400)..]),
             &seen.trace[seen.trace.len().saturating_sub(12)..]
         );
-        let f = c.next_frame().unwrap_or_else(|e| {
-            panic!("{e}; frames so far end {:?}", &seen.trace[seen.trace.len().saturating_sub(12)..])
-        });
-        seen.take(&f);
+        match c.next_frame() {
+            Ok(f) => seen.take(&f),
+            Err(ClientError::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => panic!("{e}; frames so far end {:?}", &seen.trace[seen.trace.len().saturating_sub(12)..]),
+        }
     }
 }
 

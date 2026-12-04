@@ -374,7 +374,7 @@ struct Peer {
     leaf: Option<String>,
     sock: OwnedFd,
     rd: Reader,
-    out: VecDeque<(Vec<u8>, Vec<Kept>, usize)>,
+    out: VecDeque<Out>,
     eof: bool,
     hello: bool,
     /// True once this brain has sent at least one `alive` (meaning it finished startup and is
@@ -392,6 +392,12 @@ struct Peer {
     aborted: Option<Instant>,
     /// `waitpid` has returned it: its pid may be another process's now, so it is never signalled.
     reaped: bool,
+    /// An upgrade's candidate (not yet the brain).
+    candidate: bool,
+    /// The next flush was woken by POLLOUT.
+    out_woke: bool,
+    /// A POLLOUT wake that found the link still full has been said (until something goes).
+    full_said: bool,
     /// Test hook (`test_reap_first`): its link is read no more until it is reaped.
     #[cfg(feature = "test-hooks")]
     deaf: bool,
@@ -407,36 +413,178 @@ impl Peer {
     }
 
     fn queue(&mut self, msg: Value, fds: Vec<Kept>) {
+        // A link that is gone (`lost`, or its end read) takes nothing more: what was queued
+        // after a lost welcome or terminal would only be said and killed again, one by one.
+        if self.eof {
+            return;
+        }
         let bytes = link::encode(&msg, fds.len());
-        self.out.push_back((bytes, fds, 0));
+        self.out.push_back(Out { bytes, fds, off: 0, msg });
         self.flush();
     }
 
+    /// Sends what is queued, as far as the link takes it now. A message with fds goes in two
+    /// steps: its frame header alone with the fds, then the rest. The kernel takes a header that
+    /// small whole or not at all, so a refusal there means none of the message went, and it can
+    /// be sent again in a lesser form (`refused`) without the brain reading half of it twice.
     fn flush(&mut self) {
-        while let Some((bytes, fds, off)) = self.out.front_mut() {
-            let sent = if *off == 0 {
-                let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
-                link::send_some(self.sock.as_fd(), bytes, &fds)
+        if self.eof {
+            return;
+        }
+        // Woken by POLLOUT (`run`): the link said it had room.
+        let woke = std::mem::take(&mut self.out_woke);
+        let mut moved = false;
+        while let Some(o) = self.out.front_mut() {
+            let with_fds = o.off == 0 && !o.fds.is_empty();
+            let sent = if with_fds {
+                #[cfg(feature = "test-hooks")]
+                if let Some(e) = test_refuse_send(&o.msg, o.fds.len()) {
+                    self.refused(e);
+                    continue;
+                }
+                let fds: Vec<BorrowedFd<'_>> = o.fds.iter().map(|f| f.as_fd()).collect();
+                link::send_some(self.sock.as_fd(), &o.bytes[..g3d_wire::frame::HEADER_LEN.min(o.bytes.len())], &fds)
             } else {
-                link::send_some(self.sock.as_fd(), &bytes[*off..], &[])
+                link::send_some(self.sock.as_fd(), &o.bytes[o.off..], &[])
             };
+            // Nothing taken of something to send is no send: its fds didn't go with a first byte.
+            let sent = sent.and_then(|n| {
+                if n == 0 {
+                    Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "the link took 0 bytes"))
+                } else {
+                    Ok(n)
+                }
+            });
             match sent {
                 Ok(n) => {
-                    *off += n;
-                    fds.clear(); // sent with the first byte
-                    if *off == bytes.len() {
+                    moved = true;
+                    self.full_said = false;
+                    let o = self.out.front_mut().expect("the message being sent");
+                    o.off += n;
+                    o.fds.clear(); // sent with the first byte
+                    if o.off == o.bytes.len() {
                         self.out.pop_front();
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(_) => {
-                    self.out.clear();
-                    self.eof = true;
+                // Full (macOS says so with EMSGSIZE too, for a send with fds; ENOBUFS and ENOMEM
+                // are the kernel short of memory for now): POLLOUT resumes it.
+                Err(e) if link::is_full(&e, with_fds) => {
+                    // Woken as writable and still full without a byte gone: the wake and the send
+                    // disagree (memory short with room in the link would wake at once, again and
+                    // again). Said once until something goes.
+                    if woke && !moved && !self.full_said {
+                        self.full_said = true;
+                        log(&format!(
+                            "hold link: brain pid {}: the link woke as writable but its send still says full ({e}); \
+                             trying again at its next wake",
+                            self.pid
+                        ));
+                    }
+                    return;
+                }
+                // The brain's end is gone: nothing to send again in a lesser form.
+                Err(e) if link::is_gone(&e) => {
+                    let o = self.out.front().expect("the message being sent");
+                    let name = link::name(&o.msg).to_owned();
+                    self.lost(&format!("sending {name:?}: its end of the link is gone ({e})"));
+                    return;
+                }
+                Err(e) if with_fds => self.refused(e),
+                Err(e) => {
+                    let o = self.out.front().expect("the message being sent");
+                    self.lost(&format!(
+                        "sending {:?} failed after {} of its {} bytes: {e}",
+                        link::name(&o.msg),
+                        o.off,
+                        o.bytes.len()
+                    ));
                     return;
                 }
             }
         }
     }
+
+    /// The link refused the message at the front, fds and all, before any of it went (`e`): it
+    /// goes again in a lesser form where there is one. A terminal without its saved screens
+    /// (the brain starts it blank and the program redraws); a started program's PTY not at all
+    /// (the brain hangs the program up, as for any PTY that doesn't arrive). Anything else, a
+    /// terminal refused even with its PTY alone included, ends the link: the brain is killed, its
+    /// death seen and counted (toward `brain_failed`), never left waiting or serving a namespace
+    /// short of a terminal the holder counts as its.
+    fn refused(&mut self, e: std::io::Error) {
+        let o = self.out.front_mut().expect("the message refused");
+        let name = link::name(&o.msg).to_owned();
+        let n = o.fds.len();
+        let id = o.msg.get("id").and_then(Value::as_str).unwrap_or("?").to_owned();
+        let errno = e.raw_os_error().map_or_else(String::new, |c| format!(" (errno {c})"));
+        if self.candidate {
+            // An upgrade's candidate is handed every terminal or none: one it went without would
+            // be missing from the namespace after the commit, unsaid (a brain doesn't count its
+            // terminals against `terms_done`). Killed, the upgrade aborts, and the running brain,
+            // which has them all, serves on.
+            return self
+                .lost(&format!("sending {name:?} with {n} fd(s) to the upgrade's candidate was refused: {e}{errno}"));
+        }
+        let lesser = match name.as_str() {
+            "term" if n > 1 => {
+                log(&format!(
+                    "hold link: brain pid {}: terminal {id} with its PTY and {} saved screen(s) was refused: \
+                     {e}{errno}; sending it with its PTY alone (it starts blank, and the program redraws)",
+                    self.pid,
+                    n - 1
+                ));
+                1
+            }
+            "term" => {
+                return self.lost(&format!("terminal {id} was refused even with its PTY alone: {e}{errno}"));
+            }
+            "spawned" => {
+                log(&format!(
+                    "hold link: brain pid {}: the PTY of terminal {id} was refused: {e}{errno}; sending its start \
+                     without it (the brain hangs its program up)",
+                    self.pid
+                ));
+                0
+            }
+            _ => {
+                return self.lost(&format!("sending {name:?} with {n} fd(s) was refused: {e}{errno}"));
+            }
+        };
+        o.fds.truncate(lesser);
+        o.bytes = link::encode(&o.msg, lesser);
+    }
+
+    /// The link can't carry what this holder has to send: said, with why, and the brain is
+    /// killed so that its end is a crash the holder counts and restarts from, not a brain
+    /// waiting forever for what will never come.
+    fn lost(&mut self, why: &str) {
+        log(&format!("hold link: brain pid {}: {why}; dropping its link and killing it", self.pid));
+        self.out.clear();
+        self.eof = true;
+        self.signal(libc::SIGKILL);
+    }
+}
+
+/// A message queued for a brain: its bytes, its fds until they have gone (with the first byte),
+/// how far it has gone, and the message itself (to send it again in a lesser form).
+struct Out {
+    bytes: Vec<u8>,
+    fds: Vec<Kept>,
+    off: usize,
+    msg: Value,
+}
+
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): `G3D_TERMD_TEST_SEND_REFUSE` is `<message
+/// name>:<n>`, and the holder's send of a message of that name carrying more than `n` fds is
+/// refused (`EINVAL`, as for an fd the kernel won't pass).
+#[cfg(feature = "test-hooks")]
+fn test_refuse_send(msg: &Value, fds: usize) -> Option<std::io::Error> {
+    if std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() != Ok("1") {
+        return None;
+    }
+    let spec = std::env::var("G3D_TERMD_TEST_SEND_REFUSE").ok()?;
+    let (name, max) = spec.split_once(':')?;
+    (link::name(msg) == name && fds > max.parse().ok()?).then(|| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 /// Test hook (a build with the `test-hooks` feature, armed with `G3D_TERMD_TEST_HOOKS=1`): while
@@ -1099,6 +1247,7 @@ impl Holder {
                 if rev & libc::POLLOUT != 0
                     && let Some(p) = self.peer(*w)
                 {
+                    p.out_woke = true;
                     p.flush();
                 }
                 if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1416,6 +1565,9 @@ impl Holder {
             last_alive: now,
             aborted: None,
             reaped: false,
+            candidate,
+            out_woke: false,
+            full_said: false,
             #[cfg(feature = "test-hooks")]
             deaf: false,
         })
@@ -2533,6 +2685,7 @@ impl Holder {
             // The handoff: the candidate becomes the brain.
             self.upgrade = None;
             let mut c = self.candidate.take().expect("a candidate");
+            c.candidate = false;
             self.generation += 1;
             self.restarts.upgrade += 1;
             self.next_start = json!({"reason": "upgrade"});

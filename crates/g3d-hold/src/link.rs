@@ -48,6 +48,10 @@ pub fn send_some(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
     let flags = SendFlags::NOSIGNAL;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let flags = SendFlags::empty();
+    #[cfg(feature = "test-hooks")]
+    if !fds.is_empty() && test_send_full() {
+        return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+    }
     loop {
         match rustix::net::sendmsg(sock, &[IoSlice::new(bytes)], &mut control, flags) {
             Ok(n) => return Ok(n),
@@ -57,14 +61,71 @@ pub fn send_some(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
     }
 }
 
+/// The link has no room for this send now: send it again once the socket is writable. macOS
+/// also says so, for a send with fds, with `EMSGSIZE`: on a unix stream socket XNU shrinks the
+/// sender's limit (`sb_hiwat`, 8 KiB by default) by every byte the peer hasn't read yet, and
+/// `sosendcheck` refuses a message whose control part (16 bytes for one fd) is larger than what
+/// is left, with `EMSGSIZE`, ahead of its would-block test (xnu-12377, `uipc_usrreq.c`
+/// `uipc_send`, `uipc_socket.c` `sosendcheck`). It passes once the peer reads. A holder that took
+/// it for a broken link stopped mid-handover, with a brain waiting for the rest until the
+/// watchdog, at every restart. The control part of one message here (16 fds at most) is far
+/// below any send limit, so on this link `EMSGSIZE` with fds never means anything else.
+/// `ENOBUFS` and `ENOMEM` are the kernel short of memory for the send, for now: the same, wait.
+pub fn is_full(e: &io::Error, with_fds: bool) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock
+        || matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM))
+        || (with_fds && e.raw_os_error() == Some(libc::EMSGSIZE))
+}
+
+/// The peer's end of the link is gone (it closed or died): nothing sent again will arrive.
+pub fn is_gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN))
+}
+
 /// Sends a whole message on a blocking socket.
 pub fn send_blocking(sock: BorrowedFd<'_>, msg: &serde_json::Value, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
     let bytes = encode(msg, fds.len());
-    let mut off = send_some(sock, &bytes, fds)?;
+    let mut off = loop {
+        match send_some(sock, &bytes, fds) {
+            // A blocking send that is full waits in the kernel; `EMSGSIZE` (macOS) doesn't: wait
+            // for room here, then send again.
+            Err(e) if is_full(&e, !fds.is_empty()) => wait_writable(sock)?,
+            r => break r?,
+        }
+    };
     while off < bytes.len() {
         off += send_some(sock, &bytes[off..], &[])?;
     }
     Ok(())
+}
+
+/// Until `sock` is writable (the peer has read enough).
+fn wait_writable(sock: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        match poll(&mut [PollFd::new(&sock, PollFlags::OUT)], None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): `G3D_TERMD_TEST_SEND_FULL=<n>` makes this
+/// process's first `n` sends with fds fail with `EMSGSIZE`, as macOS fails them while the peer
+/// hasn't read (`is_full`).
+#[cfg(feature = "test-hooks")]
+fn test_send_full() -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LEFT: AtomicI64 = AtomicI64::new(-1);
+    if LEFT.load(Ordering::SeqCst) == -1 {
+        let n = (std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1"))
+            .then(|| std::env::var("G3D_TERMD_TEST_SEND_FULL").ok()?.parse::<i64>().ok())
+            .flatten()
+            .unwrap_or(0);
+        let _ = LEFT.compare_exchange(-1, n, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    LEFT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1)).is_ok()
 }
 
 /// Sets close-on-exec on an fd that arrived without it (macOS has no `MSG_CMSG_CLOEXEC`).
@@ -308,6 +369,114 @@ mod tests {
             })
             .collect();
         assert_eq!(got, [("one".into(), 0, false), ("two".into(), 2, false), ("three".into(), 1, false)]);
+    }
+
+    /// A link the peer hasn't read fills, and a send with fds then says so: `is_full` (Linux:
+    /// `EAGAIN`; macOS: `EMSGSIZE`, once less is left of its send limit than the fds' control part)
+    /// and goes once the peer has read. No hook: the kernel's own answer.
+    #[test]
+    fn a_send_with_fds_into_a_full_link_is_full_and_goes_once_the_peer_reads() {
+        let (a, b) = pair().unwrap();
+        rustix::fs::fcntl_setfl(&a, rustix::fs::OFlags::NONBLOCK).unwrap();
+        // macOS's own default, so that Linux fills as soon.
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        let fds = [null().unwrap(), null().unwrap(), null().unwrap()];
+        let msg = encode(&json!({"m": "x", "pad": "y".repeat(200)}), 3);
+        let mut sent = 0;
+        let refused = loop {
+            assert!(sent < 10_000, "the link never filled");
+            match send_some(a.as_fd(), &msg, &borrow(&fds)) {
+                Ok(n) => {
+                    assert_eq!(n, msg.len(), "a message this small goes whole or not at all");
+                    sent += 1;
+                }
+                Err(e) => break e,
+            }
+        };
+        assert!(is_full(&refused, true), "a full link answered {refused} ({:?})", refused.raw_os_error());
+        assert!(sent > 0);
+        let mut rd = Reader::default();
+        for _ in 0..sent {
+            let m = next(&b, &mut rd);
+            assert_eq!((name(&m.body), m.fds.len(), m.lost_fds), ("x", 3, false));
+        }
+        assert_eq!(send_some(a.as_fd(), &msg, &borrow(&fds)).expect("the read made room"), msg.len());
+        let m = next(&b, &mut rd);
+        assert_eq!((name(&m.body), m.fds.len()), ("x", 3));
+    }
+
+    /// macOS: a send with fds into a link with no room left fails with `EMSGSIZE`, not `EAGAIN`
+    /// (`is_full`), the link doesn't wake as writable while it is full (no spin on POLLOUT), and
+    /// once the peer has read it wakes and takes that send whole.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_says_emsgsize_for_fds_into_a_full_link_and_wakes_once_read() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let (a, b) = pair().unwrap();
+        rustix::fs::fcntl_setfl(&a, rustix::fs::OFlags::NONBLOCK).unwrap();
+        rustix::fs::fcntl_setfl(&b, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        // To the last byte. A plain send goes while it fits, so halving its size on each refusal
+        // finds what is left in a few sends: a fill by single bytes would meet XNU's mbuf limit
+        // (an mbuf a send) first, with bytes still free, and the fds' send would only be EAGAIN.
+        let (mut chunk, mut filled) = (4096, 0);
+        while chunk > 0 {
+            match send_some(a.as_fd(), &vec![b'x'; chunk], &[]) {
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => chunk /= 2,
+                Err(e) => panic!("filling the link: {e} after {filled} B"),
+            }
+        }
+        let fd = null().unwrap();
+        let msg = encode(&json!({"m": "x"}), 1);
+        let e = send_some(a.as_fd(), &msg, &[fd.as_fd()]).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE), "{e} with {filled} B unread");
+        assert!(is_full(&e, true));
+        let now = Timespec { tv_sec: 0, tv_nsec: 0 };
+        assert_eq!(poll(&mut [PollFd::new(&a, PollFlags::OUT)], Some(&now)).unwrap(), 0, "writable while full");
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        loop {
+            match rustix::io::read(&b, &mut buf) {
+                Ok(n) => read += n,
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(e) => panic!("draining: {e}"),
+            }
+        }
+        assert_eq!(read, filled);
+        let second = Timespec { tv_sec: 1, tv_nsec: 0 };
+        assert_eq!(poll(&mut [PollFd::new(&a, PollFlags::OUT)], Some(&second)).unwrap(), 1, "no wake once read");
+        assert_eq!(send_some(a.as_fd(), &msg, &[fd.as_fd()]).unwrap(), msg.len());
+        let mut rd = Reader::default();
+        rustix::fs::fcntl_setfl(&b, rustix::fs::OFlags::empty()).unwrap();
+        let m = next(&b, &mut rd);
+        assert_eq!((name(&m.body), m.fds.len()), ("x", 1));
+    }
+
+    /// A blocking send with fds into a link the peer reads late waits and goes (macOS fails it
+    /// with `EMSGSIZE` instead of blocking: `send_blocking` waits for room itself), every message
+    /// whole and in order with its fds.
+    #[test]
+    fn blocking_sends_with_fds_into_a_link_read_late_all_arrive() {
+        let (a, b) = pair().unwrap();
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, 8192);
+        const N: usize = 16;
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut rd = Reader::default();
+            (0..N)
+                .map(|_| {
+                    let m = next(&b, &mut rd);
+                    (m.body["i"].as_u64().unwrap() as usize, m.fds.len(), m.body["pad"].as_str().unwrap().len())
+                })
+                .collect::<Vec<_>>()
+        });
+        let fds = [null().unwrap(), null().unwrap(), null().unwrap()];
+        for i in 0..N {
+            send_blocking(a.as_fd(), &json!({"m": "x", "i": i, "pad": "y".repeat(1000)}), &borrow(&fds)).unwrap();
+        }
+        let got = reader.join().unwrap();
+        assert_eq!(got, (0..N).map(|i| (i, 3, 1000)).collect::<Vec<_>>());
     }
 
     /// The reader survives any bytes. What a brain writes on the link is the holder's to read, and

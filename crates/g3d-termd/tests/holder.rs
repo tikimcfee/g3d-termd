@@ -464,13 +464,23 @@ fn rescue_reexecs_a_failed_holder_keeping_every_shell() {
 }
 
 /// Rescue signal (`SIGUSR1`) when the current brain is wedged in startup (never answered `alive`):
-/// once past the startup grace, the holder kills and reaps the unserving brain first, runs the
-/// trial check, and re-execs in place keeping every shell.
+/// the first wedged brain is refused while `unserved_failures == 0` (the watchdog ends it); once
+/// an unserving brain has died (`unserved_failures > 0`), `SIGUSR1` immediately kills and reaps
+/// the next wedged brain, runs the trial check, and re-execs in place keeping every shell.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn rescue_reexecs_past_a_wedged_unserving_brain() {
     let d = Daemon::start_env(
-        &["--idle-exit", "0", "--snapshot-interval-ms", "100", "--brain-watchdog", "6"],
+        &[
+            "--idle-exit",
+            "0",
+            "--snapshot-interval-ms",
+            "100",
+            "--brain-watchdog",
+            "2",
+            "--brain-restart-delay-ms",
+            "50",
+        ],
         &[("G3D_TERMD_TEST_BRAIN_HANG_FILE", "hang")],
     );
     let mut c = d.client();
@@ -482,19 +492,27 @@ fn rescue_reexecs_past_a_wedged_unserving_brain() {
     let before = parent_and_tty(w.pid);
     drop(c);
 
-    // Make the next brain wedge before serving (`served == false`), just like a stuck handover.
+    // Make gen 2 wedge before serving (`served == false`), just like a stuck handover.
     std::fs::write(d.dir.join("hang"), "").unwrap();
     unsafe { libc::kill(brain1 as i32, libc::SIGKILL) };
     wait_until(10, "wedged brain gen 2", || d.log().contains("this brain hangs before serving"));
-    // Remove the hang file: gen 2 stays parked forever until the holder kills it, while gen 3
-    // after rescue will start cleanly.
-    std::fs::remove_file(d.dir.join("hang")).unwrap();
     assert!(
         Client::connect_timeout(&d.socket, "probe", Duration::from_millis(250)).is_err(),
         "wedged brain should not answer WELCOME"
     );
-    // Wait past the startup grace (watchdog 6 s -> 2 s grace, well before the 6 s watchdog).
-    std::thread::sleep(Duration::from_millis(2100));
+
+    // Before any unserved failure, SIGUSR1 refuses so a slow-starting healthy brain is not killed.
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+    wait_until(5, "starting refusal logged", || d.log().contains("is starting; if it is wedged, the watchdog ends it"));
+
+    // Wait for the watchdog to end gen 2 (unserved_failures -> 1) and for gen 3 to wedge too.
+    wait_until(15, "watchdog ends gen 2 and gen 3 wedges", || {
+        let log = d.log();
+        log.contains("watchdog: brain pid") && log.matches("this brain hangs before serving").count() >= 2
+    });
+    // Remove the hang file: gen 3 stays parked forever until rescue kills it, while gen 4 after
+    // rescue will start cleanly.
+    std::fs::remove_file(d.dir.join("hang")).unwrap();
 
     unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
     let mut c = d.reconnect(&instance);
@@ -502,21 +520,23 @@ fn rescue_reexecs_past_a_wedged_unserving_brain() {
     let st = status(&mut c);
     assert_eq!(st.daemon.holder.upgrades, 1);
     assert_eq!(st.daemon.brain.last_start.reason, "crash");
-    assert!(st.daemon.brain.restarts.crash >= 2, "both killed brains counted: {:?}", st.daemon.brain.restarts);
+    assert!(st.daemon.brain.restarts.watchdog >= 1, "watchdog kill counted: {:?}", st.daemon.brain.restarts);
+    assert!(st.daemon.brain.restarts.crash >= 2, "killed brains counted: {:?}", st.daemon.brain.restarts);
     assert!(st.errors.iter().any(|e| e.code == "brain_crash"), "rescue should open brain_crash: {:?}", st.errors);
     assert!(alive(w.pid) && parent_and_tty(w.pid) == before && !hup.exists());
     let log = d.log();
-    assert!(log.contains("has not answered alive; killing it before rescue re-exec"), "{log}");
+    assert!(log.contains("has not answered alive (after 1 unserved failure(s)); killing it"), "{log}");
     assert!(log.contains("holder resumed (rescue)"), "{log}");
 }
 
-/// A healthy brain that is merely slow to restore terminals (within its startup grace, with no
-/// prior unserving crash) must not be killed by `SIGUSR1`.
+/// A healthy brain that is merely slow to restore terminals (with `unserved_failures == 0`) must
+/// not be killed by `SIGUSR1`; when the watchdog is off, the refusal tells the operator which pid
+/// to kill by hand.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn rescue_refuses_a_starting_brain_within_startup_grace() {
+fn rescue_refuses_a_starting_brain_before_any_unserved_failure() {
     let d = Daemon::start_env(
-        &["--idle-exit", "0", "--brain-watchdog", "9"],
+        &["--idle-exit", "0", "--brain-watchdog", "0"],
         &[("G3D_TERMD_TEST_BRAIN_HANG_FILE", "hang")],
     );
     let mut c = d.client();
@@ -526,15 +546,18 @@ fn rescue_refuses_a_starting_brain_within_startup_grace() {
     let cat = create(&mut c, "cat", &["cat"], 40, 5);
     drop(c);
 
-    // Pause gen 2 for 1200 ms before serving; with --brain-watchdog 9 the grace is 3 s.
+    // Pause gen 2 for 1200 ms before serving with watchdog disabled.
     std::fs::write(d.dir.join("hang"), "1200").unwrap();
     unsafe { libc::kill(brain1 as i32, libc::SIGKILL) };
     wait_until(10, "slow-starting brain gen 2", || d.log().contains("pauses 1200 ms before serving"));
     std::fs::remove_file(d.dir.join("hang")).unwrap();
 
-    // SIGUSR1 during startup grace must be refused without killing gen 2 or re-execing.
+    // SIGUSR1 while starting (unserved_failures == 0) must be refused without killing gen 2.
     unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
-    wait_until(5, "startup grace refusal logged", || d.log().contains("is still starting"));
+    wait_until(5, "starting refusal logged", || {
+        let log = d.log();
+        log.contains("is starting (watchdog is off)") && log.contains("kill pid")
+    });
 
     let mut c = d.reconnect(&instance);
     let st = status(&mut c);
@@ -859,4 +882,171 @@ fn rescue_with_a_bad_binary_on_disk_keeps_every_shell_alive() {
     assert_eq!(c.welcome.holder.as_ref().map(|h| h.pid), Some(holder));
     assert_eq!(status(&mut c).daemon.holder.upgrades, 1);
     assert!(alive(w.pid) && parent_and_tty(w.pid) == before && !hup.exists());
+}
+
+/// If `execv` fails on the rescue path AFTER `--check-holder-record` passed (e.g. the binary on
+/// disk vanished in between), the holder keeps every shell alive, rolls back its fds and upgrade
+/// count, logs the failure, and records `upgrade_failed` once a brain starts again.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn rescue_execv_failure_after_passed_check_keeps_every_shell_alive() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rescue-execfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+    let exe = dir.join("g3d-termd-live");
+    std::fs::copy(bin(), &exe).unwrap();
+    let fail = dir.join("fail");
+    let d = start_from_exe(
+        &exe,
+        dir.clone(),
+        &[
+            "--idle-exit",
+            "0",
+            "--brain-start-burst",
+            "2",
+            "--brain-restart-delay-ms",
+            "50",
+            "--brain-failed-backoff",
+            "600",
+        ],
+        &[("G3D_TERMD_TEST_BRAIN_FAIL_FILE", &fail)],
+    );
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let holder = d.pid();
+    let brain = c.welcome.pid.unwrap();
+    let hup = d.dir.join("hup");
+    let w = hup_watcher(&mut c, "watcher", &hup);
+    let cat = create(&mut c, "cat", &["cat"], 40, 5);
+    let before = [(w.pid, parent_and_tty(w.pid)), (cat.pid, parent_and_tty(cat.pid))];
+    drop(c);
+
+    // Enter brain_failed.
+    std::fs::write(&fail, "").unwrap();
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
+
+    // Replace exe with a wrapper that unlinks itself during --check-holder-record and then runs
+    // the real binary: the trial check passes, then execv(self.exe) fails with ENOENT.
+    let vanish = dir.join("g3d-termd-vanish");
+    std::fs::write(
+        &vanish,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' --check-holder-record '*) rm -f \"$0\";; esac\nexec '{}' \"$@\"\n",
+            bin()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&vanish, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&vanish, &exe).unwrap();
+
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+    wait_until(10, "rescue execv failure logged", || {
+        d.log().contains("rescue FAILED: the holder could not re-exec into")
+    });
+    assert!(alive(holder) && !hup.exists(), "holder survived failed execv without hanging up shells");
+    for (pid, pt) in &before {
+        assert!(alive(*pid) && &parent_and_tty(*pid) == pt);
+    }
+
+    // Restore the binary on disk, clear fail, and retry with SIGHUP: the old holder carries on,
+    // its brain reports upgrade_failed, upgrades stayed 0, and every shell still works.
+    let good = dir.join("g3d-termd-good");
+    std::fs::copy(bin(), &good).unwrap();
+    std::fs::rename(&good, &exe).unwrap();
+    std::fs::remove_file(&fail).unwrap();
+    unsafe { libc::kill(holder as i32, libc::SIGHUP) };
+
+    let mut c = d.reconnect(&instance);
+    let st = status(&mut c);
+    assert_eq!(st.daemon.holder.pid, holder);
+    assert_eq!(st.daemon.holder.upgrades, 0, "failed execv must not increment upgrades");
+    assert!(
+        st.errors.iter().any(|e| e.code == "upgrade_failed"),
+        "failed rescue execv should record upgrade_failed: {:?}",
+        st.errors
+    );
+    let s = subscribe(&mut c, "cat", Role::Attach, None);
+    c.input(s.handle, b"survived-execfail\r").unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"survived-execfail\r\nsurvived-execfail"));
+    assert!(!hup.exists());
+}
+
+/// A holder started with `SIGUSR1` blocked in its inherited signal mask must unblock it in `run()`
+/// so rescue still works.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn rescue_works_when_holder_starts_with_sigusr1_blocked() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::process::CommandExt;
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rescue-blocked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+    let socket = dir.join("termd-test.sock");
+    let fail = dir.join("fail");
+    let mut cmd = std::process::Command::new(bin());
+    cmd.arg("--socket")
+        .arg(&socket)
+        .args([
+            "--env-source",
+            "daemon",
+            "--config",
+            &dir.join("termd.toml").display().to_string(),
+            "--idle-exit",
+            "0",
+            "--brain-start-burst",
+            "2",
+            "--brain-restart-delay-ms",
+            "50",
+            "--brain-failed-backoff",
+            "600",
+        ])
+        .env("G3D_TERMD_TEST_HOOKS", "1")
+        .env("G3D_TERMD_TEST_BRAIN_FAIL_FILE", &fail)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::fs::File::create(dir.join("daemon.log")).unwrap());
+    // SAFETY: pre_exec calls only async-signal-safe sigemptyset/sigaddset/sigprocmask.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    let d = Daemon { dir, socket, child: Some(child), detached: None };
+    wait_until(5, "daemon socket", || std::os::unix::net::UnixStream::connect(&d.socket).is_ok());
+
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let holder = d.pid();
+    let brain = c.welcome.pid.unwrap();
+    let a = create(&mut c, "a", &["cat"], 40, 5);
+    drop(c);
+
+    std::fs::write(&fail, "").unwrap();
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    wait_until(
+        10,
+        "brain_failed",
+        || matches!(Client::connect(&d.socket, "test"), Err(e) if e.code() == Some(code::BRAIN_FAILED)),
+    );
+    std::fs::remove_file(&fail).unwrap();
+
+    unsafe { libc::kill(holder as i32, libc::SIGUSR1) };
+    let mut c = d.reconnect(&instance);
+    let st = status(&mut c);
+    assert_eq!(st.daemon.holder.pid, holder);
+    assert_eq!(st.daemon.holder.upgrades, 1);
+    assert!(alive(a.pid));
 }

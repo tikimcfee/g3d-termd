@@ -26,6 +26,28 @@ pub fn run(fd: i32, engine: &str) -> ! {
     }
 }
 
+fn validate_trees(rec: &record::Record) -> Result<(), String> {
+    if g3d_hold::tree::Trees::from_json(&rec.trees).is_none() {
+        return Err("the record's process trees".into());
+    }
+    for t in &rec.terms {
+        if g3d_hold::tree::Tree::from_json(&t.tree).is_none() {
+            return Err(format!("terminal {}'s process tree", t.id));
+        }
+    }
+    for c in &rec.closing {
+        if g3d_hold::tree::Tree::from_json(&c.tree).is_none() {
+            return Err(format!("closing terminal {}'s process tree", c.id));
+        }
+    }
+    for l in &rec.leftovers {
+        if g3d_hold::tree::Tree::from_json(&l.tree).is_none() {
+            return Err(format!("leftover {}'s process tree", l.id));
+        }
+    }
+    Ok(())
+}
+
 fn check(fd: i32, engine: &str) -> Result<(), String> {
     // SAFETY: the fd the holder passed on the command line; nothing else owns it here.
     let rfd = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -39,9 +61,7 @@ fn check(fd: i32, engine: &str) -> Result<(), String> {
     };
     let rec = record::decode_as(&bytes, major)?;
     record::check_fds(&rec)?;
-    if g3d_hold::tree::Trees::from_json(&rec.trees).is_none() {
-        return Err("the record's process trees".into());
-    }
+    validate_trees(&rec)?;
     if !rec.handoff {
         return Ok(());
     }
@@ -72,4 +92,75 @@ fn check(fd: i32, engine: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_trees;
+    use g3d_hold::record::{Closing, Leftover, Record, Restarts, Term};
+    use serde_json::json;
+
+    fn sample_record() -> Record {
+        Record {
+            version: "g3d-termd/0.1.0".into(),
+            hold: g3d_hold::HOLD,
+            instance: "inst".into(),
+            started_at: 0,
+            generation: 1,
+            restarts: Restarts::default(),
+            upgrades: 0,
+            next_handle: 2,
+            max_terminals: 16,
+            nofile: 1024,
+            listener: 3,
+            lock: 4,
+            marks: 5,
+            trees: json!({"mode": "session", "why": "test"}),
+            brain_leaves: 1,
+            handoff: false,
+            terms: vec![Term {
+                handle: 1,
+                slot: 0,
+                id: "a".into(),
+                pid: 100,
+                master: Some(6),
+                meta: json!({}),
+                exit: None,
+                tree: json!({"session": 100}),
+                killed: false,
+                snaps: vec![],
+                released: false,
+            }],
+            closing: vec![Closing {
+                handle: 2,
+                id: "b".into(),
+                tree: json!({"session": 101}),
+                elapsed_ms: 0,
+                stage: 0,
+                steps: vec![],
+            }],
+            leftovers: vec![Leftover { handle: 3, id: "c".into(), pid: 102, tree: json!({"session": 102}), since: 0 }],
+        }
+    }
+
+    #[test]
+    fn validate_trees_rejects_malformed_record_term_closing_or_leftover_trees() {
+        validate_trees(&sample_record()).unwrap();
+
+        let mut r = sample_record();
+        r.trees = json!({"mode": "unknown"});
+        assert!(validate_trees(&r).is_err());
+
+        let mut r = sample_record();
+        r.terms[0].tree = json!({"bogus": 1});
+        assert!(validate_trees(&r).unwrap_err().contains("terminal a"));
+
+        let mut r = sample_record();
+        r.closing[0].tree = json!({"bogus": 2});
+        assert!(validate_trees(&r).unwrap_err().contains("closing terminal b"));
+
+        let mut r = sample_record();
+        r.leftovers[0].tree = json!({"bogus": 3});
+        assert!(validate_trees(&r).unwrap_err().contains("leftover c"));
+    }
 }

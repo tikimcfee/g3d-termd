@@ -379,11 +379,8 @@ struct Peer {
     hello: bool,
     /// True once this brain has sent at least one `alive` (meaning it finished startup and is
     /// serving connections). A brain that has never sent `alive` serves nobody and may be killed
-    /// by a rescue `SIGUSR1` once past the startup grace.
+    /// by a rescue `SIGUSR1` once a prior brain has already failed unserved (`unserved_failures > 0`).
     served: bool,
-    /// When this brain was forked, so rescue does not kill a healthy brain that is merely slow to
-    /// restore terminals before its first `alive`.
-    started: Instant,
     /// Its hold protocol minor, from its hello: what it understands of what later minors added.
     hold_minor: u64,
     engine: String,
@@ -802,8 +799,9 @@ struct Holder {
     upgrade: Option<Upgrade>,
     rescue: Option<Rescue>,
     /// Consecutive brain starts that ended without ever sending `alive` (reset when a brain
-    /// serves). While 0, rescue waits out a short startup grace before killing an unserving brain;
-    /// once > 0, the namespace is already in an unserving restart loop and rescue acts at once.
+    /// serves). While 0, rescue refuses a starting brain (letting a healthy restore finish or the
+    /// watchdog end a wedged one); once > 0, the namespace is already in an unserving failure loop
+    /// and rescue kills the unserving brain at once.
     unserved_failures: u32,
     /// Brains started (1 for the first); the running brain's generation.
     generation: u64,
@@ -886,6 +884,9 @@ pub fn run(cfg: Config) -> ! {
     let _ = writeln!(lock, "{}", std::process::id());
     let nofile = raise_nofile(false);
     let sig = install_signals();
+    // A starter may inherit a blocked signal mask (e.g. SIGUSR1 blocked); unblock every signal we
+    // handle so signals and rescue work regardless of what the parent masked.
+    mask_handled(libc::SIG_UNBLOCK);
     let instance = random_hex();
     let holder_info = advertise_holder(&cfg.socket, &cfg.version, &instance, 0);
     let marks = shm::create("g3d-termd seq_marks", cfg.max_terminals * MARK_BYTES)
@@ -1559,7 +1560,6 @@ impl Holder {
             eof: false,
             hello: false,
             served: false,
-            started: now,
             hold_minor: 0,
             engine: String::new(),
             last_alive: now,
@@ -2276,26 +2276,20 @@ impl Holder {
         Ok(())
     }
 
-    /// How long a freshly started brain with no prior unserving crashes is given to finish
-    /// restoring terminals and send its first `alive` before `SIGUSR1` treats it as wedged.
-    /// Derived from state only (no timer): 10 s with the default 30 s watchdog, scaled down when
-    /// the watchdog itself is shorter so a wedged brain is rescueable well before the watchdog
-    /// restarts it.
-    fn rescue_start_grace(&self) -> Duration {
-        if self.cfg.watchdog.is_zero() {
-            Duration::from_secs(10)
-        } else {
-            (self.cfg.watchdog / 3).min(Duration::from_secs(10))
-        }
-    }
-
     /// Rescue re-exec (`SIGUSR1`, `g3d upgrade --holder --rescue`): re-execs the holder into the
-    /// binary on disk (`self.exe`) keeping every terminal, without a serving brain. Refuses a
-    /// serving brain (`served == true`) or a freshly started brain still within its startup grace;
-    /// kills and reaps a wedged unserving brain first; runs the trial `--check-holder-record`
-    /// before committing to `execv`.
+    /// binary on disk (`self.exe`) keeping every terminal, without a serving brain. Purely
+    /// event-driven (no grace timer): drains any pending brain messages first so an `alive`
+    /// already in the buffer counts; refuses a serving brain (`served == true`), an active
+    /// upgrade, or a first starting brain (`unserved_failures == 0`); acts at once when no brain
+    /// runs or when a prior brain already failed unserved (`unserved_failures > 0`), killing and
+    /// reaping the wedged brain first and running the trial `--check-holder-record` before `execv`.
     fn start_rescue(&mut self) {
-        if self.ending.is_some() || self.shutdown_at.is_some() {
+        // Read the brain's link first (signals run ahead of peer reads in poll()): an `alive`,
+        // `upgrade`, or `exit_namespace` already waiting in the socket buffer counts now.
+        if self.brain.is_some() {
+            self.read_peer(Who::Brain);
+        }
+        if self.ending.is_some() || self.shutdown_at.is_some() || self.exiting.is_some() {
             log("SIGUSR1: the namespace is ending; ignored");
             return;
         }
@@ -2312,20 +2306,26 @@ impl Holder {
                 log(&format!("SIGUSR1: brain pid {} is serving; use g3d upgrade --holder", b.pid));
                 return;
             }
-            let grace = self.rescue_start_grace();
-            let age = b.started.elapsed();
-            if self.failed.is_none() && self.unserved_failures == 0 && age < grace {
-                log(&format!(
-                    "SIGUSR1: brain pid {} is still starting ({:.1} s < {:.1} s grace); wait for it or retry",
-                    b.pid,
-                    age.as_secs_f64(),
-                    grace.as_secs_f64(),
-                ));
+            if self.unserved_failures == 0 {
+                if self.cfg.watchdog.is_zero() {
+                    log(&format!(
+                        "SIGUSR1: brain pid {} is starting (watchdog is off); if it is wedged, kill pid {} and run \
+                         rescue again",
+                        b.pid, b.pid
+                    ));
+                } else {
+                    log(&format!(
+                        "SIGUSR1: brain pid {} is starting; if it is wedged, the watchdog ends it and rescue then works",
+                        b.pid
+                    ));
+                }
                 return;
             }
             log(&format!(
-                "SIGUSR1: brain pid {} has not answered alive; killing it before rescue re-exec into {}",
+                "SIGUSR1: brain pid {} has not answered alive (after {} unserved failure(s)); killing it before \
+                 rescue re-exec into {}",
                 b.pid,
+                self.unserved_failures,
                 self.exe.display()
             ));
             self.restart_at = None;

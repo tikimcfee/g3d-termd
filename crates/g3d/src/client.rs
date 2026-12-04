@@ -58,11 +58,9 @@ pub struct Client {
     pub welcome: Welcome,
 }
 
-fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
+pub(crate) fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
-        return Ok(());
-    };
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let clean: PathBuf = dir.components().collect();
     let m = std::fs::symlink_metadata(&clean)?;
     if !m.file_type().is_dir() {
@@ -127,8 +125,8 @@ impl Client {
         Self::connect_with_timeout(path, name, None)
     }
 
-    /// Connects and says `HELLO` as `name`, timing out if `WELCOME` does not arrive within
-    /// `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
+    /// Connects and says `HELLO` as `name`, failing with `io::ErrorKind::TimedOut` if `WELCOME`
+    /// does not arrive within `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
     pub fn connect_timeout(path: &Path, name: &str, timeout: Duration) -> Result<Self, ClientError> {
         Self::connect_with_timeout(path, name, Some(timeout))
     }
@@ -145,7 +143,15 @@ impl Client {
             sock.set_read_timeout(Some(t))?;
             sock.set_write_timeout(Some(t))?;
         }
-        let c = Self::handshake(sock, name)?;
+        let c = match Self::handshake(sock, name) {
+            Ok(c) => c,
+            Err(ClientError::Io(e))
+                if timeout.is_some() && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+            {
+                return Err(ClientError::Io(io::Error::new(io::ErrorKind::TimedOut, e)));
+            }
+            Err(e) => return Err(e),
+        };
         if timeout.is_some() {
             c.sock.set_read_timeout(None)?;
             c.sock.set_write_timeout(None)?;

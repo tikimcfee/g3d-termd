@@ -664,3 +664,50 @@ fn upgrade_holder_rescue_cli_refuses_serving_names_rescue_and_recovers_failed_ho
     assert_eq!(st.status.terminals.len(), 1);
     assert_eq!(st.status.terminals[0].id, "a");
 }
+
+/// `g3d upgrade --holder --rescue` pointed at an unsafe (0755) socket directory must fail on the
+/// directory check and never read `.lock`/`.holder` or signal the pid they name.
+#[test]
+fn upgrade_holder_rescue_refuses_unsafe_socket_dir_without_signaling_pid() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let dir = std::path::PathBuf::from(format!("/tmp/g3d-rescue-0755-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A bystander process whose pid is planted into forged locked .lock and .holder files.
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = bystander.id();
+    let sock = dir.join("termd-forged.sock");
+    let lock_path = std::path::PathBuf::from(format!("{}.lock", sock.display()));
+    let info_path = std::path::PathBuf::from(format!("{}.holder", sock.display()));
+    let mut lf = std::fs::File::create(&lock_path).unwrap();
+    assert_eq!(unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    writeln!(lf, "{pid}").unwrap();
+    let mut hf = std::fs::File::create(&info_path).unwrap();
+    assert_eq!(unsafe { libc::flock(hf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    writeln!(hf, r#"{{"pid":{pid},"instance":"forged","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":0}}"#)
+        .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&sock)
+        .args(["upgrade", "--holder", "--rescue"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must fail on unsafe 0755 dir");
+    assert!(err.contains("unsafe mode"), "expected unsafe mode error, got: {err}");
+    // Give any stray signal time to land if one had been sent.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(bystander.try_wait().unwrap().is_none(), "bystander process must not have been signaled");
+
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    drop(hf);
+    drop(lf);
+    let _ = std::fs::remove_dir_all(&dir);
+}

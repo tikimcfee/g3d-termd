@@ -67,8 +67,8 @@ pub fn connect(target: &Target, name: &str) -> Result<Client, ClientError> {
     Client::connect(&target.socket(), name)
 }
 
-/// Connects to the target's daemon, failing with `WouldBlock` / `TimedOut` if `WELCOME` does not
-/// arrive within `timeout`.
+/// Connects to the target's daemon, failing with `TimedOut` if `WELCOME` does not arrive within
+/// `timeout`.
 pub fn connect_timeout(target: &Target, name: &str, timeout: Duration) -> Result<Client, ClientError> {
     Client::connect_timeout(&target.socket(), name, timeout)
 }
@@ -84,13 +84,18 @@ pub struct HolderRescue {
 
 /// Checks whether the live holder serving `socket` advertises rescue re-exec (`SIGUSR1`).
 ///
-/// Both `<socket>.lock` and `<socket>.holder` must be exclusively `flock`-locked by a live
-/// process, their pids must match, and `<socket>.holder` must name `"rescue": "USR1"`. This
-/// guarantees we never send `SIGUSR1` to an older holder whose default action for `SIGUSR1` kills
-/// every shell, even if a stale `.holder` file was left behind or a PID was reused.
+/// First verifies that `socket`'s parent directory is a real `0700` directory owned by this uid
+/// (refusing symlinked, group/world-accessible, or foreign directories). Then verifies that both
+/// `<socket>.lock` and `<socket>.holder` are exclusively `flock`-locked by a live process, their
+/// pids match, and `<socket>.holder` names `"rescue": "USR1"`. This guarantees we never send
+/// `SIGUSR1` to an older holder whose default action for `SIGUSR1` kills every shell, even if a
+/// stale `.holder` file was left behind or a PID was reused.
 pub fn check_holder_rescue(socket: &Path) -> Result<HolderRescue, String> {
     use rustix::fs::{FlockOperation, Mode, OFlags};
     use std::io::Read;
+
+    let uid = rustix::process::getuid().as_raw();
+    crate::client::check_socket_parent(socket, uid).map_err(|e| e.to_string())?;
 
     let open_locked = |path: &Path, what: &str| -> Result<String, String> {
         let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())
@@ -135,6 +140,62 @@ pub fn check_holder_rescue(socket: &Path) -> Result<HolderRescue, String> {
         version: v.get("version").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned(),
         upgrades: v.get("upgrades").and_then(serde_json::Value::as_u64).unwrap_or(0),
     })
+}
+
+/// Verifies that the live holder serving `socket` advertises `SIGUSR1` rescue and sends it
+/// `SIGUSR1`.
+///
+/// On Linux, opens a pidfd for the advertised pid, re-verifies the directory and both `flock`s
+/// while the pidfd pins that process identity, and sends `SIGUSR1` via `pidfd_send_signal(2)`,
+/// closing the check-to-kill PID-reuse window. On other platforms (e.g. macOS, which has no
+/// pidfd), checks once and signals via `kill(2)`.
+pub fn signal_holder_rescue(socket: &Path) -> Result<HolderRescue, String> {
+    let info = check_holder_rescue(socket)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: pidfd_open(2) of the advertised pid; returns an O_CLOEXEC fd on success.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, info.pid as libc::c_int, 0 as libc::c_uint) };
+        if raw < 0 {
+            let e = io::Error::last_os_error();
+            return Err(format!("pidfd_open(pid {}): {e}", info.pid));
+        }
+        // SAFETY: raw is a newly opened pidfd owned exclusively here.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        // Re-check both locks while the pidfd pins the process identity: if the holder died and
+        // its pid was reused before pidfd_open, the re-check fails or names a different holder.
+        let recheck = check_holder_rescue(socket)?;
+        if recheck.pid != info.pid || recheck.instance != info.instance {
+            return Err(format!(
+                "holder changed while verifying rescue (was pid {}, now pid {})",
+                info.pid, recheck.pid
+            ));
+        }
+        // SAFETY: pidfd is a valid open pidfd; NULL siginfo delivers plain SIGUSR1.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                libc::SIGUSR1,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return Err(format!("SIGUSR1 to holder pid {} (pidfd): {e}", recheck.pid));
+        }
+        Ok(recheck)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(info.pid).ok_or_else(|| format!("bad holder pid {}", info.pid))?,
+            rustix::process::Signal::USR1,
+        )
+        .map_err(|e| format!("SIGUSR1 to holder pid {}: {e}", info.pid))?;
+        Ok(info)
+    }
 }
 
 /// Nothing listens at the socket: the namespace is gone (or never was).
@@ -313,5 +374,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_holder_rescue_rejects_unsafe_socket_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = PathBuf::from(format!("/tmp/g3d-rescue-unsafe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir755 = base.join("d755");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir755).unwrap();
+        let sock = dir755.join("termd-test.sock");
+        let lock_path = PathBuf::from(format!("{}.lock", sock.display()));
+        let info_path = PathBuf::from(format!("{}.holder", sock.display()));
+        let pid = std::process::id() as i32;
+        let _lock = lock_file(&lock_path, &format!("{pid}\n"));
+        let _info = lock_file(
+            &info_path,
+            &format!(r#"{{"pid":{pid},"instance":"abc","rescue":"USR1","version":"g3d-termd/0.1.0","upgrades":0}}"#),
+        );
+        // Valid 0700 dir passes.
+        assert!(check_holder_rescue(&sock).is_ok());
+
+        // Weakening permissions to 0755 must cause check_holder_rescue to refuse even when both
+        // locks are held with matching pid.
+        std::fs::set_permissions(&dir755, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = check_holder_rescue(&sock).unwrap_err();
+        assert!(err.contains("unsafe mode"), "{err}");
+
+        // A symlinked directory pointing to a valid 0700 dir must also be refused.
+        std::fs::set_permissions(&dir755, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("sym");
+        std::os::unix::fs::symlink(&dir755, &link).unwrap();
+        let err = check_holder_rescue(&link.join("termd-test.sock")).unwrap_err();
+        assert!(err.contains("not a real directory"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

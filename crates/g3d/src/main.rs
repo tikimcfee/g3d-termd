@@ -738,17 +738,17 @@ fn wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Clien
 }
 
 fn is_timeout(e: &ClientError) -> bool {
-    matches!(
-        e,
-        ClientError::Io(io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
-    )
+    matches!(e, ClientError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// `g3d upgrade --holder --rescue`: re-execs a holder whose brain is not serving into the binary
-/// on disk by sending `SIGUSR1`, after verifying via `<socket>.holder`'s `flock` that the live
-/// holder advertises rescue support.
+/// on disk by sending `SIGUSR1`, after verifying the socket directory, peer UID, and
+/// `<socket>.holder`'s `flock` advertisement.
 fn rescue_holder(target: &Target) {
     const RESCUE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+    // Only proceed to signal on BRAIN_FAILED from a verified peer or a WELCOME timeout on a
+    // verified socket. Any other error (unsafe socket dir, peer UID mismatch, protocol error, etc.)
+    // fails loudly without touching .lock/.holder or signaling any pid.
     let why = match start::connect_timeout(target, "g3d", RESCUE_PROBE_TIMEOUT) {
         Ok(c) => die(format!(
             "brain generation {} (pid {}) is serving; use `g3d upgrade --holder` for an exact handoff",
@@ -760,19 +760,14 @@ fn rescue_holder(target: &Target) {
         }
         Err(e) if e.code() == Some(code::BRAIN_FAILED) => format!("{e}"),
         Err(e) if is_timeout(&e) => "no brain answered within 10 s".to_owned(),
-        Err(e) => format!("{e}"),
+        Err(e) => die(format!("{}: {e}", target.socket().display())),
     };
-    let info = start::check_holder_rescue(&target.socket()).unwrap_or_else(|err| {
+    let info = start::signal_holder_rescue(&target.socket()).unwrap_or_else(|err| {
         die(format!(
             "holder cannot be rescued via signal: {err} (sending SIGUSR1 to an older holder would end every terminal)"
         ))
     });
-    eprintln!("g3d: no brain is serving ({why}); sending SIGUSR1 to holder pid {} to re-exec in place", info.pid);
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(info.pid).unwrap_or_else(|| die("bad holder pid")),
-        rustix::process::Signal::USR1,
-    )
-    .unwrap_or_else(|e| die(format!("SIGUSR1 to holder pid {}: {e}", info.pid)));
+    eprintln!("g3d: no brain is serving ({why}); sent SIGUSR1 to holder pid {} to re-exec in place", info.pid);
     let mut c = wait_brain(target, info.instance.as_deref(), 0);
     let st = c.request::<StatusReply>(Op::Status).map(|s| s.status).unwrap_or_else(|e| die(e));
     let h = &st.daemon.holder;

@@ -34,7 +34,7 @@ What the first daemon had, and where it departs from the plan below:
   holder while every descriptor the brain may have is taken (the lost-PTY test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_BRAIN_HANG_FILE` parks a
   brain before serving while that file exists (or pauses for `<ms>` when the file holds a positive
-  integer, for the wedged-brain and startup-grace rescue tests); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
+  integer, for the wedged-brain and starting-brain rescue tests); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
   a brain reports (the cross-engine handoff test); while the file `G3D_TERMD_TEST_HOLDER_FULL_FILE`
   names exists, the holder's descriptor table is full for each read of its brain's link (the
   unsaved-screen test; `g3d-hold`'s own `test-hooks` feature, which `g3d-termd`'s turns on);
@@ -614,38 +614,55 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
   takes `g3d stop` once).
 - **Rescue re-exec without a brain (`SIGUSR1`, `g3d upgrade --holder --rescue`).** A holder that
   cannot start or welcome a brain (failed, or wedged in a restart loop before its brain ever sends
-  `alive`) must still be upgradeable in place without losing its terminals. The holder handles
-  `SIGUSR1` (blocked across `execv`; `reexec` drops any `SIGUSR1` already in the self-pipe, and
-  `resume` sets `SIGUSR1` to `SIG_IGN` before installing handlers so a duplicate that arrived while
-  blocked across `execv` is discarded rather than triggering a second rescue):
-  - it strictly refuses while the current brain is serving (`alive` seen: logs and points at
-    `g3d upgrade --holder`), while an upgrade is already running, or while a freshly started brain
-    with no prior unserving crashes is still within its startup grace (`(watchdog / 3).min(10 s)`,
-    10 s when the watchdog is off; pure state check, no timer) so a slow terminal restore is not
-    killed mid-start;
-  - if no brain runs, or an unserving brain is past its startup grace (or preceded by an unserving
-    crash/watchdog failure), it kills and reaps that unserving brain first (counting it under
-    `restarts.crash`), runs the existing trial `--check-holder-record` against the binary on disk
-    (`self.exe`, bounded by the existing `--upgrade-deadline`, no new timers), and on pass re-execs
-    via `exec_holder` (`handoff: false`, incrementing `daemon.holder.upgrades`) so every shell stays
-    alive and the new brain starts with `last_start.reason: "crash"` (opening `brain_crash` and
-    restoring from the stored crash snapshots);
-  - if the trial check fails or times out (broken or incompatible binary on disk), rescue aborts
-    loudly and keeps every terminal alive;
+  `alive`) must still be upgradeable in place without losing its terminals. The holder installs and
+  unblocks `SIGUSR1` (alongside `SIGCHLD`, `SIGHUP`, `SIGTERM`) in both `run()` and `resume()`, so
+  a blocked mask inherited from its starter cannot disable rescue; across `execv` `SIGUSR1` is
+  blocked, `reexec` drops any `SIGUSR1` already in the self-pipe, and `resume` sets `SIGUSR1` to
+  `SIG_IGN` before installing handlers so a duplicate that arrived while blocked across `execv` is
+  discarded rather than triggering a second rescue:
+  - before acting on `SIGUSR1`, the holder drains any pending messages on the brain's link
+    (`read_peer`) so an `alive`, `upgrade`, or `exit_namespace` already waiting in the socket
+    buffer counts;
+  - purely event-driven (zero grace timers): it strictly refuses while the current brain is serving
+    (`alive` seen: logs and points at `g3d upgrade --holder`), while an upgrade is running or the
+    namespace is ending, or while a first starting brain has not yet served (`unserved_failures == 0`:
+    refuses so a healthy slow restore is never killed; if that brain is actually wedged, the
+    watchdog ends it and increments `unserved_failures`, after which rescue acts — or with the
+    watchdog off, the log names the brain's pid to kill by hand). Likewise, a brain that served and
+    later wedges is left to the watchdog to abort (after which either the fresh restart heals it or
+    a subsequent unserved failure enables rescue);
+  - when no brain runs (`brain.is_none()`), or when an unserving brain is preceded by at least one
+    unserved failure (`unserved_failures > 0`), the holder kills and reaps that unserving brain
+    first (counting it under `restarts.crash`), runs the existing trial `--check-holder-record`
+    against the binary on disk (`self.exe`, bounded by the existing `--upgrade-deadline`, and
+    validating every `Trees`/`Tree` entry `resume()` parses), and on pass re-execs via `exec_holder`
+    (`handoff: false`, incrementing `daemon.holder.upgrades`) so every shell stays alive and the new
+    brain starts with `last_start.reason: "crash"` (opening `brain_crash` and restoring from the
+    stored crash snapshots);
+  - if the trial check fails or times out, or if `execv` fails after the check passed, rescue aborts
+    loudly, rolls back fds/counters, and keeps every terminal alive;
   - advertisement: `<socket>.lock` stays strictly `<pid>\n` for older clients and scripts. Once its
-    signal handlers are installed, the holder takes a non-blocking exclusive `flock` (short bounded
-    retry, never blocking the holder's single thread if an external process holds `LOCK_SH`; if
-    unavailable it logs and skips advertising) on a sibling file `<socket>.holder` (mode `0600`,
-    always `FD_CLOEXEC` so it is never inherited across `execv` into an older binary, re-stamped on
-    the existing hourly `restamped` pass alongside `.sock` and `.lock`, unlinked on `leave_path`)
-    carrying JSON `{pid, instance, rescue: "USR1", version, upgrades}`. Even if a `SIGUSR1` arrives
-    mid-exec into an older binary, `SIGUSR1` stays blocked across `execv` and an older binary only
-    unblocks its own three signals. `g3d upgrade --holder --rescue` probes up to 10 s for a serving
-    brain, verifies that both `.lock` and `.holder` are exclusively locked by a live process with
-    matching pid and `rescue: "USR1"` before sending `SIGUSR1` (accepted residual TOCTOU: the tiny
-    window between the check and `kill(2)`), so it never signals an older holder (whose default
-    action for `SIGUSR1` would kill every shell). Plain `g3d upgrade --holder` waits up to 15 s for
-    `WELCOME` and names `--rescue` on `brain_failed` or timeout when the holder advertises it.
+    signal handlers are installed and unblocked, the holder takes a non-blocking exclusive `flock`
+    (a bounded startup retry of 5 attempts × 10 ms = 40 ms max, no periodic timer, never blocking
+    the holder's single thread if an external process holds `LOCK_SH`; if unavailable it logs and
+    skips advertising) on a sibling file `<socket>.holder` (mode `0600`, always `FD_CLOEXEC` so it
+    is never inherited across `execv` into an older binary, re-stamped on the existing hourly
+    `restamped` pass alongside `.sock` and `.lock`, unlinked on `leave_path`) carrying JSON `{pid,
+    instance, rescue: "USR1", version, upgrades}`. Even if a `SIGUSR1` arrives mid-exec into an
+    older binary, `SIGUSR1` stays blocked across `execv` and an older binary only unblocks its own
+    three signals;
+  - client safety: `g3d upgrade --holder --rescue` probes up to 10 s on a verified socket directory
+    and peer UID, proceeding to signal **only** on `ERROR brain_failed` from a verified peer or a
+    `WELCOME` timeout on a verified socket (dying immediately on unsafe directory permissions,
+    symlinked parents, peer UID mismatches, or protocol errors). `check_holder_rescue` also runs
+    `check_socket_parent` itself and verifies both `.lock` and `.holder` are exclusively locked
+    with matching pid and `rescue: "USR1"` so an older holder (where `SIGUSR1` defaults to
+    terminate) is never signaled. On Linux, `signal_holder_rescue` opens a `pidfd_open(2)` handle
+    on the advertised pid, re-verifies the directory and both locks while the pidfd pins that
+    process identity, and delivers `SIGUSR1` via `pidfd_send_signal(2)`, closing the check-to-kill
+    PID-reuse window completely (on macOS, which lacks pidfd, the tiny check-to-kill window before
+    `kill(2)` is accepted). Plain `g3d upgrade --holder` waits up to 15 s for `WELCOME` and names
+    `--rescue` on `brain_failed` or timeout when the holder advertises it.
 
 **Gates:** `tests/trees.rs` (cgroup mode under the user manager, read-only otherwise: a close ends
 a tree whose program and children ignore `SIGHUP` and `SIGTERM`, one of them `setsid`'d away, with

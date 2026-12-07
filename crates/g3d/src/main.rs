@@ -17,7 +17,7 @@
 
 use clap::{Parser, Subcommand};
 use g3d::client::{Client, ClientError, Probe};
-use g3d::start::{self, Target};
+use g3d::start::{self, Reconnect, Target};
 use g3d_wire::frame::{self, ty};
 use g3d_wire::*;
 use rustix::termios::{self, OptionalActions, Termios};
@@ -96,6 +96,9 @@ enum Cmd {
         detach_key: String,
     },
     /// Watch a terminal without typing into it.
+    #[command(
+        after_help = "Exit codes:\n  0  stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments"
+    )]
     Watch {
         id: String,
         #[arg(long, default_value = "^\\", env = "G3D_DETACH_KEY")]
@@ -618,8 +621,11 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                         leave(&format!("g3d: {why}"), 0);
                     }
                     let planned = why.code() == Some(code::RESTART);
-                    c = start::reconnect(&target, "g3d", planned, instance.as_deref(), window)
-                        .unwrap_or_else(|gone| leave(&format!("g3d: {why}; {gone}"), 1));
+                    c = match start::reconnect(&target, "g3d", planned, instance.as_deref(), window) {
+                        Reconnect::Connected(c) => *c,
+                        Reconnect::Exiting(e) => leave(&format!("g3d: {e}"), 0),
+                        Reconnect::Failed(gone) => leave(&format!("g3d: {why}; {gone}"), 1),
+                    };
                     instance = c.welcome.instance.clone();
                     match subscribe(&mut c, &name, role) {
                         Ok(s) => {
@@ -949,8 +955,16 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
     }
     let mut instance = c.welcome.instance.clone();
     loop {
-        let _: StatusFollowReply =
-            c.request(Op::StatusFollow(StatusFollow { interval_ms: interval })).unwrap_or_else(|e| die(e));
+        match c.request::<StatusFollowReply>(Op::StatusFollow(StatusFollow { interval_ms: interval })) {
+            Ok(_) => {}
+            Err(e) if e.code() == Some(code::EXITING) => {
+                if !json {
+                    eprintln!("g3d: {e}");
+                }
+                return;
+            }
+            Err(e) => die(e),
+        }
         let why = loop {
             match c.next_frame() {
                 Ok(f) if f.ty == ty::EVENT && f.stream == 0 => {
@@ -979,7 +993,16 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
         if !json {
             eprintln!("g3d: {why}; reconnecting");
         }
-        c = start::reconnect(target, "g3d", planned, instance.as_deref(), window).unwrap_or_else(|gone| die(gone));
+        c = match start::reconnect(target, "g3d", planned, instance.as_deref(), window) {
+            Reconnect::Connected(c) => *c,
+            Reconnect::Exiting(e) => {
+                if !json {
+                    eprintln!("g3d: {e}");
+                }
+                return;
+            }
+            Reconnect::Failed(gone) => die(gone),
+        };
         instance = c.welcome.instance.clone();
     }
 }

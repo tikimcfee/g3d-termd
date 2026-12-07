@@ -325,18 +325,24 @@ pub fn connect_or_start(target: &Target, name: &str, termd: Option<&Path>) -> Re
 /// restart": 30 s covers a crash restart and the first crash-loop retries).
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 
+/// Outcome of [`reconnect`]: a fresh connection to the same namespace, an intentional namespace
+/// exit (`ERROR exiting`), or an error ending the ride.
+pub enum Reconnect {
+    /// Connected to a brain of the same namespace.
+    Connected(Box<Client>),
+    /// The namespace answered `ERROR exiting`: it is leaving on purpose and nothing will listen.
+    Exiting(g3d_wire::WireError),
+    /// Could not reconnect (nothing listening, different namespace instance, or `window` expired).
+    Failed(String),
+}
+
 /// Reconnects after a connection to the brain ended, by the one rule every client follows
 /// (PROTOCOL.md "Restarts"): after `ERROR restart` (`planned`) at once, with up to 100 ms of
 /// jitter; after a dropped connection with backoff, 100 ms doubling to 2 s; for up to `window`.
-/// Nothing listening means the namespace is gone; a different `instance` is a new namespace.
-/// Both end the ride (`Err`, a sentence for a person). The caller re-subscribes by id.
-pub fn reconnect(
-    target: &Target,
-    name: &str,
-    planned: bool,
-    instance: Option<&str>,
-    window: Duration,
-) -> Result<Client, String> {
+/// `ERROR exiting` means the namespace is leaving on purpose ([`Reconnect::Exiting`]); nothing
+/// listening or a different `instance` ends the ride ([`Reconnect::Failed`], a sentence for a
+/// person). On [`Reconnect::Connected`], the caller re-subscribes by id.
+pub fn reconnect(target: &Target, name: &str, planned: bool, instance: Option<&str>, window: Duration) -> Reconnect {
     let until = Instant::now() + window;
     let jitter = Duration::from_nanos(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64)
@@ -347,16 +353,18 @@ pub fn reconnect(
         std::thread::sleep(wait);
         match connect(target, name) {
             Ok(c) if instance.is_some() && c.welcome.instance.as_deref() != instance => {
-                return Err("a different namespace answers: the terminals this followed are gone".into());
+                return Reconnect::Failed("a different namespace answers: the terminals this followed are gone".into());
             }
-            Ok(c) => return Ok(c),
+            Ok(c) => return Reconnect::Connected(Box::new(c)),
+            Err(ClientError::Wire(e)) if e.code == g3d_wire::code::EXITING => {
+                return Reconnect::Exiting(e);
+            }
             Err(e) if not_running(&e) => {
-                return Err("nothing listens any more: the namespace and its terminals are gone".into());
+                return Reconnect::Failed("nothing listens any more: the namespace and its terminals are gone".into());
             }
-            Err(e) if e.code() == Some(g3d_wire::code::EXITING) => {
-                return Err(e.to_string());
+            Err(e) if Instant::now() >= until => {
+                return Reconnect::Failed(format!("no termd engine answered for {window:?}: {e}"));
             }
-            Err(e) if Instant::now() >= until => return Err(format!("no termd engine answered for {window:?}: {e}")),
             Err(_) => {}
         }
         wait = (wait * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));

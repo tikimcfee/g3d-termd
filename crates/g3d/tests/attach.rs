@@ -1062,8 +1062,11 @@ fn attach_exits_on_exiting_without_reconnecting() {
     );
     assert!(out.contains("exiting") && out.contains("(stop)"), "expected exiting notice, got: {out:?}");
 
-    // 2. Real scratch daemon receiving `stop`: `g3d attach` exits 0 promptly without waiting out
-    //    its reconnect window.
+    // 2. Regression check against a real scratch daemon receiving `stop`: a live terminal's
+    //    `exit` and `closed` events are queued ahead of `ERROR exiting` (server.rs:162), so
+    //    `g3d attach` leaves via `Event::Closed` with exit 0 promptly without waiting out its
+    //    reconnect window. The direct `ERROR exiting` path is proven by (1) above, and the
+    //    redial `ERROR exiting` path by `reconnect_exiting_ends_attach_watch_and_status_cleanly`.
     let d = Daemon::start();
     let mut c = Client::connect(&d.socket, "test").unwrap();
     let _: CreateReply = c
@@ -1083,6 +1086,217 @@ fn attach_exits_on_exiting_without_reconnecting() {
     let st = o.wait_exit_event(5);
     assert_eq!(st.code(), Some(0), "g3d attach must exit 0 when scratch daemon stops; got {st:?}");
     assert_eq!(c.next_frame().unwrap_err().code(), Some(code::EXITING));
+}
+
+/// When a connection drops and the namespace answers `ERROR exiting` during `start::reconnect`,
+/// `g3d attach`, `g3d watch`, and `g3d status --follow` all exit `0` with one exiting message
+/// (not exit 1 or a doubled error) and do not redial again. No sleeps.
+#[test]
+fn reconnect_exiting_ends_attach_watch_and_status_cleanly() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    fn read_one_frame(s: &mut UnixStream) -> Frame {
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(f) = dec.next_frame().unwrap() {
+                return f;
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "client closed before expected frame");
+            dec.feed(&buf[..n]);
+        }
+    }
+
+    fn mock_welcome(ns: &str) -> Welcome {
+        Welcome {
+            proto: PROTO,
+            daemon: "g3d-termd/test".into(),
+            engine: "mock".into(),
+            ns: Some(ns.into()),
+            pid: Some(std::process::id()),
+            features: DAEMON_FEATURES.map(String::from).to_vec(),
+            max_frame: frame::DEFAULT_MAX_FRAME as u64,
+            instance: Some("inst-redial-exit".into()),
+            generation: Some(1),
+            holder: None,
+        }
+    }
+
+    // 1. `g3d attach` and `g3d watch`: conn #1 drops after REPAINT, conn #2 answers HELLO with
+    //    `ERROR exiting`. Both must exit 0, print one exiting message (no doubled drop error),
+    //    and make zero further reconnect attempts.
+    for (tag, args) in [("attach", &["attach", "t"][..]), ("watch", &["watch", "t"][..])] {
+        let dir = mkdtemp("g3d-rdex");
+        let sock = dir.join("termd-rdex.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let (drop_tx, drop_rx) = mpsc::channel::<()>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let redials = Arc::new(AtomicUsize::new(0));
+        let extra_dials = Arc::new(AtomicUsize::new(0));
+        let stopping_srv = stopping.clone();
+        let redials_srv = redials.clone();
+        let extra_srv = extra_dials.clone();
+
+        let server = std::thread::spawn(move || {
+            // Connection #1: HELLO -> WELCOME, subscribe -> REPLY + REPAINT, then bare EOF drop.
+            let (mut s, _) = ln.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let mut next = |s: &mut UnixStream| -> Frame {
+                loop {
+                    if let Some(f) = dec.next_frame().unwrap() {
+                        return f;
+                    }
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "client closed before expected frame");
+                    dec.feed(&buf[..n]);
+                }
+            };
+            assert_eq!(next(&mut s).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("redial-test"))).unwrap();
+            let req_frame = next(&mut s);
+            assert_eq!(req_frame.ty, ty::REQUEST);
+            let req: Request = serde_json::from_slice(&req_frame.payload).unwrap();
+            let sub_reply = SubscribeReply { handle: 1, role: Role::Attach, seq: 5, cols: 80, rows: 24 };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply }))
+                .unwrap();
+            let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
+            s.write_all(&frame::encode_repaint(1, head, b"READY")).unwrap();
+            if drop_rx.recv().is_err() {
+                return;
+            }
+            drop(s);
+
+            // Connection #2: redial -> answer HELLO with `ERROR exiting`.
+            let Ok((mut s2, _)) = ln.accept() else { return };
+            if stopping_srv.load(Ordering::SeqCst) {
+                return;
+            }
+            redials_srv.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(read_one_frame(&mut s2).ty, ty::HELLO);
+            let err = WireError::new(
+                code::EXITING,
+                "the namespace is leaving (stop): its terminals are ended and nothing will listen here",
+            );
+            s2.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+            drop(s2);
+
+            // Any 3rd connection before teardown is an unwanted extra reconnect attempt.
+            for conn in ln.incoming() {
+                let Ok(_conn) = conn else { break };
+                if stopping_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                extra_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut full_args = vec!["--reconnect-window", "30"];
+        full_args.extend_from_slice(args);
+        let mut o = Outer::spawn_with(&sock, &full_args, 80, 24, |cmd, _| scrub_attach_env(cmd));
+        o.expect_poll(b"READY", 5);
+        drop_tx.send(()).unwrap();
+        let st = o.wait_exit_event(5);
+
+        stopping.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let out = String::from_utf8_lossy(&o.seen);
+        assert_eq!(st.code(), Some(0), "g3d {tag} must exit 0 when redial answers ERROR exiting; got {st:?}, {out:?}");
+        assert_eq!(redials.load(Ordering::SeqCst), 1, "g3d {tag} should redial once after bare EOF");
+        assert_eq!(extra_dials.load(Ordering::SeqCst), 0, "g3d {tag} must not redial again after ERROR exiting");
+        assert!(out.contains("g3d: exiting:") && out.contains("(stop)"), "g3d {tag} missing exiting notice: {out:?}");
+        assert!(
+            !out.contains("daemon closed the connection"),
+            "g3d {tag} printed doubled drop+exiting message: {out:?}"
+        );
+    }
+
+    // 2. `g3d status --follow`: conn #1 drops right after StatusFollowReply, conn #2 answers
+    //    HELLO with `ERROR exiting` -> exits 0 with a clean exiting notice and no 3rd dial.
+    let dir = mkdtemp("g3d-stex");
+    let sock = dir.join("termd-stex.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let redials = Arc::new(AtomicUsize::new(0));
+    let extra_dials = Arc::new(AtomicUsize::new(0));
+    let stopping_srv = stopping.clone();
+    let redials_srv = redials.clone();
+    let extra_srv = extra_dials.clone();
+
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = ln.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut next = |s: &mut UnixStream| -> Frame {
+            loop {
+                if let Some(f) = dec.next_frame().unwrap() {
+                    return f;
+                }
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "client closed before expected frame");
+                dec.feed(&buf[..n]);
+            }
+        };
+        assert_eq!(next(&mut s).ty, ty::HELLO);
+        s.write_all(&frame::encode_json(ty::WELCOME, 0, &mock_welcome("status-exit"))).unwrap();
+        let req_frame = next(&mut s);
+        assert_eq!(req_frame.ty, ty::REQUEST);
+        let req: Request = serde_json::from_slice(&req_frame.payload).unwrap();
+        let body = StatusFollowReply { interval_ms: 250 };
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &body })).unwrap();
+        drop(s);
+
+        let Ok((mut s2, _)) = ln.accept() else { return };
+        if stopping_srv.load(Ordering::SeqCst) {
+            return;
+        }
+        redials_srv.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(read_one_frame(&mut s2).ty, ty::HELLO);
+        let err = WireError::new(
+            code::EXITING,
+            "the namespace is leaving (sigterm): its terminals are ended and nothing will listen here",
+        );
+        s2.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        drop(s2);
+
+        for conn in ln.incoming() {
+            let Ok(_conn) = conn else { break };
+            if stopping_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            extra_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    let out = cmd
+        .arg("--socket")
+        .arg(&sock)
+        .args(["--reconnect-window", "30", "status", "--follow"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    stopping.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "g3d status --follow must exit 0 on redial ERROR exiting; stderr: {err:?}");
+    assert_eq!(redials.load(Ordering::SeqCst), 1, "g3d status --follow should redial once");
+    assert_eq!(extra_dials.load(Ordering::SeqCst), 0, "g3d status --follow must not redial again after ERROR exiting");
+    assert!(err.contains("g3d: exiting:") && err.contains("(sigterm)"), "expected exiting notice, stderr: {err:?}");
 }
 
 /// Ownership demotion (`attach --take` when another client takes ownership) exits with a distinct

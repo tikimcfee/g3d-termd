@@ -1162,7 +1162,10 @@ repaint:
    and soft-resets (`CSI ! p`, which resets modes, styles and margins but not colours or
    scrollback), and puts back what a soft reset leaves alone: autowrap on (`CSI ? 7 h`),
    mouse reporting, focus events and bracketed paste off, Kitty keyboard flags 0
-   (`CSI = 0 ; 1 u`),
+   (`CSI = 0 ; 1 u`). In VT100-compatible emulators `CAN` cancels an open `CSI`, `OSC` or
+   `DCS` without dispatching it and the `ST` is a no-op; an emulator that ignores `CAN`
+   inside an `OSC` or `DCS` string still leaves the string at `ST`, though it may dispatch
+   the truncated string first,
 2. homes the cursor and clears the screen (`CSI H`, `CSI 2 J`),
 3. with `history_rows` > 0, first prints that many scrollback rows (styled text) so
    they scroll into the client's own scrollback, then clears again,

@@ -739,7 +739,8 @@ update to vt-1.0.1" commit), built with Zig 0.17.0 and Rust 1.98.1.
   - its "smallest view wins" size rule;
   - a single current-thread runtime for every terminal (a flood in one would stall the rest; the prototype's load was 14 terminals flooding at once).
 - **zmx** (Zig, one daemon per session, libghostty). Taken:
-  - leave synchronized output (2026) out of a repaint;
+  - keep synchronized output (2026) off in a repaint (termd also clears it in the preamble
+    with `CSI ? 2026 l`, so a viewer cut inside a sync frame recovers);
   - restore colour overrides, not the whole palette;
   - print scrollback before clearing and repainting the screen, so it lands in the viewer's own scrollback (`history_rows`);
   - a capture verb with a row count;
@@ -2206,8 +2207,9 @@ for a viewer that can't draw (`cells`, not built).
   queries"). The filter lives in `g3d-wire` so every Rust client gets the same one:
   DA1/2/3, DSR/CPR, DECRQM, XTVERSION, the Kitty keyboard query, OSC 4/10/11/12 `?`
   queries, DECRQSS and XTGETTCAP;
-- detach on `Ctrl-\ Ctrl-\` (configurable): restore the tty, leave the alternate screen,
-  soft-reset, clear;
+- detach on `Ctrl-\ Ctrl-\` (configurable): abort any unfinished escape sequence (`CAN`, `ST`),
+  end synchronized output (`CSI ? 2026 l`), leave the alternate screen, soft-reset, clear, and
+  restore the tty;
 - by default (`attach`), the terminal keeps its size (its owner's). If the local tty is smaller
   than the terminal, `g3d` says so on stderr before attaching and suggests `--take`. Raw bytes
   can't be clipped, so a smaller window shows broken wrapping. `--take` makes this tty
@@ -2218,13 +2220,15 @@ for a viewer that can't draw (`cells`, not built).
   as `g3d status --follow` does: on `ERROR restart` or a dropped
   connection, reconnect (`start::reconnect` in the `g3d` crate, the one implementation), check the
   instance, `subscribe` again by id with the same role (`--take` takes the size again), and let the
-  `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` the namespace is leaving
-  on purpose, so `attach` exits `0` at once without entering reconnect. It also exits `0` on clean
-  detach (`Ctrl-\ Ctrl-\`, EOF, `watch` `Ctrl-C`) and when the terminal ends (`closed`, or
-  `no_terminal` after a restart, `[<id> exited]`); it exits `3` when `--take` is demoted because
-  another client took ownership (`[another client took <id>; attach again]`), `2` on invalid
-  command-line arguments (clap), and `1` on connection, daemon, or I/O errors (including when no
-  engine answers within `--reconnect-window`, 30 s, `G3D_RECONNECT_WINDOW`);
+  `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` (on the live connection
+  or during reconnect), the namespace is leaving on purpose, so `attach` and `watch` exit `0` at
+  once with one exiting message and no further reconnect (`g3d status --follow` does the same).
+  They also exit `0` on clean detach (`Ctrl-\ Ctrl-\`, EOF, `watch` `Ctrl-C`) and when the
+  terminal ends (`closed`, or `no_terminal` after a restart, `[<id> exited]`); `attach --take`
+  exits `3` when demoted because another client took ownership (`[another client took <id>; attach
+  again]`), `2` on invalid command-line arguments (clap), and `1` on connection, daemon, or I/O
+  errors (including when no engine answers within `--reconnect-window`, 30 s,
+  `G3D_RECONNECT_WINDOW`);
 - `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
   the ops;
 - `g3d send <id> [text]` types bytes as given (stdin when no text: tmux's `send-keys -l`),

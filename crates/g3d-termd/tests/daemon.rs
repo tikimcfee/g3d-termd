@@ -310,6 +310,11 @@ fn repaint_preamble_recovers_from_mid_csi_osc_dcs_and_sync_2026() {
     );
 
     let truth = viewer(60, 12, &truth_seen.bytes);
+    // On the old preamble (which started with ESC `[?1049l` and DECSTR), `mid-osc-fg`,
+    // `mid-osc-pwd`, `open-sync-2026`, and `open-sync-2026-and-mid-csi` fail on their own (the
+    // old leading ESC dispatches the truncated OSC, and DECSTR leaves mode 2026 on). `mid-csi`
+    // and `mid-dcs` also recover under libghostty-vt's anywhere-ESC transition and are included
+    // here alongside the prefix assertion above to verify recovery under CAN + ST end to end.
     let broken_streams: &[(&str, &[u8])] = &[
         ("mid-csi", b"STALE-CSI\x1b[?1049h\x1b[38;2;255;0"),
         ("mid-osc-fg", b"STALE-OSC\x1b]10;#ff0000"),

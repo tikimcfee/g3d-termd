@@ -149,8 +149,10 @@ temporary directory.
   `g3d send`/`key`/`paste` against a private daemon, and 64 MiB through `g3d paste` into
   `cat > file` byte for byte, bracketed and not (`crates/g3d/tests/input.rs`);
   and `g3d attach`/`watch`/`--take` driven through a real PTY (repaint, typing, no query reaching
-  the outer terminal, detach; `ERROR exiting` and `stop` ending cleanly without reconnecting;
-  ownership demotion exiting 3 vs clean detach 0; both riding an upgrade, a holder's upgrade and a brain crash; `g3d
+  the outer terminal, detach; `ERROR exiting` on a live connection and on redial after a drop
+  ending `attach`, `watch` and `status --follow` cleanly with exit 0 and no reconnect loop, plus a
+  real-daemon `stop` ending `attach` via `closed`; ownership demotion exiting 3 vs clean detach 0;
+  both riding an upgrade, a holder's upgrade and a brain crash; `g3d
   upgrade --holder` failing at once, saying so, when the namespace ends in its commit), `g3d new` sending its
   environment as the base (a stale `DISPLAY` and `FOO` arrive, `REX_SESSION` doesn't; `-e`;
   `--clean` taking the session's fresh `DISPLAY`; `-e NAME` with a non-UTF-8 value refused; a

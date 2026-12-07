@@ -1106,12 +1106,13 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
         }
         Op::Sync(sy) => {
             if let Some(t) = subscribed(srv, c, req, sy.handle).cloned() {
-                // Wait for this connection's own in-flight paste chunk (if any) before posting
-                // Sync, so Sync never overtakes a stalled chunk's reply.
-                if let Some(prev) = c.pasting.remove(&sy.handle) {
-                    let _ = prev.await;
+                // Never await the owner here: a sync queued behind an open streaming paste must
+                // not stall this connection's later requests or its socket EOF detection. The
+                // owner thread queues it behind any in-flight paste chunk or held input from this
+                // connection and writes the reply straight to `c.out`.
+                if t.send(Cmd { conn: c.id, out: c.out.clone(), req, op: TermOp::Sync, done: None }).is_err() {
+                    reply_err(&c.out, req, code::NO_TERMINAL, format!("terminal {} is gone", t.id));
                 }
-                to_owner(c, &t, req, TermOp::Sync).await;
             }
         }
         Op::Resize(rz) => {

@@ -2199,19 +2199,24 @@ Protocol **1.9** builds on this rule with zero timers:
 - **`if_vacant`** (`take_if_vacant`): `subscribe` (as `own`) and `take` check ownership before
   resizing and refuse with `owned` (`error.owner`) without touching the PTY size.
 - **Timerless transient leases** (`transient_take`): `transient: true` records `pre_lease_size`
-  and `prior_owner` (inherited across chained transient takes) and returns a generation-scoped
-  hex `lease` token. `release` restores `pre_lease_size` and reinstates `prior_owner` (with its
+  and `prior_owner` (inherited across chained transient takes; cleared if that subscription ends so
+  a later `attach` on the same connection is never reinstated) and returns a generation-scoped hex
+  `lease` token. `release` restores `pre_lease_size` and reinstates `prior_owner` (with its
   original `want_flow`) in place; `unsubscribe` and connection EOF (`SIGKILL` / drop) restore
   immediately (0 ms) and leave an inert `last_lease` recall record for the same `generation`
   (invalidated by any explicit `take`, `subscribe` as `own`, `resize`, `release`, terminal close,
   or brain `upgrade`, where the cut restores `pre_lease_size` before encoding the unchanged
-  `G3DBLOB1` handoff blob).
+  `G3DBLOB1` handoff blob). Promoting or reinstating a blocking owner (`make_owner` /
+  `reinstate_owner`) calls `maybe_pause()` immediately so an outbound queue already past
+  `block_high` pauses PTY reads at once.
 - **`release`**: demotes any owner in place to `attach` (`lossy`), keeping the size for a durable
   owner unless `restore` is given.
 - **`viewport`**: advisory per-subscriber `(cols, rows)` surfaced in `status`; never resizes.
 - **`sync`**: an input-ordered barrier (`{handle}` → `{ok, seq}`) working on `mode: "none"` too,
-  waiting behind this connection's in-flight `paste` chunk and queued in `p.held` behind any
-  earlier input held by another writer's open streaming `paste`.
+  posted directly to the owner thread without blocking the connection's read loop (nor EOF
+  detection), queued behind this connection's stalled `paste` chunk or held input in `p.held`
+  (including the paster's own held input while its paste is open), and answering once that earlier
+  input is queued to the terminal in order (or after its `EVENT` `error`).
 
 Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that
 can't draw (`cells`, not built).

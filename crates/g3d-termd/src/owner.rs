@@ -52,6 +52,9 @@ const QUEUED: libc::c_ulong = libc::FIONREAD as libc::c_ulong;
 const QUEUED: libc::c_ulong = libc::TIOCOUTQ as libc::c_ulong;
 const CONTINUATION_MAX: usize = 64 * 1024;
 const COMPRESS_IDLE: Duration = Duration::from_secs(30);
+/// Maximum number of `sync` requests one connection may have queued behind an open streaming paste
+/// on a single terminal (bounds memory when a client pipelines `sync`s while another writer pastes).
+const MAX_PENDING_SYNCS_PER_CONN: usize = 64;
 /// An `INPUT` of exactly these bytes panics the owner thread, in a build with the `test-hooks`
 /// feature (only the tests turn it on) run with `G3D_TERMD_TEST_HOOKS=1`. It exists for the
 /// panic-boundary test.
@@ -800,7 +803,6 @@ struct PendingSync {
     conn: ConnId,
     out: Arc<ConnOut>,
     req: u64,
-    done: Option<oneshot::Sender<bool>>,
 }
 
 impl Pasting {
@@ -821,6 +823,12 @@ impl Pasting {
     fn has_held_for(&self, conn: ConnId) -> bool {
         self.held.iter().any(|it| matches!(it, HeldItem::Bytes { conn: c, .. } if *c == conn))
     }
+
+    fn pending_syncs_for(&self, conn: ConnId) -> usize {
+        let in_waiting = self.waiting.as_ref().map_or(0, |w| w.syncs.iter().filter(|s| s.conn == conn).count());
+        let in_held = self.held.iter().filter(|it| matches!(it, HeldItem::Sync(s) if s.conn == conn)).count();
+        in_waiting + in_held
+    }
 }
 
 struct Waiting {
@@ -829,6 +837,9 @@ struct Waiting {
     out: Arc<ConnOut>,
     req: u64,
     done: Option<oneshot::Sender<bool>>,
+    /// (1.9) `sync`s sent by the paster behind this stalled chunk (when it has no held input ahead
+    /// of them), answered right after this chunk enters the input queue.
+    syncs: Vec<PendingSync>,
 }
 
 /// How often an owner thread samples its terminal's gauges (scrollback rows, memory) for the
@@ -1678,6 +1689,25 @@ impl Owner {
         prior.filter(|&c| c != exclude).and_then(|c| self.sub_index(c)).filter(|&j| self.subs[j].role != Role::Watch)
     }
 
+    /// Clears references to `conn` as a remembered prior or reinstated owner when its subscription
+    /// ends (`unsubscribe` or `Detach`), so re-subscribing later on the same connection as
+    /// `attach` is never mistaken for the original prior-owner subscription.
+    fn clear_prior_owner(&mut self, conn: ConnId) {
+        if let Some(l) = self.lease.as_mut()
+            && l.prior_owner == Some(conn)
+        {
+            l.prior_owner = None;
+        }
+        if let Some(ll) = self.last_lease.as_mut() {
+            if ll.prior_owner == Some(conn) {
+                ll.prior_owner = None;
+            }
+            if ll.reinstated_owner == Some(conn) {
+                ll.reinstated_owner = None;
+            }
+        }
+    }
+
     fn matches_last_lease(&self, tok: Option<&str>) -> bool {
         let generation = self.reg.hold.welcome.generation;
         tok.is_some_and(|t| self.last_lease.as_ref().is_some_and(|ll| ll.token == t && ll.generation == generation))
@@ -1928,8 +1958,8 @@ impl Owner {
                         return false;
                     }
                 };
-                if self.cut && s.role == Role::Own {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; subscribe as own after it");
+                if self.cut && transient {
+                    reply_err(out, req, code::BUSY, "termd is upgrading; transient subscribe after it");
                     return false;
                 }
                 let generation = self.reg.hold.welcome.generation;
@@ -2026,8 +2056,8 @@ impl Owner {
             }
             TermOp::Unsubscribe => match self.sub_index(conn) {
                 Some(i) => {
-                    self.end_paste_of(conn, "its writer unsubscribed");
-                    self.drop_pending_syncs_of(conn);
+                    self.end_paste_of(conn, "its writer unsubscribed", true);
+                    self.clear_prior_owner(conn);
                     self.subs.remove(i);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
@@ -2043,8 +2073,8 @@ impl Owner {
             },
             TermOp::Detach => {
                 if let Some(i) = self.sub_index(conn) {
-                    self.end_paste_of(conn, "its writer's connection closed");
-                    self.drop_pending_syncs_of(conn);
+                    self.end_paste_of(conn, "its writer's connection closed", false);
+                    self.clear_prior_owner(conn);
                     self.subs.remove(i);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
@@ -2076,8 +2106,8 @@ impl Owner {
                         return false;
                     }
                 };
-                if self.cut {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; take after it");
+                if self.cut && transient {
+                    reply_err(out, req, code::BUSY, "termd is upgrading; transient take after it");
                     return false;
                 }
                 let already_owner = self.subs[i].role == Role::Own;
@@ -2227,12 +2257,22 @@ impl Owner {
                     reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
                     return false;
                 }
-                if let Some(p) = self.pasting.as_mut()
-                    && p.conn != conn
-                    && p.has_held_for(conn)
-                {
-                    p.held.push_back(HeldItem::Sync(PendingSync { conn, out: out.clone(), req, done: done.take() }));
-                    return true;
+                if let Some(p) = self.pasting.as_mut() {
+                    let queue_in_held = p.has_held_for(conn);
+                    let queue_in_waiting = !queue_in_held && p.conn == conn && p.waiting.is_some();
+                    if queue_in_held || queue_in_waiting {
+                        if p.pending_syncs_for(conn) >= MAX_PENDING_SYNCS_PER_CONN {
+                            reply_err(out, req, code::BUSY, "too many pending sync requests on this terminal");
+                            return false;
+                        }
+                        let pending = PendingSync { conn, out: out.clone(), req };
+                        if queue_in_held {
+                            p.held.push_back(HeldItem::Sync(pending));
+                        } else {
+                            p.waiting.as_mut().expect("checked").syncs.push(pending);
+                        }
+                        return true;
+                    }
                 }
                 reply_ok(out, req, &SyncReply { seq: self.seq });
                 true
@@ -2525,7 +2565,7 @@ impl Owner {
         match p.stream.chunk(text, last) {
             Ok(bytes) => {
                 self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
-                p.waiting = Some(Waiting { bytes, last, out: out.clone(), req, done: done.take() });
+                p.waiting = Some(Waiting { bytes, last, out: out.clone(), req, done: done.take(), syncs: Vec::new() });
                 self.pump_paste();
                 self.publish_input();
                 true
@@ -2570,10 +2610,13 @@ impl Owner {
         self.input.extend_from_slice(&w.bytes);
         reply_ok(&w.out, w.req, &WrittenReply { written: w.bytes.len() as u64 });
         if w.last {
-            self.release_paste();
+            self.release_paste_with(w.syncs);
         } else {
             p.idle = Some((Instant::now(), status::ms_now()));
             self.flush_input();
+            for s in w.syncs {
+                reply_ok(&s.out, s.req, &SyncReply { seq: self.seq });
+            }
         }
         if let Some(d) = w.done {
             let _ = d.send(true);
@@ -2610,10 +2653,14 @@ impl Owner {
 
     /// The paste is over: what was held behind it follows it, then any held `sync`s answer.
     fn release_paste(&mut self) {
+        self.release_paste_with(Vec::new());
+    }
+
+    fn release_paste_with(&mut self, waiting_syncs: Vec<PendingSync>) {
         let Some(mut p) = self.pasting.take() else { return };
         let close = p.stream.close();
         self.input.extend_from_slice(&close);
-        let mut syncs = Vec::new();
+        let mut syncs = waiting_syncs;
         for item in p.held.drain(..) {
             match item {
                 HeldItem::Bytes { bytes, .. } => self.input.extend_from_slice(&bytes),
@@ -2623,23 +2670,20 @@ impl Owner {
         self.flush_input();
         for s in syncs {
             reply_ok(&s.out, s.req, &SyncReply { seq: self.seq });
-            if let Some(d) = s.done {
-                let _ = d.send(true);
-            }
         }
     }
 
-    /// Fails any `sync` held in `p.held` for a subscriber that is leaving.
-    fn drop_pending_syncs_of(&mut self, conn: ConnId) {
+    /// Removes any pending `sync` in `p.held` for a subscriber that is leaving (`reply`: send
+    /// `not_subscribed` on `unsubscribe`; drop silently on connection `Detach`).
+    fn drop_held_syncs_of(&mut self, conn: ConnId, reply: bool) {
         let Some(p) = self.pasting.as_mut() else { return };
         let mut idx = 0;
         while idx < p.held.len() {
             if matches!(&p.held[idx], HeldItem::Sync(s) if s.conn == conn) {
-                if let Some(HeldItem::Sync(s)) = p.held.remove(idx) {
+                if let Some(HeldItem::Sync(s)) = p.held.remove(idx)
+                    && reply
+                {
                     reply_err(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
-                    if let Some(d) = s.done {
-                        let _ = d.send(false);
-                    }
                 }
             } else {
                 idx += 1;
@@ -2647,19 +2691,28 @@ impl Owner {
         }
     }
 
-    /// The paste's writer is gone (`why`): the paste ends where it is, closed, so the program
-    /// isn't left inside a bracket, and a chunk still waiting is answered.
-    fn end_paste_of(&mut self, conn: ConnId, why: &str) {
+    /// Cleans up a leaving subscriber's paste and pending `sync`s: if `conn` is the active paste's
+    /// writer, fails any waiting chunk first (`BAD_REQUEST`), fails/drops `conn`'s pending syncs,
+    /// closes the paste, and releases held bytes and other writers' pending syncs; otherwise only
+    /// fails/drops `conn`'s held syncs.
+    fn end_paste_of(&mut self, conn: ConnId, why: &str, reply_syncs: bool) {
         self.paste_over.retain(|(c, ..)| *c != conn);
         if !self.pasting.as_ref().is_some_and(|p| p.conn == conn) {
+            self.drop_held_syncs_of(conn, reply_syncs);
             return;
         }
         if let Some(w) = self.pasting.as_mut().and_then(|p| p.waiting.take()) {
             reply_err(&w.out, w.req, code::BAD_REQUEST, format!("the paste ended: {why}"));
+            if reply_syncs {
+                for s in w.syncs {
+                    reply_err(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
+                }
+            }
             if let Some(d) = w.done {
                 let _ = d.send(false);
             }
         }
+        self.drop_held_syncs_of(conn, reply_syncs);
         crate::log(&format!("terminal {}: a paste ended unfinished: {why}", self.tref.id));
         self.release_paste();
         self.flush_input();
@@ -2672,9 +2725,11 @@ impl Owner {
         let Some(p) = self.pasting.as_mut() else { return };
         let why = format!("termd upgraded during the paste into {}; the rest of it is dropped", self.tref.id);
         let mut more = true;
+        let mut waiting_syncs = Vec::new();
         if let Some(w) = p.waiting.take() {
             more = !w.last;
             reply_err(&w.out, w.req, code::BUSY, why.clone());
+            waiting_syncs = w.syncs;
             if let Some(d) = w.done {
                 let _ = d.send(false);
             }
@@ -2683,7 +2738,7 @@ impl Owner {
         if more {
             self.paste_over.push((conn, code::BUSY, why));
         }
-        self.release_paste();
+        self.release_paste_with(waiting_syncs);
     }
 
     /// The subscription `conn` writes through (`attach` or `own`), for an op named `what`.
@@ -2897,6 +2952,9 @@ impl Owner {
                     code::NO_TERMINAL,
                     format!("terminal {} ended during the paste", self.tref.id),
                 );
+                for s in w.syncs {
+                    reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                }
                 if let Some(d) = w.done {
                     let _ = d.send(false);
                 }
@@ -2904,9 +2962,6 @@ impl Owner {
             for item in p.held {
                 if let HeldItem::Sync(s) = item {
                     reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
-                    if let Some(d) = s.done {
-                        let _ = d.send(false);
-                    }
                 }
             }
         }

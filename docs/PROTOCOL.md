@@ -239,11 +239,13 @@ a malformed frame: `ERROR` `bad_frame`, and the connection closes (see
 {"req": 5, "ok": false, "error": {"code": "no_terminal", "message": "no terminal 't9'"}}
 ```
 
-Replies to one connection come back in the order its requests were sent, but for one: (1.5) a
-`paste` chunk is answered when its bytes are in the program's input buffer, which waits for the
-program to read, and replies to later requests may come first (match them by `req`). A reply can
-be preceded or followed by frames it causes (a `subscribe` reply comes before its
-`REPAINT`), and the per-op text says which.
+Replies to one connection come back in the order its requests were sent, with two exceptions:
+(1.5) a `paste` chunk is answered when its bytes are in the program's input buffer, which waits for
+the program to read, and (1.9) a `sync` queued behind an open streaming `paste` waits until that
+paste ends (or its writer's stalled chunk fits). In both cases, later requests on the same
+connection are not blocked and their replies may come first (match them by `req`). A reply can be
+preceded or followed by frames it causes (a `subscribe` reply comes before its `REPAINT`), and the
+per-op text says which.
 
 Error codes, the same for every op:
 
@@ -263,7 +265,7 @@ Error codes, the same for every op:
 | `too_many` | (1.6) `create`: the namespace holds as many terminals as the daemon could take back at its next start (after a crash, at an upgrade) within its open-file limit. `message` has the arithmetic: how many it holds and can hold, what each costs then, and the limit. A terminal that ends makes room for one; a higher limit (the daemon's hard `RLIMIT_NOFILE`) takes a new namespace |
 | `engine_failed` | (1.7) the terminal's engine refused a read the op needed (a `"grid"` `capture`: a cell it could not resolve). Nothing changed: the terminal and its program carry on, and `message` says what was being read. Trying again later may succeed |
 | `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, a `take` or a `subscribe` as `own` that sets one, and (1.9) a `release` that restores one) |
-| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, (1.2) `key` and `paste`, (1.4) `mouse`, and (1.9) `take`, `release` and `subscribe` as `own`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, (1.2) `key` and `paste`, (1.4) `mouse`, and (1.9) transient `take`, transient `subscribe` and `release`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)), or (1.9) too many pending `sync` requests are already queued for this connection on one terminal |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
 | `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
@@ -525,8 +527,9 @@ or a transient lease (`transient: true`), with zero timers:
   resizing while already holding a transient lease keeps its `pre_lease_size`, `prior_owner` and
   `lease` token intact.
 - **Explicit `release`** atomically restores `pre_lease_size` (or an explicit `restore` size),
-  reinstates `prior_owner` as `own` with its original `flow` preference if still subscribed (else
-  vacant), demotes the caller in place to `attach` (`lossy`), and clears `last_lease`.
+  reinstates `prior_owner` as `own` with its original `flow` preference if its subscription is still
+  open (unsubscribing clears it; else vacant), demotes the caller in place to `attach` (`lossy`),
+  and clears `last_lease`.
 - **`unsubscribe` or connection EOF (`SIGKILL` / drop)** restores `pre_lease_size` and reinstates
   `prior_owner` immediately (0 ms), and saves an inert, non-owning `last_lease` record
   `{lease, pre_lease_size, prior_owner, generation}`. If restoring `pre_lease_size` fails
@@ -593,14 +596,21 @@ when absent). Works on any subscription, including `mode: "none"` and `watch`.
 {"req": 24, "ok": true, "seq": 18211}
 ```
 
-`sync` is ordered strictly behind all earlier `INPUT`, `key`, `paste` and `mouse` operations from
-this connection on `handle`:
+`sync` answers once every earlier `INPUT`, `key`, `paste` and `mouse` operation from this
+connection on `handle` has been queued to the terminal's input queue in order (not waiting for the
+program to read it from the PTY), or after its `EVENT` `error`:
 
 - any `error` event produced by an earlier `INPUT` arrives before `sync`'s `REPLY`;
-- an in-flight streaming `paste` chunk from this connection finishes before `sync` runs;
-- when earlier input from this connection is held behind another writer's open streaming `paste`,
-  `sync` queues behind that held input and answers only after the paste ends and the held input is
-  flushed to the PTY.
+- an earlier stalled streaming `paste` chunk from this connection enters the input queue (and its
+  `REPLY` goes out) before `sync` answers;
+- when earlier input from this connection (including the paster's own `INPUT`, `key` or `mouse`
+  sent while its paste is open) is held behind an open streaming `paste`, `sync` queues behind that
+  held input and answers once the paste ends and the held input is queued to the terminal in order;
+- a held `sync` never blocks the connection's other requests (nor EOF detection): later requests on
+  the same connection continue to be served while `sync` waits, and replies may arrive out of order
+  (match them by `req`). Unsubscribing fails any pending `sync` on that handle with
+  `not_subscribed`; closing the connection drops it. At most 64 pending `sync` requests may wait
+  per connection on one terminal (`busy` beyond that).
 
 `seq` is the terminal's output `seq` at the moment `sync` answers.
 

@@ -3610,3 +3610,504 @@ fn protocol_1_8_client_compatibility() {
     });
     assert_eq!(term_size(&mut modern, "t"), (48, 28));
 }
+
+/// (1.9) A `sync` held behind another writer's open streaming paste must never block its
+/// connection: a transient lessee dying with a held `sync` still restores size and reinstates
+/// `prior_owner` at once (before the paste ends), other requests on a connection with a held
+/// `sync` are answered while `sync` waits, and `unsubscribe` fails the held `sync` with
+/// `not_subscribed`.
+#[test]
+fn sync_held_does_not_block_eof_restore_or_other_requests() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+        "--paste-timeout-ms",
+        "60000",
+    ]);
+    let mut sf = follow_status(&d);
+
+    // Wall A owns durably at 120x35 (raw mode so we observe Role, Size and echoed output).
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    create(&mut a, "t", &["sh", "-c", "stty raw -echo; printf 'READY\\n'; exec cat"], 120, 35);
+    let _sa: SubscribeReply = a.request(sub_req("t", Mode::Raw, Role::Own, None, Some((120, 35)))).unwrap();
+    let mut a_seen = Seen::default();
+    read_until(&mut a, &mut a_seen, 5, |s| contains(&s.bytes, b"READY"));
+
+    // B takes a transient lease at 48x28.
+    let mut b = Client::connect(&d.socket, "lessee-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut b_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b_req.transient = Some(true);
+    let sb: SubscribeReply = b.request(Op::Subscribe(b_req)).unwrap();
+    assert_eq!((sb.cols, sb.rows, sb.transient), (48, 28, Some(true)));
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Role { role: Role::Attach }))
+            && s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+
+    // W opens a streaming paste (`more: true`) and leaves it open.
+    let mut w = Client::connect(&d.socket, "paster-w").unwrap();
+    w.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sw: SubscribeReply = w.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let out_start = a_seen.output.len();
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "FIRST".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| contains(&s.output[out_start..], b"FIRST"));
+    let seq_after_first = a_seen.next_seq.unwrap();
+
+    // Part A: B sends INPUT (held behind W's open paste), then `sync`, then dies (EOF).
+    let ev_before_eof = a_seen.events.len();
+    b.input(sb.handle, b"B_HELD").unwrap();
+    let _b_sync = b.send_request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "t" && t.input_queued == 6));
+    drop(b);
+
+    // Wall A must immediately regain ownership and 120x35 while W's paste is still open.
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        let recent = &s.events[ev_before_eof..];
+        recent.iter().any(|e| matches!(e, Event::Role { role: Role::Own }))
+            && recent.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!((term.cols, term.rows), (120, 35));
+    assert!(term.paste.is_some(), "W's paste must still be open when B's EOF restores");
+    assert_eq!(term.subscribers.iter().filter(|s| s.role == Role::Own).count(), 1);
+
+    // Part B: connection C with a held `sync` keeps receiving answers to other requests while `sync` waits.
+    let mut c = Client::connect(&d.socket, "client-c").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sc: SubscribeReply = c.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    c.input(sc.handle, b"C_HELD").unwrap();
+    let c_sync_req = c.send_request(Op::Sync(HandleOnly { handle: sc.handle })).unwrap();
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "t" && t.input_queued == 12));
+
+    let _: Empty = c.request(Op::Ping).unwrap();
+    let list: ListReply = c.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "t"));
+    let _: Empty = c.request(Op::Viewport(Viewport { handle: sc.handle, cols: 90, rows: 30 })).unwrap();
+    let c_backlog = c.take_backlog();
+    assert!(
+        !c_backlog.iter().any(|f| {
+            f.ty == ty::REPLY && serde_json::from_slice::<ReplyHead>(&f.payload).is_ok_and(|h| h.req == c_sync_req)
+        }),
+        "held sync must not have answered while W's paste is still open: {c_backlog:?}"
+    );
+    c.stream().set_nonblocking(true).unwrap();
+    let mut peek = [0u8; 1];
+    let early = std::io::Read::read(&mut c.stream(), &mut peek);
+    assert!(
+        matches!(early, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "held sync answered early while W's paste is open: {early:?}"
+    );
+    c.stream().set_nonblocking(false).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Connection D with a held `sync` that calls `unsubscribe`: `sync` fails `not_subscribed`
+    // and `unsubscribe` succeeds immediately while W's paste stays open.
+    let mut d_cli = Client::connect(&d.socket, "client-d").unwrap();
+    d_cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sd: SubscribeReply = d_cli.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    d_cli.input(sd.handle, b"D_HELD").unwrap();
+    let d_sync_req = d_cli.send_request(Op::Sync(HandleOnly { handle: sd.handle })).unwrap();
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "t" && t.input_queued == 18));
+    let _: Empty = d_cli.request(Op::Unsubscribe(HandleOnly { handle: sd.handle })).unwrap();
+    let d_backlog = d_cli.take_backlog();
+    assert!(
+        d_backlog.iter().any(|f| {
+            f.ty == ty::REPLY
+                && serde_json::from_slice::<ReplyErr>(&f.payload)
+                    .is_ok_and(|e| e.req == d_sync_req && !e.ok && e.error.code == code::NOT_SUBSCRIBED)
+        }),
+        "unsubscribing must fail held sync with not_subscribed: {d_backlog:?}"
+    );
+
+    // W finishes the paste: C's held `sync` answers and all held input arrives after the paste in order.
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "END".into(), allow_unsafe: None, more: Some(false) }))
+        .unwrap();
+    let f = c.next_frame().unwrap();
+    assert_eq!(f.ty, ty::REPLY);
+    let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+    assert!(head.ok && head.req == c_sync_req, "{head:?}");
+    let sy: SyncReply = serde_json::from_slice(&f.payload).unwrap();
+    assert!(sy.seq >= seq_after_first, "sync seq {} < {}", sy.seq, seq_after_first);
+
+    read_until(&mut a, &mut a_seen, 5, |s| contains(&s.output[out_start..], b"FIRSTENDB_HELDC_HELDD_HELD"));
+    assert_eq!(&a_seen.output[out_start..], b"FIRSTENDB_HELDC_HELDD_HELD");
+}
+
+/// (1.9) Unsubscribing `prior_owner` clears it from `lease` and `last_lease`: re-subscribing on
+/// the same connection as `attach` is never reinstated to `own` by `release`, EOF, or recall.
+#[test]
+fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+    let mut a = Client::connect(&d.socket, "owner-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut a, "t", &["sleep", "100"], 120, 35);
+
+    // Learn A's conn id once.
+    let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let a_conn = st.terminals.iter().find(|t| t.id == "t").unwrap().subscribers[0].conn;
+
+    // 1. Release path: A owns -> B takes transiently -> A unsubscribes and re-subscribes as attach -> B releases.
+    let mut b = Client::connect(&d.socket, "lessee-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut b_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b_req.transient = Some(true);
+    let sb: SubscribeReply = b.request(Op::Subscribe(b_req)).unwrap();
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    let sa2: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let rel: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 120, 35));
+    let _: Empty = a.request(Op::Ping).unwrap();
+    let a_backlog = a.take_backlog();
+    assert!(
+        !a_backlog.iter().any(|f| {
+            f.ty == ty::EVENT
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Role { role: Role::Own }))
+        }),
+        "A must not receive Role::Own after re-subscribing as attach: {a_backlog:?}"
+    );
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert!(term.subscribers.iter().all(|s| s.role != Role::Own), "terminal must be vacant: {:?}", term.subscribers);
+    assert_eq!(term.subscribers.iter().find(|s| s.conn == a_conn).unwrap().role, Role::Attach);
+    drop(b);
+
+    // 2. EOF path + recall: A owns -> B2 takes transiently -> A unsubscribes & re-subscribes as attach ->
+    // B2 disconnects (EOF) -> vacant at 120x35 -> B3 recalls token & releases -> still vacant.
+    let _: TakeReply = a
+        .request(Op::Take(Take {
+            handle: sa2.handle,
+            cols: Some(120),
+            rows: Some(35),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+        }))
+        .unwrap();
+    let mut b2 = Client::connect(&d.socket, "lessee-b2").unwrap();
+    let mut b2_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b2_req.transient = Some(true);
+    let sb2: SubscribeReply = b2.request(Op::Subscribe(b2_req)).unwrap();
+    let tok1 = sb2.lease.clone().unwrap();
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa2.handle })).unwrap();
+    let sa3: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    drop(b2);
+    let doc = wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "t" && t.cols == 120 && t.rows == 35 && t.subscribers.len() == 1)
+    });
+    let term = doc.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert!(
+        term.subscribers.iter().all(|s| s.role != Role::Own),
+        "EOF must leave terminal vacant: {:?}",
+        term.subscribers
+    );
+
+    let mut b3 = Client::connect(&d.socket, "lessee-b3").unwrap();
+    let mut b3_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b3_req.transient = Some(true);
+    b3_req.if_vacant = Some(true);
+    b3_req.lease = Some(tok1.clone());
+    let sb3: SubscribeReply = b3.request(Op::Subscribe(b3_req)).unwrap();
+    assert_eq!(sb3.lease.as_deref(), Some(tok1.as_str()));
+    let rel3: ReleaseReply = b3.request(Op::Release(Release { handle: sb3.handle, restore: None })).unwrap();
+    assert_eq!((rel3.cols, rel3.rows), (120, 35));
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert!(
+        term.subscribers.iter().all(|s| s.role != Role::Own),
+        "recall release must leave vacant: {:?}",
+        term.subscribers
+    );
+    drop(b3);
+
+    // 3. Post-EOF `last_lease` path: A owns -> B4 takes transiently -> B4 disconnects (A reinstated,
+    // `last_lease.prior_owner == Some(A)`) -> A unsubscribes & re-subscribes as attach ->
+    // B5 recalls token & releases -> terminal must stay vacant (A stays attach).
+    let _: TakeReply = a
+        .request(Op::Take(Take {
+            handle: sa3.handle,
+            cols: Some(120),
+            rows: Some(35),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+        }))
+        .unwrap();
+    let mut b4 = Client::connect(&d.socket, "lessee-b4").unwrap();
+    let mut b4_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b4_req.transient = Some(true);
+    let sb4: SubscribeReply = b4.request(Op::Subscribe(b4_req)).unwrap();
+    let tok2 = sb4.lease.clone().unwrap();
+    drop(b4);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t"
+                && t.cols == 120
+                && t.rows == 35
+                && t.subscribers.iter().any(|s| s.conn == a_conn && s.role == Role::Own)
+        })
+    });
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa3.handle })).unwrap();
+    let _sa4: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+
+    let mut b5 = Client::connect(&d.socket, "lessee-b5").unwrap();
+    let mut b5_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b5_req.transient = Some(true);
+    b5_req.if_vacant = Some(true);
+    b5_req.lease = Some(tok2.clone());
+    let sb5: SubscribeReply = b5.request(Op::Subscribe(b5_req)).unwrap();
+    assert_eq!(sb5.lease.as_deref(), Some(tok2.as_str()));
+    let rel5: ReleaseReply = b5.request(Op::Release(Release { handle: sb5.handle, restore: None })).unwrap();
+    assert_eq!((rel5.cols, rel5.rows), (120, 35));
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert!(
+        term.subscribers.iter().all(|s| s.role != Role::Own),
+        "post-EOF unsubscribe must clear last_lease.prior_owner: {:?}",
+        term.subscribers
+    );
+    assert_eq!(term.subscribers.iter().find(|s| s.conn == a_conn).unwrap().role, Role::Attach);
+}
+
+/// (1.9) The paster's own `sync` sent after its own `INPUT` during an open streaming paste queues
+/// in `p.held` behind that held input without deadlocking the paster's connection, and answers only
+/// after the paste ends and the held input is queued to the terminal in order.
+#[test]
+fn paster_own_sync_waits_for_held_input_without_deadlocking() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+
+    let mut watch = d.client();
+    create(&mut watch, "echo", &["sh", "-c", "stty raw -echo; printf 'READY\\n'; exec cat"], 80, 24);
+    let _sw_raw = subscribe(&mut watch, "echo", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut watch, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut w = d.client();
+    w.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sw: SubscribeReply = w.request(sub_req("echo", Mode::None, Role::Attach, None, None)).unwrap();
+
+    let out_start = seen.output.len();
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "FIRST".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    read_until(&mut watch, &mut seen, 10, |s| contains(&s.output[out_start..], b"FIRST"));
+    let seq_after_first = seen.next_seq.unwrap();
+
+    // Paster sends its own INPUT (held behind its own open paste), then `sync`.
+    w.input(sw.handle, b"OWN_HELD").unwrap();
+    let sync_req = w.send_request(Op::Sync(HandleOnly { handle: sw.handle })).unwrap();
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "echo" && t.input_queued == 8));
+
+    // Paster can still send another paste chunk and Ping while its own `sync` waits.
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "SECOND".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    read_until(&mut watch, &mut seen, 10, |s| contains(&s.output[out_start..], b"FIRSTSECOND"));
+    let seq_after_second = seen.next_seq.unwrap();
+    assert!(seq_after_second > seq_after_first);
+    let _: Empty = w.request(Op::Ping).unwrap();
+
+    // Confirm `sync` did NOT answer early while the paste is still open.
+    let backlog = w.take_backlog();
+    assert!(
+        !backlog.iter().any(|f| {
+            f.ty == ty::REPLY && serde_json::from_slice::<ReplyHead>(&f.payload).is_ok_and(|h| h.req == sync_req)
+        }),
+        "paster's own sync answered while its INPUT was still held behind its open paste: {backlog:?}"
+    );
+    w.stream().set_nonblocking(true).unwrap();
+    let mut peek = [0u8; 1];
+    let early = std::io::Read::read(&mut w.stream(), &mut peek);
+    assert!(
+        matches!(early, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "paster's own sync answered before paste ended: {early:?}"
+    );
+    w.stream().set_nonblocking(false).unwrap();
+    w.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // Close the paste: held input is queued in order, then `sync` answers with seq >= seq_after_second.
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: String::new(), allow_unsafe: None, more: Some(false) }))
+        .unwrap();
+    let f = w.next_frame().unwrap();
+    assert_eq!(f.ty, ty::REPLY);
+    let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+    assert!(head.ok && head.req == sync_req, "{head:?}");
+    let sy: SyncReply = serde_json::from_slice(&f.payload).unwrap();
+    assert!(
+        sy.seq >= seq_after_second,
+        "paster sync seq {} must cover echoed paste up to {}",
+        sy.seq,
+        seq_after_second
+    );
+    read_until(&mut watch, &mut seen, 10, |s| contains(&s.output[out_start..], b"FIRSTSECONDOWN_HELD"));
+    assert_eq!(&seen.output[out_start..], b"FIRSTSECONDOWN_HELD");
+}
+
+/// (1.9) During an upgrade handoff cut (`self.cut == true`), 1.8 durable `subscribe` as `own` and
+/// durable `take` keep succeeding as before, while 1.9-only `transient: true` (`subscribe`/`take`)
+/// and `release` return `busy` (and `resize` continues to return `busy`).
+#[test]
+fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--upgrade-deadline", "30"]);
+
+    // Connect all test clients before the upgrade stops accepting new connections.
+    let mut a = Client::connect(&d.socket, "owner-a").unwrap();
+    let mut b = Client::connect(&d.socket, "lessee-b").unwrap();
+    let mut c = Client::connect(&d.socket, "taker-c").unwrap();
+    let mut d_cli = Client::connect(&d.socket, "sub-d").unwrap();
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    for cli in [&mut a, &mut b, &mut c, &mut d_cli, &mut asker] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    create(&mut a, "t1", &["sleep", "100"], 100, 30);
+    create(&mut a, "t2", &["sleep", "100"], 80, 24);
+    let sa: SubscribeReply = a.request(sub_req("t1", Mode::None, Role::Own, None, Some((100, 30)))).unwrap();
+    let mut b_req = sub_1_9("t1", Mode::None, Role::Own, None, Some((48, 28)));
+    b_req.transient = Some(true);
+    let sb: SubscribeReply = b.request(Op::Subscribe(b_req)).unwrap();
+    let sc: SubscribeReply = c.request(sub_req("t1", Mode::None, Role::Attach, None, None)).unwrap();
+
+    // Two FIFOs synchronize deterministically with the holder's second `--check-holder-record`
+    // invocation (which runs strictly after every terminal has completed `TermOp::Cut`).
+    let entered = d.dir.join("cut-entered.fifo");
+    let release = d.dir.join("cut-release.fifo");
+    let state = d.dir.join("trial-done");
+    for p in [&entered, &release] {
+        assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+    let mut entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&entered).unwrap();
+    let release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
+    struct ReleaseGuard(Option<std::fs::File>);
+    impl ReleaseGuard {
+        fn release(&mut self) {
+            if let Some(mut f) = self.0.take() {
+                let _ = f.write_all(b"go\n");
+            }
+        }
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+    let mut guard = ReleaseGuard(Some(release_fd));
+
+    let wrapper = d.dir.join("cut-gate.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+        state.display(),
+        state.display(),
+        bin(),
+        entered.display(),
+        release.display(),
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Start holder upgrade with the wrapper: trial check runs the real binary, brain cuts every
+    // terminal (`self.cut == true`), then final check signals `entered.fifo` and waits on `release.fifo`.
+    let up: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    assert_eq!(up.generation, 1);
+
+    let mut pfds = [rustix::event::PollFd::new(&entered_fd, rustix::event::PollFlags::IN)];
+    let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "upgrade never reached post-cut final check");
+    let mut mark = [0u8; 4];
+    entered_fd.read_exact(&mut mark).unwrap();
+    assert_eq!(&mark, b"cut\n");
+
+    // `TermOp::Cut` restored t1's pre_lease_size (100x30) and reinstated A.
+    assert_eq!(term_size(&mut a, "t1"), (100, 30));
+
+    // 1.9-only operations (`release`, transient `take`, transient `subscribe`) return `busy` during the cut.
+    assert_eq!(
+        a.request::<ReleaseReply>(Op::Release(Release { handle: sa.handle, restore: None })).unwrap_err().code(),
+        Some(code::BUSY)
+    );
+    assert_eq!(
+        c.request::<TakeReply>(Op::Take(Take {
+            handle: sc.handle,
+            cols: Some(60),
+            rows: Some(20),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BUSY)
+    );
+    let mut d_tr = sub_1_9("t2", Mode::None, Role::Own, None, Some((60, 20)));
+    d_tr.transient = Some(true);
+    assert_eq!(d_cli.request::<SubscribeReply>(Op::Subscribe(d_tr)).unwrap_err().code(), Some(code::BUSY));
+
+    // 1.8 durable `take` and durable `subscribe` as `own` continue to succeed during the cut.
+    let tk: TakeReply = c
+        .request(Op::Take(Take {
+            handle: sc.handle,
+            cols: Some(90),
+            rows: Some(25),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+        }))
+        .unwrap();
+    assert_eq!((tk.role, tk.cols, tk.rows, tk.transient), (Role::Own, Some(90), Some(25), Some(false)));
+    let sd: SubscribeReply = d_cli.request(sub_req("t2", Mode::None, Role::Own, None, Some((70, 20)))).unwrap();
+    assert_eq!((sd.role, sd.cols, sd.rows, sd.transient), (Role::Own, 70, 20, Some(false)));
+
+    // `resize` still returns `busy` during the cut (unchanged 1.8 rule).
+    assert_eq!(
+        c.request::<Empty>(Op::Resize(Resize { handle: sc.handle, cols: 85, rows: 25 })).unwrap_err().code(),
+        Some(code::BUSY)
+    );
+
+    // Abort the final check cleanly and wait for `UpgradeFailed` (`TermOp::Resume`).
+    guard.release();
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut failed = false;
+    while !failed {
+        assert!(Instant::now() < until, "no upgrade_failed after releasing cut gate");
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            failed = true;
+        }
+    }
+
+    // After `Resume`, 1.9 `release` and transient `take` succeed again.
+    let rel: ReleaseReply = c.request(Op::Release(Release { handle: sc.handle, restore: None })).unwrap();
+    assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 90, 25));
+    let tk2: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(50),
+            rows: Some(22),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+        }))
+        .unwrap();
+    assert_eq!((tk2.role, tk2.cols, tk2.rows, tk2.transient), (Role::Own, Some(50), Some(22), Some(true)));
+}

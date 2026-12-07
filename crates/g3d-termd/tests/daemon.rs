@@ -405,6 +405,10 @@ fn resize_event_seq_is_exact() {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -452,13 +456,19 @@ fn take_moves_ownership_and_demotes_the_old_owner() {
             flow: None,
             cols: Some(90),
             rows: Some(20),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     assert_eq!((sa.cols, sa.rows), (90, 20));
     let mut b = d.client();
     let sb = subscribe(&mut b, "t", Role::Attach, None);
     // The taker: its reply, then the size event.
-    let req = b.send_request(Op::Take(Take { handle: sb.handle, cols: Some(70), rows: Some(10) })).unwrap();
+    let req = b
+        .send_request(Op::Take(Take { handle: sb.handle, cols: Some(70), rows: Some(10), ..Default::default() }))
+        .unwrap();
     let mut order = Vec::new();
     while !(order.iter().any(|o| o == "size") && order.iter().any(|o| o == "reply")) {
         let f = b.next_frame().unwrap();
@@ -606,6 +616,10 @@ fn history_rows_land_in_the_viewers_scrollback() {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -693,6 +707,10 @@ fn blocking_owner_sees_every_byte_of_a_flood() {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -862,6 +880,10 @@ fn flood_in_several_terminals_stays_bounded() {
                 flow: None,
                 cols: None,
                 rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
             }))
             .unwrap();
         let mut seen = Seen::default();
@@ -1016,7 +1038,8 @@ fn taking_from_a_wedged_owner_frees_the_terminal() {
 
     let mut b = d.client();
     let sb: SubscribeReply = b.request(sub_req("t", Mode::Raw, Role::Attach, None, None)).unwrap();
-    let r: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+    let r: TakeReply =
+        b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30), ..Default::default() })).unwrap();
     assert_eq!(r.role, Role::Own);
     let mut seen = Seen::default();
     read_until(&mut b, &mut seen, 10, |s| s.output.len() > 4 << 20);
@@ -1402,7 +1425,12 @@ fn a_resize_the_emulator_refuses_is_an_error_and_changes_nothing() {
 
     // `take` with that size: the owner stays the owner.
     let err = b
-        .request::<TakeReply>(Op::Take(Take { handle: sb.handle, cols: Some(REFUSED.0), rows: Some(REFUSED.1) }))
+        .request::<TakeReply>(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(REFUSED.0),
+            rows: Some(REFUSED.1),
+            ..Default::default()
+        }))
         .expect_err("a take whose resize the emulator refused was answered ok");
     assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
     assert_eq!(size(&mut a), still);
@@ -1722,7 +1750,8 @@ fn a_take_with_a_size_from_a_wedged_owner_reads_the_old_sizes_bytes_first() {
 
     let mut b = d.client();
     let sb: SubscribeReply = b.request(sub_req("t", Mode::Raw, Role::Attach, None, None)).unwrap();
-    let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+    let _: TakeReply =
+        b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30), ..Default::default() })).unwrap();
     let mut seen = Seen::default();
     for f in b.take_backlog() {
         seen.take(&f);
@@ -2208,7 +2237,9 @@ fn a_resize_reads_a_bounded_amount_ahead_of_itself() {
         // Events only: the `size` event carries the seq the resize happened at.
         let mut b = d.client();
         let sb: SubscribeReply = b.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
-        let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+        let _: TakeReply = b
+            .request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30), ..Default::default() }))
+            .unwrap();
         let mut seen = Seen::default();
         for f in b.take_backlog() {
             seen.take(&f);

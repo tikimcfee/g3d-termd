@@ -1,4 +1,4 @@
-# The termd wire, version 1.8
+# The termd wire, version 1.9
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -24,8 +24,13 @@ why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
 `no_descriptors`, the `too_many` code). What is marked **(1.7)** is new in 1.7: `capture`'s
 `"grid"` format, the cells as data (the feature `capture_grid`). What is marked **(1.8)** is new
 in 1.8: the set of terminals followed as events (`terminals_follow`, `terminals_unfollow`, the
-`terminal`, `terminals_lagged` and `namespace` events, the feature `terminals_follow`). The daemon
-speaks all of 1.8 and announces `proto` `[1, 8]`.
+`terminal`, `terminals_lagged` and `namespace` events, the feature `terminals_follow`). What is
+marked **(1.9)** is new in 1.9: vacant-only ownership checks (`if_vacant` on `subscribe` and
+`take`, the `owned` code, feature `take_if_vacant`), timerless transient leases (`transient` and
+`lease` on `subscribe` and `take`, feature `transient_take`), releasing ownership in place
+(`release`, feature `release`), advisory subscriber viewports (`viewport`, feature `viewport`), and
+input-ordered barriers (`sync`, feature `sync`). The daemon speaks all of 1.9 and announces
+`proto` `[1, 9]`.
 
 ## At a glance
 
@@ -190,10 +195,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 8], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 9], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "viewport", "sync"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -207,8 +212,8 @@ The daemon replies `WELCOME`:
 - `features`: what this daemon supports beyond the 1.0 core. A client checks a feature
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
-  `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `cells` (packed cells,
-  reserved).
+  `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
+  `release`, `transient_take`, `viewport`, `sync` (1.9), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -257,11 +262,12 @@ Error codes, the same for every op:
 | `spawn_failed` | the program could not be started; `message` says why |
 | `too_many` | (1.6) `create`: the namespace holds as many terminals as the daemon could take back at its next start (after a crash, at an upgrade) within its open-file limit. `message` has the arithmetic: how many it holds and can hold, what each costs then, and the limit. A terminal that ends makes room for one; a higher limit (the daemon's hard `RLIMIT_NOFILE`) takes a new namespace |
 | `engine_failed` | (1.7) the terminal's engine refused a read the op needed (a `"grid"` `capture`: a cell it could not resolve). Nothing changed: the terminal and its program carry on, and `message` says what was being read. Trying again later may succeed |
-| `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
-| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, a `take` or a `subscribe` as `own` that sets one, and (1.9) a `release` that restores one) |
+| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, (1.2) `key` and `paste`, (1.4) `mouse`, and (1.9) `take`, `release` and `subscribe` as `own`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
 | `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
+| `owned` | (1.9, feature `take_if_vacant`) `subscribe` (as `own`) or `take` with `if_vacant: true` while another connection owns the terminal; `error.owner` names the current owner (`{"conn", "client", "transient"}`) and the PTY size is untouched |
 
 ### `create`
 
@@ -432,6 +438,10 @@ and `closed` events. `"signal": "TERM"` or `"KILL"` sends that signal first inst
 | `history_rows` | `0` | scrollback rows to include before the screen in the first repaint |
 | `flow` | `"block"` for `own`, `"lossy"` otherwise | see [Flow control](#flow-control). Only `own` may ask for `"block"` |
 | `cols`, `rows` | none | with `role: "own"`: resize to this as part of taking ownership |
+| `if_vacant` | `false` | (1.9, feature `take_if_vacant`) with `role: "own"`: checked before resizing; refused with `owned` and `error.owner` when another connection owns the terminal (passes for a valid same-generation `lease` recall when only automatic EOF reinstatement happened since) |
+| `transient` | `false` | (1.9, feature `transient_take`) with `role: "own"`: take a timerless transient lease instead of durable ownership (see [`take`](#take)) |
+| `lease` | none | (1.9, feature `transient_take`) with `role: "own"` and `transient: true`: a recall token returned by an earlier transient lease in the same `WELCOME.generation` |
+| `viewport` | none | (1.9, feature `viewport`) initial advisory viewer size `{"cols": C, "rows": R}` (1 to 4096 each), shown in `status`; never resizes the PTY |
 
 Roles:
 
@@ -452,7 +462,8 @@ terminal as one whose owner went away, and take it back.)
 Reply, then frames, in this order:
 
 1. `REPLY` `{"req": 4, "ok": true, "handle": 7, "role": "attach", "seq": 18211, "cols": 80, "rows": 24}`
-   (the size after any `cols`/`rows` you gave).
+   (the size after any `cols`/`rows` you gave). (1.9) When `role` is `"own"`, the reply also carries
+   `transient`, `generation`, and (when `transient` is `true`) `lease`.
 2. With `mode: "raw"`, one `REPAINT` at that `seq`.
 3. The terminal's state as events, so a client learns it without waiting for a change:
    `modes`, then `title` if the program set one, then `pwd` if it reported one.
@@ -468,24 +479,130 @@ One connection holds at most one subscription per terminal. To switch modes,
 ```
 
 No more frames for that handle reach this connection after the reply. Closing the
-connection unsubscribes everything it held.
+connection unsubscribes everything it held. (1.9) If the unsubscribing or closing connection
+held a transient lease, termd immediately restores the pre-lease size, reinstates the prior
+owner if still subscribed, and saves an inert `last_lease` recall record for this generation
+(see [`take`](#take)).
 
 ### `take`
 
 ```json
-{"req": 6, "op": "take", "handle": 7, "cols": 120, "rows": 40}
+{"req": 6, "op": "take", "handle": 7, "cols": 120, "rows": 40, "if_vacant": true, "transient": true}
 ```
 
 Makes this connection's `attach` subscription the owner (a `watch` subscription gets
-`read_only`). `cols`/`rows` are optional and resize in the same step. Reply:
-`{"req": 6, "ok": true, "role": "own"}`.
+`read_only`). `cols`/`rows` are optional and resize in the same step. (1.9) Optional fields:
+
+| field | default | meaning |
+|---|---|---|
+| `if_vacant` | `false` | (1.9, feature `take_if_vacant`) checked **before** resizing: if another connection owns the terminal, refuse with `owned` and `error.owner` (`{"conn", "client", "transient"}`) without touching the PTY size. Passes if this connection already owns the terminal, if ownership is vacant, or if `lease` recalls a matching same-generation `last_lease` when only automatic EOF reinstatement happened since |
+| `transient` | `false` | (1.9, feature `transient_take`) take a timerless transient lease instead of durable ownership. A transient take by the current durable owner is `bad_request` |
+| `lease` | none | (1.9, feature `transient_take`) requires `transient: true`; a recall token from an earlier transient lease in this `WELCOME.generation` |
+
+Reply:
+
+```json
+{"req": 6, "ok": true, "role": "own", "cols": 120, "rows": 40, "transient": true, "generation": 2, "lease": "a1b2c3d4e5f60718293a4b5c6d7e8f90"}
+```
+
+(`lease` is present only when `transient` is `true`; a 1.8 daemon answers `{"req": 6, "ok": true, "role": "own"}`.) Refusal when `if_vacant` is `true` and another connection owns the terminal:
+
+```json
+{"req": 6, "ok": false, "error": {"code": "owned", "message": "terminal \"t1\" is owned by another connection", "owner": {"conn": 12, "client": "example-client/1.0", "transient": false}}}
+```
 
 The new owner's flow becomes the `flow` it asked for when it subscribed, else `"block"`.
 The previous owner, if any, is demoted to `attach` with `flow: "lossy"`, so an owner that
 stopped reading no longer holds the program back once someone takes the terminal.
 
+**Timerless transient leases (1.9).** Every ownership claim is either durable (`transient: false`)
+or a transient lease (`transient: true`), with zero timers:
+
+- **Taking a transient lease** records `pre_lease_size` (the PTY size before the take) and
+  `prior_owner` (the displaced durable owner, if any) and returns a random hex `lease` token scoped
+  to the current `WELCOME.generation`. Displacing an existing transient lease inherits its original
+  `pre_lease_size` and `prior_owner` (chain preservation) with a fresh `lease` token. Re-taking or
+  resizing while already holding a transient lease keeps its `pre_lease_size`, `prior_owner` and
+  `lease` token intact.
+- **Explicit `release`** atomically restores `pre_lease_size` (or an explicit `restore` size),
+  reinstates `prior_owner` as `own` with its original `flow` preference if still subscribed (else
+  vacant), demotes the caller in place to `attach` (`lossy`), and clears `last_lease`.
+- **`unsubscribe` or connection EOF (`SIGKILL` / drop)** restores `pre_lease_size` and reinstates
+  `prior_owner` immediately (0 ms), and saves an inert, non-owning `last_lease` record
+  `{lease, pre_lease_size, prior_owner, generation}`. If restoring `pre_lease_size` fails
+  (`too_large`), termd drops the lease, reinstates at the current size, and records
+  `restore_failed` in the status document's `errors`.
+- **Recall and invalidation:** a same-`generation` `take` or `subscribe` (`role: "own"`) with
+  `transient: true` and `lease` matching `last_lease` re-grants the lease with the original
+  `pre_lease_size`, `prior_owner` and `lease` token, passing `if_vacant: true` even if
+  `prior_owner` was automatically reinstated on EOF. `last_lease` is invalidated immediately by any
+  explicit durable or non-recall `take` / `subscribe` as `own`, any explicit `resize`, any
+  `release`, terminal close, or brain `generation` change. A stale or non-matching `lease` does not
+  recall (`owned` under `if_vacant: true` if owned; otherwise a fresh transient lease).
+- **Brain `upgrade`:** at the upgrade cut (`generation` `G` → `G+1`), termd restores
+  `pre_lease_size` before handing the terminal over and drops all lease state.
+
 Frames: the previous owner gets a `role` event, then a `size` event if the size changed.
 The taker gets its `REPLY`, then the `size` event (every subscriber gets one).
+
+### `release` (1.9)
+
+Feature `release`. Gives up ownership in place, demoting this connection's `own` subscription to
+`attach` (`flow: "lossy"`). Only the owner (`not_owner` otherwise).
+
+```json
+{"req": 22, "op": "release", "handle": 7, "restore": {"cols": 120, "rows": 40}}
+```
+
+```json
+{"req": 22, "ok": true, "role": "attach", "cols": 120, "rows": 40}
+```
+
+- For a **durable** owner: ownership becomes vacant and the PTY size stays put unless `restore`
+  is given (1 to 4096 each).
+- For a **transient** lessee: restores `pre_lease_size` (or `restore` if given) and reinstates
+  `prior_owner` as `own` with its original `flow` preference if still subscribed (else vacant).
+- Clears any inert `last_lease`.
+- If the restore resize fails (`too_large`), nothing changes: the caller keeps ownership (and its
+  lease, if transient) and receives `ok: false` with `too_large`.
+- Frames: the caller gets its `REPLY`, the reinstated `prior_owner` (if any) gets a `role` event
+  (`"own"`), and every subscriber gets a `size` event if the size changed.
+
+### `viewport` (1.9)
+
+Feature `viewport`. Records this subscriber's advisory viewport dimensions `(cols, rows)` (1 to
+4096 each) for the status document (`terminals[].subscribers[].viewport`). Works on any
+subscription (`watch`, `attach` or `own`, `raw` or `none`). Never resizes the PTY.
+
+```json
+{"req": 23, "op": "viewport", "handle": 7, "cols": 80, "rows": 24}
+```
+
+Reply: `{"req": 23, "ok": true}`.
+
+### `sync` (1.9)
+
+Feature `sync`. An input-ordered barrier on a subscribed handle (`no_terminal` or `not_subscribed`
+when absent). Works on any subscription, including `mode: "none"` and `watch`.
+
+```json
+{"req": 24, "op": "sync", "handle": 7}
+```
+
+```json
+{"req": 24, "ok": true, "seq": 18211}
+```
+
+`sync` is ordered strictly behind all earlier `INPUT`, `key`, `paste` and `mouse` operations from
+this connection on `handle`:
+
+- any `error` event produced by an earlier `INPUT` arrives before `sync`'s `REPLY`;
+- an in-flight streaming `paste` chunk from this connection finishes before `sync` runs;
+- when earlier input from this connection is held behind another writer's open streaming `paste`,
+  `sync` queues behind that held input and answers only after the paste ends and the held input is
+  flushed to the PTY.
+
+`seq` is the terminal's output `seq` at the moment `sync` answers.
 
 ### `resize`
 
@@ -503,7 +620,9 @@ screen. Every byte from that `seq` on was produced at the new size: the daemon f
 the program had already written (bytes waiting in the PTY were written at the old size), up to
 256 KiB. A program that writes as fast as it is read has no last old-size byte to wait for: for
 such a one the `seq` is where the resize landed, and bytes it wrote before it noticed the new
-size follow. A resize to the current size does nothing and sends no event.
+size follow. A resize to the current size does nothing and sends no event. (1.9) Under an active
+transient lease, resizing preserves `pre_lease_size` and `prior_owner`; any successful explicit
+`resize` invalidates an inert `last_lease`.
 
 Frames: the `size` event (and that `REPAINT`) reach every subscriber, the owner too, before the
 owner's `REPLY`. When the reply comes, the resize is already in the owner's own stream, at its
@@ -917,7 +1036,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 8],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 9],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -945,7 +1064,8 @@ Unix epoch milliseconds, sizes are bytes):
     "restored": "snapshot", "processes": 3,
     "subscribers": [
       {"conn": 12, "client": "example-client/1.0", "pid": 5011, "role": "own", "mode": "raw",
-       "flow": "block", "queued": 0, "lagging": false, "lags": 0, "view": 0}]}],
+       "flow": "block", "queued": 0, "lagging": false, "lags": 0, "view": 0,
+       "viewport": {"cols": 120, "rows": 40}}]}],
  "errors": [
    {"code": "brain_crash", "message": "brain exited on SIGSEGV; 3 screens restored from snapshots, 512 bytes unseen",
     "first_at": 1794519099900, "at": 1794519099900, "count": 1}]}
@@ -987,7 +1107,7 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 | `saved_seq` | (1.5) the `seq` a crash now would bring it back to: its newest crash-restore save's (a snapshot, every `snapshots.interval_ms` while its `seq` moves; an upgrade's handoff), so a crash now loses `seq − saved_seq`. A change like any other field: a follower hears the save. Absent while a terminal restored from a snapshot or blank waits for its first save. It is what the daemon's holder has confirmed it keeps: a save the holder had no descriptor for doesn't move it (the error `unsaved` says so), and the daemon tries again at the next interval |
 | `processes` | (1.5) how many processes its tree holds now (its program and everything it started); a gauge, like `memory` |
 | `paste` | (1.5) the paste streaming into it now, absent when none is: `conn` (its writer's connection), `since` (its first chunk), `written` (bytes of its text the program has been given), `idle_since` (when termd answered its last chunk and began waiting for the writer's next; absent while a chunk waits for room). An `idle_since` long ago is a writer gone quiet, which the paste timeout ends |
-| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live) |
+| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live), and (1.9) `viewport` (`{"cols", "rows"}`, absent until set by `viewport` or `subscribe.viewport`) |
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
@@ -996,10 +1116,11 @@ and `no_descriptors` with how many connections were refused) plus `lagged` (a lo
 subscriber fell behind and was resynced), `restore` (a terminal that could not come back),
 `upgrade_failed`, `brain_crash`, `brain_watchdog` and `brain_failed` (why this brain started, and
 that no brain ran for a while before it), (1.5) `killed` (a close whose processes outlived
-`SIGHUP` and `SIGTERM`), and (1.6) `unsaved` (a terminal's screen could not be saved for a crash:
-the daemon had no descriptor to keep it in; its `saved_seq` stays where it was). The list is the
-current brain's: a restart starts it over with the reason for the restart. They are for people;
-nothing depends on reading them.
+`SIGHUP` and `SIGTERM`), (1.6) `unsaved` (a terminal's screen could not be saved for a crash:
+the daemon had no descriptor to keep it in; its `saved_seq` stays where it was), and (1.9)
+`restore_failed` (restoring a transient lease's pre-lease size on disconnect or upgrade cut failed).
+The list is the current brain's: a restart starts it over with the reason for the restart. They are
+for people; nothing depends on reading them.
 
 Like every payload, the document only grows: a client renders the fields it knows and ignores
 the rest.
@@ -1562,6 +1683,18 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked
+  before resizing, refusing with `owned` and `error.owner`, feature `take_if_vacant`); timerless
+  transient leases (`transient` and `lease` on `subscribe` as `own` and `take`, returning `cols`,
+  `rows`, `transient`, `generation` and `lease`, restoring `pre_lease_size` and reinstating
+  `prior_owner` immediately on `release`, `unsubscribe`, EOF or upgrade cut, with same-generation
+  `last_lease` recall invalidated by explicit `take`/`subscribe` as `own`/`resize`/`release`/close/
+  generation bump, `restore_failed` in status `errors`, feature `transient_take`); `release` to
+  demote an owner in place to `attach` (`lossy`) with optional `restore` (feature `release`);
+  advisory per-subscriber `viewport` shown in `status` without resizing (feature `viewport`); and
+  `sync` (`{handle}` → `{ok, seq}`), ordered strictly behind earlier input and open streaming
+  pastes on `mode: "none"` too (feature `sync`). Additive: a 1.8 client never sends the new fields
+  or ops and is served as before.
 - **1.8**: the set of terminals followed as events: `terminals_follow` (the set, then a `terminal`
   event as each terminal is created, its program exits, it closes; nothing on an interval) and
   `terminals_unfollow`, the feature `terminals_follow`, the events `terminal`, `terminals_lagged`

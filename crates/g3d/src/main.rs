@@ -484,6 +484,10 @@ fn writer(target: &Target, id: &str, feature: Option<&str>) -> (Client, u32) {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap_or_else(|e| die(e));
     (c, sub.handle)
@@ -569,6 +573,10 @@ fn subscribe(c: &mut Client, id: &str, role: Role) -> Result<SubscribeReply, Cli
         flow: Some(Flow::Lossy),
         cols: size.map(|s| s.0),
         rows: size.map(|s| s.1),
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
     }))
 }
 

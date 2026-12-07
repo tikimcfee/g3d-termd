@@ -726,6 +726,8 @@ struct Conn {
     id: u64,
     out: Arc<ConnOut>,
     hello: bool,
+    /// The peer's `HELLO.client` name (passed to owner threads for `OwnerInfo`).
+    client: String,
     subs: HashMap<u32, Arc<TermRef>>,
     /// The peer's pid, from its credentials.
     pid: Option<u32>,
@@ -778,6 +780,7 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         id: srv.next_conn.fetch_add(1, SeqCst),
         out: out.clone(),
         hello: false,
+        client: String::new(),
         subs: HashMap::new(),
         pid,
         passive: false,
@@ -845,7 +848,8 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             );
         }
         c.hello = true;
-        srv.hub.conn_open(c.id, &hello.client, c.pid);
+        c.client = hello.client;
+        srv.hub.conn_open(c.id, &c.client, c.pid);
         let hw = &srv.hold.welcome;
         let w = Welcome {
             proto: PROTO,
@@ -1073,7 +1077,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if let Some(t) = by_id(srv, c, req, &s.id) {
                 if c.subs.contains_key(&t.handle) {
                     reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
-                } else if to_owner(c, &t, req, TermOp::Subscribe(s)).await {
+                } else if to_owner(c, &t, req, TermOp::Subscribe { sub: Box::new(s), client: c.client.clone() }).await {
                     c.subs.insert(t.handle, t);
                 }
             }
@@ -1082,11 +1086,32 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if let Some(t) = subscribed(srv, c, req, h.handle).cloned() {
                 to_owner(c, &t, req, TermOp::Unsubscribe).await;
                 c.subs.remove(&h.handle);
+                c.pasting.remove(&h.handle);
             }
         }
         Op::Take(tk) => {
             if let Some(t) = subscribed(srv, c, req, tk.handle).cloned() {
-                to_owner(c, &t, req, TermOp::Take { cols: tk.cols, rows: tk.rows }).await;
+                to_owner(c, &t, req, TermOp::Take(Box::new(tk))).await;
+            }
+        }
+        Op::Release(rl) => {
+            if let Some(t) = subscribed(srv, c, req, rl.handle).cloned() {
+                to_owner(c, &t, req, TermOp::Release { restore: rl.restore }).await;
+            }
+        }
+        Op::Viewport(vp) => {
+            if let Some(t) = subscribed(srv, c, req, vp.handle).cloned() {
+                to_owner(c, &t, req, TermOp::Viewport { cols: vp.cols, rows: vp.rows }).await;
+            }
+        }
+        Op::Sync(sy) => {
+            if let Some(t) = subscribed(srv, c, req, sy.handle).cloned() {
+                // Wait for this connection's own in-flight paste chunk (if any) before posting
+                // Sync, so Sync never overtakes a stalled chunk's reply.
+                if let Some(prev) = c.pasting.remove(&sy.handle) {
+                    let _ = prev.await;
+                }
+                to_owner(c, &t, req, TermOp::Sync).await;
             }
         }
         Op::Resize(rz) => {

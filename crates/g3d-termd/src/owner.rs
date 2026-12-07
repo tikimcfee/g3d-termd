@@ -250,12 +250,23 @@ pub struct Cmd {
 }
 
 pub enum TermOp {
-    Subscribe(Subscribe),
-    Unsubscribe,
-    Take {
-        cols: Option<u16>,
-        rows: Option<u16>,
+    Subscribe {
+        sub: Box<Subscribe>,
+        client: String,
     },
+    Unsubscribe,
+    Take(Box<Take>),
+    /// (1.9) Demote owner in place to `attach` (`lossy`), restoring `restore` or `pre_lease_size`.
+    Release {
+        restore: Option<Size>,
+    },
+    /// (1.9) Advisory per-subscriber viewport dimensions (never resizes).
+    Viewport {
+        cols: u16,
+        rows: u16,
+    },
+    /// (1.9) Input-ordered barrier returning the terminal's current `seq`.
+    Sync,
     Resize {
         cols: u16,
         rows: u16,
@@ -310,6 +321,40 @@ pub fn reply_ok<T: Serialize>(out: &ConnOut, req: u64, body: &T) {
 
 pub fn reply_err(out: &ConnOut, req: u64, code: &str, message: impl Into<String>) {
     out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::new(code, message) }));
+}
+
+fn reply_owned(out: &ConnOut, req: u64, id: &str, owner: OwnerInfo) {
+    let msg = format!("terminal {id:?} is owned by connection {} ({})", owner.conn, owner.client);
+    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::owned(msg, owner) }));
+}
+
+/// A 128-bit random lowercase hex token for transient leases, without consuming a file descriptor.
+fn random_lease_token() -> String {
+    let mut b = [0u8; 16];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut off = 0;
+        while off < b.len() {
+            // SAFETY: valid slice pointer and remaining length.
+            let n = unsafe { libc::getrandom(b[off..].as_mut_ptr().cast(), b.len() - off, 0) };
+            if n > 0 {
+                off += n as usize;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                    let _ = std::io::Read::read_exact(&mut f, &mut b[off..]);
+                }
+                break;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: valid buffer pointer and length.
+        unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn ms_since_epoch() -> u64 {
@@ -632,6 +677,7 @@ struct ViewState {
 
 struct Sub {
     conn: ConnId,
+    client: String,
     out: Arc<ConnOut>,
     shared: Arc<SubShared>,
     role: Role,
@@ -639,11 +685,33 @@ struct Sub {
     flow: Flow,
     /// The flow it asked for at subscribe; an owner's flow is this, else `block`.
     want_flow: Option<Flow>,
+    /// (1.9) Advisory viewer size from `viewport` or `subscribe.viewport`; never resizes.
+    viewport: Option<Size>,
     view: Option<ViewState>,
     /// Where its stream stands after the last data frame queued for it.
     sent_end: u64,
     /// Lagging (lossy only): where delivery stopped. Resynced once its queue drains.
     lag: Option<u64>,
+}
+
+/// (1.9) Active timerless transient ownership lease on this terminal.
+struct ActiveLease {
+    token: String,
+    owner: ConnId,
+    pre_lease_size: (u16, u16),
+    prior_owner: Option<ConnId>,
+    generation: u64,
+}
+
+/// (1.9) Inert, non-owning recall record saved when a transient lessee leaves via `unsubscribe`
+/// or EOF (`Detach`). Scoped to `generation`; cleared on explicit take/resize/release/close/cut.
+struct LastLease {
+    token: String,
+    pre_lease_size: (u16, u16),
+    prior_owner: Option<ConnId>,
+    generation: u64,
+    /// The prior owner automatically reinstated when this lease ended on leave, if any.
+    reinstated_owner: Option<ConnId>,
 }
 
 struct Owner {
@@ -698,6 +766,11 @@ struct Owner {
     /// Writers whose paste ended under them (a refused chunk, an upgrade's cut): their later
     /// chunks are refused with this code and reason, writing nothing, until their last one.
     paste_over: Vec<(ConnId, &'static str, String)>,
+    /// (1.9) Active transient lease, present iff the current owner is a transient lessee.
+    lease: Option<ActiveLease>,
+    /// (1.9) Inert recall token from the last transient lease ended by `unsubscribe`/EOF.
+    /// Invariant: never `Some` while `lease` is `Some`.
+    last_lease: Option<LastLease>,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -711,9 +784,43 @@ struct Pasting {
     idle: Option<(Instant, u64)>,
     /// A chunk whose bytes wait for room in the input buffer, answered once they fit.
     waiting: Option<Waiting>,
-    /// Input from anyone (keys, `INPUT`, a pointer) since the paste began: it follows the paste, as
-    /// a key pressed during a paste follows it into a real terminal's PTY.
-    held: Vec<u8>,
+    /// Input (and `sync` barriers ordered behind it) from anyone since the paste began: it
+    /// follows the paste into the PTY in arrival order.
+    held: VecDeque<HeldItem>,
+    /// Total bytes across `HeldItem::Bytes` in `held`.
+    held_bytes: usize,
+}
+
+enum HeldItem {
+    Bytes { conn: ConnId, bytes: Vec<u8> },
+    Sync(PendingSync),
+}
+
+struct PendingSync {
+    conn: ConnId,
+    out: Arc<ConnOut>,
+    req: u64,
+    done: Option<oneshot::Sender<bool>>,
+}
+
+impl Pasting {
+    fn push_held_bytes(&mut self, conn: ConnId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.held_bytes += bytes.len();
+        if let Some(HeldItem::Bytes { conn: c, bytes: buf }) = self.held.back_mut()
+            && *c == conn
+        {
+            buf.extend_from_slice(bytes);
+        } else {
+            self.held.push_back(HeldItem::Bytes { conn, bytes: bytes.to_vec() });
+        }
+    }
+
+    fn has_held_for(&self, conn: ConnId) -> bool {
+        self.held.iter().any(|it| matches!(it, HeldItem::Bytes { conn: c, .. } if *c == conn))
+    }
 }
 
 struct Waiting {
@@ -1002,6 +1109,8 @@ impl Owner {
             snap_sizes,
             pasting: None,
             paste_over: Vec::new(),
+            lease: None,
+            last_lease: None,
         };
         o.modes = o.current_modes();
         {
@@ -1263,7 +1372,15 @@ impl Owner {
             .map(|i| {
                 let s = &self.subs[i];
                 let view = self.view_top(i).map_or(0, |top| max.saturating_sub(rows).saturating_sub(u64::from(top)));
-                SubStat { conn: s.conn, role: s.role, mode: s.mode, flow: s.flow, view, shared: s.shared.clone() }
+                SubStat {
+                    conn: s.conn,
+                    role: s.role,
+                    mode: s.mode,
+                    flow: s.flow,
+                    view,
+                    viewport: s.viewport,
+                    shared: s.shared.clone(),
+                }
             })
             .collect();
         self.tref.stats.slow.lock().unwrap().subs = subs;
@@ -1362,7 +1479,7 @@ impl Owner {
     /// waiting for room and what is held behind it; and the paste itself.
     fn publish_input(&self) {
         let p = self.pasting.as_ref();
-        let queued = self.input.len() + p.map_or(0, |p| p.held.len() + p.waiting.as_ref().map_or(0, |w| w.bytes.len()));
+        let queued = self.input.len() + p.map_or(0, |p| p.held_bytes + p.waiting.as_ref().map_or(0, |w| w.bytes.len()));
         self.tref.stats.input_queued.store(queued as u64, SeqCst);
         let shown = p.map(|p| StatusPaste {
             conn: p.conn,
@@ -1544,6 +1661,32 @@ impl Owner {
         self.subs.iter().position(|s| s.conn == conn)
     }
 
+    fn owner_index(&self) -> Option<usize> {
+        self.subs.iter().position(|s| s.role == Role::Own)
+    }
+
+    fn owner_info(&self, idx: usize) -> OwnerInfo {
+        let s = &self.subs[idx];
+        OwnerInfo {
+            conn: s.conn,
+            client: s.client.clone(),
+            transient: self.lease.as_ref().is_some_and(|l| l.owner == s.conn),
+        }
+    }
+
+    fn prior_owner_index(&self, prior: Option<ConnId>, exclude: ConnId) -> Option<usize> {
+        prior.filter(|&c| c != exclude).and_then(|c| self.sub_index(c)).filter(|&j| self.subs[j].role != Role::Watch)
+    }
+
+    fn matches_last_lease(&self, tok: Option<&str>) -> bool {
+        let generation = self.reg.hold.welcome.generation;
+        tok.is_some_and(|t| self.last_lease.as_ref().is_some_and(|ll| ll.token == t && ll.generation == generation))
+    }
+
+    fn recall_allows_owner(&self, owner_conn: ConnId) -> bool {
+        self.last_lease.as_ref().is_some_and(|ll| ll.reinstated_owner == Some(owner_conn))
+    }
+
     /// Makes subscription `i` the owner, with the flow it asked for at subscribe, else
     /// `block`. Any other owner is demoted first.
     fn make_owner(&mut self, i: usize) {
@@ -1551,6 +1694,81 @@ impl Owner {
         let s = &mut self.subs[i];
         s.role = Role::Own;
         s.flow = s.want_flow.unwrap_or(Flow::Block);
+        if s.flow == Flow::Block {
+            s.shared.maybe_pause();
+        }
+    }
+
+    /// Reinstates `j` as durable owner with its original `want_flow` preference and notifies it.
+    fn reinstate_owner(&mut self, j: usize) {
+        let s = &mut self.subs[j];
+        s.role = Role::Own;
+        s.flow = s.want_flow.unwrap_or(Flow::Block);
+        if s.flow == Flow::Block {
+            s.shared.maybe_pause();
+        }
+        self.event_to(j, true, &Event::Role { role: Role::Own });
+    }
+
+    /// Timerless immediate restore when a transient lessee leaves via `unsubscribe` or EOF.
+    /// Called after the lessee's subscription has been removed from `self.subs`.
+    fn restore_lease_on_leave(&mut self, lease: ActiveLease) {
+        let prior_idx = self.prior_owner_index(lease.prior_owner, lease.owner);
+        let (pre_cols, pre_rows) = lease.pre_lease_size;
+        let (resized, failed) = match self.set_size(pre_cols, pre_rows, prior_idx) {
+            Ok(r) => (r, false),
+            Err(e) => {
+                let msg =
+                    format!("could not restore pre-lease size {pre_cols}x{pre_rows} after transient owner left: {e}");
+                crate::log(&format!("terminal {}: {msg}", self.tref.id));
+                self.reg.errors.record("restore_failed", Some(&self.tref.id), msg);
+                (None, true)
+            }
+        };
+        let reinstated = prior_idx.map(|j| {
+            self.reinstate_owner(j);
+            self.subs[j].conn
+        });
+        if let Some(r) = resized {
+            self.announce_size(r);
+        }
+        self.last_lease = if failed {
+            None
+        } else {
+            Some(LastLease {
+                token: lease.token,
+                pre_lease_size: lease.pre_lease_size,
+                prior_owner: lease.prior_owner,
+                generation: lease.generation,
+                reinstated_owner: reinstated,
+            })
+        };
+    }
+
+    /// Upgrade cut (`TermOp::Cut`): restore `pre_lease_size` before the handoff blob is encoded
+    /// and drop all lease state so `G3DBLOB1` needs no changes and generation `G+1` starts clean.
+    fn restore_lease_on_cut(&mut self) {
+        self.last_lease = None;
+        let Some(lease) = self.lease.take() else { return };
+        let prior_idx = self.prior_owner_index(lease.prior_owner, lease.owner);
+        let (pre_cols, pre_rows) = lease.pre_lease_size;
+        let resized = match self.set_size(pre_cols, pre_rows, prior_idx) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("could not restore pre-lease size {pre_cols}x{pre_rows} at upgrade cut: {e}");
+                crate::log(&format!("terminal {}: {msg}", self.tref.id));
+                self.reg.errors.record("restore_failed", Some(&self.tref.id), msg);
+                None
+            }
+        };
+        self.demote_owners(None);
+        if let Some(j) = prior_idx {
+            self.reinstate_owner(j);
+        }
+        if let Some(r) = resized {
+            self.announce_size(r);
+        }
+        self.update_counts();
     }
 
     /// Demotes the owner (unless it is `except`) to an `attach` subscriber, which is lossy:
@@ -1602,7 +1820,11 @@ impl Owner {
         let refused =
             |why: String| format!("the emulator could not resize to {cols}x{rows}: {why}; still {old_cols}x{old_rows}");
         #[cfg(feature = "test-hooks")]
-        if self.reg.cfg.test_hooks && (cols, rows) == TEST_RESIZE_FAILS {
+        if self.reg.cfg.test_hooks
+            && ((cols, rows) == TEST_RESIZE_FAILS
+                || std::env::var_os("G3D_TERMD_TEST_RESIZE_FAIL_FILE")
+                    .is_some_and(|p| std::path::Path::new(&p).exists()))
+        {
             return Err(refused("test hook".into()));
         }
         if let Err(e) = self.term.resize(cols, rows, cw, ch) {
@@ -1658,7 +1880,7 @@ impl Owner {
     ) -> bool {
         let handle = self.tref.handle;
         match op {
-            TermOp::Subscribe(s) => {
+            TermOp::Subscribe { sub: s, client } => {
                 if self.sub_index(conn).is_some() {
                     reply_err(out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", self.tref.id));
                     return false;
@@ -1670,6 +1892,22 @@ impl Owner {
                 let flow = s.flow.unwrap_or(if s.role == Role::Own { Flow::Block } else { Flow::Lossy });
                 if flow == Flow::Block && s.role != Role::Own {
                     reply_err(out, req, code::BAD_REQUEST, "only role \"own\" may ask for flow \"block\"");
+                    return false;
+                }
+                let if_vacant = s.if_vacant == Some(true);
+                let transient = s.transient == Some(true);
+                if s.role != Role::Own && (if_vacant || transient || s.lease.is_some()) {
+                    reply_err(out, req, code::BAD_REQUEST, "if_vacant, transient and lease require role \"own\"");
+                    return false;
+                }
+                if !transient && s.lease.is_some() {
+                    reply_err(out, req, code::BAD_REQUEST, "lease requires transient: true");
+                    return false;
+                }
+                if let Some(vp) = s.viewport
+                    && !valid_size(vp.cols, vp.rows)
+                {
+                    reply_err(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
                     return false;
                 }
                 let size = match (s.cols, s.rows) {
@@ -1690,8 +1928,25 @@ impl Owner {
                         return false;
                     }
                 };
-                // The resize comes first because it can fail, and then nothing may have changed:
-                // no owner demoted, no subscription made.
+                if self.cut && s.role == Role::Own {
+                    reply_err(out, req, code::BUSY, "termd is upgrading; subscribe as own after it");
+                    return false;
+                }
+                let generation = self.reg.hold.welcome.generation;
+                let is_recall = s.role == Role::Own && transient && self.matches_last_lease(s.lease.as_deref());
+                let cur_owner = self.owner_index();
+                // Check `if_vacant` BEFORE `set_size` so a refused subscribe never touches the PTY size.
+                if s.role == Role::Own
+                    && if_vacant
+                    && let Some(oi) = cur_owner
+                    && !(is_recall && self.recall_allows_owner(self.subs[oi].conn))
+                {
+                    reply_owned(out, req, &self.tref.id, self.owner_info(oi));
+                    return false;
+                }
+                let old_size = self.cols_rows();
+                // The resize comes before mutating ownership because it can fail, and then nothing
+                // may have changed: no owner demoted, no lease touched, no subscription made.
                 let resized = match size.map(|(c, r)| self.set_size(c, r, None)).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
@@ -1702,19 +1957,38 @@ impl Owner {
                 // The old owner hears `role`, then `size`. The new subscriber joins after
                 // the resize: its reply and repaint carry the size.
                 if s.role == Role::Own {
-                    self.demote_owners(None);
+                    if transient {
+                        let (token, pre_lease_size, prior_owner) = if is_recall {
+                            let ll = self.last_lease.take().expect("checked");
+                            (ll.token, ll.pre_lease_size, ll.prior_owner.filter(|&p| p != conn))
+                        } else if let Some(prev) = self.lease.take() {
+                            self.last_lease = None;
+                            (random_lease_token(), prev.pre_lease_size, prev.prior_owner.filter(|&p| p != conn))
+                        } else {
+                            self.last_lease = None;
+                            (random_lease_token(), old_size, cur_owner.map(|oi| self.subs[oi].conn))
+                        };
+                        self.demote_owners(None);
+                        self.lease = Some(ActiveLease { token, owner: conn, pre_lease_size, prior_owner, generation });
+                    } else {
+                        self.lease = None;
+                        self.last_lease = None;
+                        self.demote_owners(None);
+                    }
                 }
                 if let Some(r) = resized {
                     self.announce_size(r);
                 }
                 self.subs.push(Sub {
                     conn,
+                    client,
                     out: out.clone(),
                     shared: Arc::new(SubShared::new(self.wake.clone())),
                     role: s.role,
                     mode: s.mode,
                     flow,
                     want_flow: s.flow,
+                    viewport: s.viewport,
                     view: None,
                     sent_end: self.seq,
                     lag: None,
@@ -1722,7 +1996,28 @@ impl Owner {
                 let i = self.subs.len() - 1;
                 self.update_counts();
                 let (cols, rows) = self.cols_rows();
-                reply_ok(out, req, &SubscribeReply { handle, role: s.role, seq: self.seq, cols, rows });
+                let (reply_transient, reply_gen, reply_lease) = if s.role == Role::Own {
+                    match &self.lease {
+                        Some(l) => (Some(true), Some(l.generation), Some(l.token.clone())),
+                        None => (Some(false), Some(generation), None),
+                    }
+                } else {
+                    (None, None, None)
+                };
+                reply_ok(
+                    out,
+                    req,
+                    &SubscribeReply {
+                        handle,
+                        role: s.role,
+                        seq: self.seq,
+                        cols,
+                        rows,
+                        transient: reply_transient,
+                        generation: reply_gen,
+                        lease: reply_lease,
+                    },
+                );
                 if s.mode == Mode::Raw {
                     self.push_live_repaint(i, s.history_rows.unwrap_or(0));
                 }
@@ -1732,7 +2027,11 @@ impl Owner {
             TermOp::Unsubscribe => match self.sub_index(conn) {
                 Some(i) => {
                     self.end_paste_of(conn, "its writer unsubscribed");
+                    self.drop_pending_syncs_of(conn);
                     self.subs.remove(i);
+                    if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
+                        self.restore_lease_on_leave(l);
+                    }
                     self.update_counts();
                     reply_ok(out, req, &Empty {});
                     true
@@ -1745,12 +2044,16 @@ impl Owner {
             TermOp::Detach => {
                 if let Some(i) = self.sub_index(conn) {
                     self.end_paste_of(conn, "its writer's connection closed");
+                    self.drop_pending_syncs_of(conn);
                     self.subs.remove(i);
+                    if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
+                        self.restore_lease_on_leave(l);
+                    }
                     self.update_counts();
                 }
                 true
             }
-            TermOp::Take { cols, rows } => {
+            TermOp::Take(tk) => {
                 let Some(i) = self.sub_index(conn) else {
                     reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
                     return false;
@@ -1759,7 +2062,13 @@ impl Owner {
                     reply_err(out, req, code::READ_ONLY, "a watch subscription can't take the terminal");
                     return false;
                 }
-                let size = match (cols, rows) {
+                let if_vacant = tk.if_vacant == Some(true);
+                let transient = tk.transient == Some(true);
+                if !transient && tk.lease.is_some() {
+                    reply_err(out, req, code::BAD_REQUEST, "lease requires transient: true");
+                    return false;
+                }
+                let size = match (tk.cols, tk.rows) {
                     (Some(c), Some(r)) if valid_size(c, r) => Some((c, r)),
                     (None, None) => None,
                     _ => {
@@ -1767,7 +2076,31 @@ impl Owner {
                         return false;
                     }
                 };
-                // A take that can't have its size is no take: the owner stays the owner.
+                if self.cut {
+                    reply_err(out, req, code::BUSY, "termd is upgrading; take after it");
+                    return false;
+                }
+                let already_owner = self.subs[i].role == Role::Own;
+                let already_transient = self.lease.as_ref().is_some_and(|l| l.owner == conn);
+                if already_owner && !already_transient && transient {
+                    reply_err(out, req, code::BAD_REQUEST, "already durable owner; release first");
+                    return false;
+                }
+                let generation = self.reg.hold.welcome.generation;
+                let is_recall = !already_owner && transient && self.matches_last_lease(tk.lease.as_deref());
+                let other_owner =
+                    self.subs.iter().enumerate().find(|&(j, s)| j != i && s.role == Role::Own).map(|(j, _)| j);
+                // Check `if_vacant` BEFORE `set_size` so a refused take never touches the PTY size.
+                if if_vacant
+                    && !already_owner
+                    && let Some(oi) = other_owner
+                    && !(is_recall && self.recall_allows_owner(self.subs[oi].conn))
+                {
+                    reply_owned(out, req, &self.tref.id, self.owner_info(oi));
+                    return false;
+                }
+                let old_size = self.cols_rows();
+                // A take that can't have its size is no take: the owner and lease stay as they were.
                 let resized = match size.map(|(c, r)| self.set_size(c, r, Some(i))).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
@@ -1776,12 +2109,132 @@ impl Owner {
                     }
                 };
                 // The old owner hears `role`, then `size`; the taker gets its reply, then `size`.
-                self.make_owner(i);
+                if already_owner && already_transient && transient {
+                    // Self re-take while holding a transient lease keeps its pre_lease_size,
+                    // prior_owner and token intact.
+                    self.make_owner(i);
+                } else if transient {
+                    let (token, pre_lease_size, prior_owner) = if is_recall {
+                        let ll = self.last_lease.take().expect("checked");
+                        (ll.token, ll.pre_lease_size, ll.prior_owner.filter(|&p| p != conn))
+                    } else if let Some(prev) = self.lease.take() {
+                        self.last_lease = None;
+                        (random_lease_token(), prev.pre_lease_size, prev.prior_owner.filter(|&p| p != conn))
+                    } else {
+                        self.last_lease = None;
+                        (random_lease_token(), old_size, other_owner.map(|oi| self.subs[oi].conn))
+                    };
+                    self.make_owner(i);
+                    self.lease = Some(ActiveLease { token, owner: conn, pre_lease_size, prior_owner, generation });
+                } else {
+                    self.lease = None;
+                    self.last_lease = None;
+                    self.make_owner(i);
+                }
                 self.update_counts();
-                reply_ok(out, req, &TakeReply { role: Role::Own });
+                let (cols, rows) = self.cols_rows();
+                let (reply_transient, reply_lease) = match &self.lease {
+                    Some(l) => (true, Some(l.token.clone())),
+                    None => (false, None),
+                };
+                reply_ok(
+                    out,
+                    req,
+                    &TakeReply {
+                        role: Role::Own,
+                        cols: Some(cols),
+                        rows: Some(rows),
+                        transient: Some(reply_transient),
+                        generation: Some(generation),
+                        lease: reply_lease,
+                    },
+                );
                 if let Some(r) = resized {
                     self.announce_size(r);
                 }
+                true
+            }
+            TermOp::Release { restore } => {
+                let Some(i) = self.sub_index(conn) else {
+                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    return false;
+                };
+                if self.subs[i].role != Role::Own {
+                    reply_err(out, req, code::NOT_OWNER, "only the owner can release ownership");
+                    return false;
+                }
+                if let Some(sz) = restore
+                    && !valid_size(sz.cols, sz.rows)
+                {
+                    reply_err(out, req, code::BAD_REQUEST, "restore cols and rows must be 1 to 4096");
+                    return false;
+                }
+                if self.cut {
+                    reply_err(out, req, code::BUSY, "termd is upgrading; release after it");
+                    return false;
+                }
+                let is_transient = self.lease.as_ref().is_some_and(|l| l.owner == conn);
+                let prior_idx = if is_transient {
+                    self.prior_owner_index(self.lease.as_ref().unwrap().prior_owner, conn)
+                } else {
+                    None
+                };
+                let target_size = restore
+                    .map(|sz| (sz.cols, sz.rows))
+                    .or_else(|| is_transient.then(|| self.lease.as_ref().unwrap().pre_lease_size));
+                // Restore size before mutating ownership: on `too_large` the caller keeps ownership.
+                let resized = match target_size.map(|(c, r)| self.set_size(c, r, prior_idx)).transpose() {
+                    Ok(r) => r.flatten(),
+                    Err(e) => {
+                        reply_err(out, req, code::TOO_LARGE, e);
+                        return false;
+                    }
+                };
+                {
+                    let s = &mut self.subs[i];
+                    s.role = Role::Attach;
+                    s.flow = Flow::Lossy;
+                    s.shared.paused.store(false, SeqCst);
+                }
+                self.lease = None;
+                self.last_lease = None;
+                let (cols, rows) = self.cols_rows();
+                if let Some(j) = prior_idx {
+                    self.reinstate_owner(j);
+                }
+                self.update_counts();
+                reply_ok(out, req, &ReleaseReply { role: Role::Attach, cols, rows });
+                if let Some(r) = resized {
+                    self.announce_size(r);
+                }
+                true
+            }
+            TermOp::Viewport { cols, rows } => {
+                let Some(i) = self.sub_index(conn) else {
+                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    return false;
+                };
+                if !valid_size(cols, rows) {
+                    reply_err(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
+                    return false;
+                }
+                self.subs[i].viewport = Some(Size { cols, rows });
+                reply_ok(out, req, &Empty {});
+                true
+            }
+            TermOp::Sync => {
+                if self.sub_index(conn).is_none() {
+                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    return false;
+                }
+                if let Some(p) = self.pasting.as_mut()
+                    && p.conn != conn
+                    && p.has_held_for(conn)
+                {
+                    p.held.push_back(HeldItem::Sync(PendingSync { conn, out: out.clone(), req, done: done.take() }));
+                    return true;
+                }
+                reply_ok(out, req, &SyncReply { seq: self.seq });
                 true
             }
             TermOp::Resize { cols, rows } => {
@@ -1803,6 +2256,9 @@ impl Owner {
                 }
                 match self.set_size(cols, rows, Some(i)) {
                     Ok(resized) => {
+                        // Any explicit resize invalidates an inert `last_lease`; an active
+                        // transient lease's `pre_lease_size` and `prior_owner` stay intact.
+                        self.last_lease = None;
                         if let Some(r) = resized {
                             self.announce_size(r);
                         }
@@ -1993,6 +2449,7 @@ impl Owner {
             TermOp::Cut { snapshot } => {
                 self.cut_paste();
                 self.flush_input();
+                self.restore_lease_on_cut();
                 self.cut = true;
                 let kind = if snapshot { blob::KIND_SNAPSHOT } else { blob::KIND_VT };
                 match self.save(kind, true) {
@@ -2059,7 +2516,8 @@ impl Owner {
                 stream: crate::paste::Stream::new(bracketed, allow_unsafe),
                 idle: None,
                 waiting: None,
-                held: Vec::new(),
+                held: VecDeque::new(),
+                held_bytes: 0,
             });
         }
         let p = self.pasting.as_mut().expect("begun above");
@@ -2111,15 +2569,15 @@ impl Owner {
         let w = p.waiting.take().expect("checked above");
         self.input.extend_from_slice(&w.bytes);
         reply_ok(&w.out, w.req, &WrittenReply { written: w.bytes.len() as u64 });
-        if let Some(d) = w.done {
-            let _ = d.send(true);
-        }
         if w.last {
             self.release_paste();
         } else {
             p.idle = Some((Instant::now(), status::ms_now()));
+            self.flush_input();
         }
-        self.flush_input();
+        if let Some(d) = w.done {
+            let _ = d.send(true);
+        }
     }
 
     /// How long until the open paste's writer has been quiet for the paste timeout, if it is
@@ -2150,12 +2608,42 @@ impl Owner {
         self.flush_input();
     }
 
-    /// The paste is over: what was held behind it follows it.
+    /// The paste is over: what was held behind it follows it, then any held `sync`s answer.
     fn release_paste(&mut self) {
-        if let Some(mut p) = self.pasting.take() {
-            let close = p.stream.close();
-            self.input.extend_from_slice(&close);
-            self.input.append(&mut p.held);
+        let Some(mut p) = self.pasting.take() else { return };
+        let close = p.stream.close();
+        self.input.extend_from_slice(&close);
+        let mut syncs = Vec::new();
+        for item in p.held.drain(..) {
+            match item {
+                HeldItem::Bytes { bytes, .. } => self.input.extend_from_slice(&bytes),
+                HeldItem::Sync(s) => syncs.push(s),
+            }
+        }
+        self.flush_input();
+        for s in syncs {
+            reply_ok(&s.out, s.req, &SyncReply { seq: self.seq });
+            if let Some(d) = s.done {
+                let _ = d.send(true);
+            }
+        }
+    }
+
+    /// Fails any `sync` held in `p.held` for a subscriber that is leaving.
+    fn drop_pending_syncs_of(&mut self, conn: ConnId) {
+        let Some(p) = self.pasting.as_mut() else { return };
+        let mut idx = 0;
+        while idx < p.held.len() {
+            if matches!(&p.held[idx], HeldItem::Sync(s) if s.conn == conn) {
+                if let Some(HeldItem::Sync(s)) = p.held.remove(idx) {
+                    reply_err(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
+                    if let Some(d) = s.done {
+                        let _ = d.send(false);
+                    }
+                }
+            } else {
+                idx += 1;
+            }
         }
     }
 
@@ -2225,7 +2713,8 @@ impl Owner {
         if self.subs[i].view.take().is_some() {
             self.push_live_repaint(i, 0);
         }
-        let held = self.pasting.as_ref().map_or(0, |p| p.held.len());
+        let conn = self.subs[i].conn;
+        let held = self.pasting.as_ref().map_or(0, |p| p.held_bytes);
         if self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
             let msg = format!(
                 "{} has {} B of unread input; {} B refused",
@@ -2242,7 +2731,7 @@ impl Owner {
         match self.pasting.as_mut() {
             // A paste is streaming: this follows it.
             Some(p) => {
-                p.held.extend_from_slice(bytes);
+                p.push_held_bytes(conn, bytes);
                 self.publish_input();
             }
             None => {
@@ -2398,10 +2887,27 @@ impl Owner {
                 self.event_to(i, true, &Event::Lagged { dropped, seq: self.seq });
             }
         }
-        if let Some(w) = self.pasting.take().and_then(|p| p.waiting) {
-            reply_err(&w.out, w.req, code::NO_TERMINAL, format!("terminal {} ended during the paste", self.tref.id));
-            if let Some(d) = w.done {
-                let _ = d.send(false);
+        self.lease = None;
+        self.last_lease = None;
+        if let Some(p) = self.pasting.take() {
+            if let Some(w) = p.waiting {
+                reply_err(
+                    &w.out,
+                    w.req,
+                    code::NO_TERMINAL,
+                    format!("terminal {} ended during the paste", self.tref.id),
+                );
+                if let Some(d) = w.done {
+                    let _ = d.send(false);
+                }
+            }
+            for item in p.held {
+                if let HeldItem::Sync(s) = item {
+                    reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                    if let Some(d) = s.done {
+                        let _ = d.send(false);
+                    }
+                }
             }
         }
         self.reg.feed.exited(&self.tref, code, signal.clone(), self.seq);

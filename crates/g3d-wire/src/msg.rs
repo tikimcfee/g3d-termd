@@ -6,13 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 8];
+pub const PROTO: [u32; 2] = [1, 9];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
-/// (1.7), `terminals_follow` (1.8).
-pub const DAEMON_FEATURES: [&str; 13] = [
+/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`, `viewport`
+/// and `sync` (1.9).
+pub const DAEMON_FEATURES: [&str; 18] = [
     "raw",
     "view",
     "capture",
@@ -26,6 +27,11 @@ pub const DAEMON_FEATURES: [&str; 13] = [
     "paste_stream",
     "capture_grid",
     "terminals_follow",
+    "take_if_vacant",
+    "release",
+    "transient_take",
+    "viewport",
+    "sync",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -67,16 +73,38 @@ pub struct HolderInfo {
     pub version: String,
 }
 
+/// (1.9) The current owner of a terminal (carried on `code: "owned"` replies and `EVENT owner`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerInfo {
+    pub conn: u64,
+    pub client: String,
+    pub transient: bool,
+}
+
+/// (1.9) A terminal or viewer size in columns and rows (`release.restore`, `viewport`, `status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// An `ERROR` frame's payload, and a failed `REPLY`'s `error`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireError {
     pub code: String,
     pub message: String,
+    /// (1.9, feature `take_if_vacant`) With `code: "owned"`: the current owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerInfo>,
 }
 
 impl WireError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_owned(), message: message.into() }
+        Self { code: code.to_owned(), message: message.into(), owner: None }
+    }
+
+    pub fn owned(message: impl Into<String>, owner: OwnerInfo) -> Self {
+        Self { code: code::OWNED.to_owned(), message: message.into(), owner: Some(owner) }
     }
 }
 
@@ -119,6 +147,9 @@ pub mod code {
     /// (1.7) The terminal's engine refused a read the op needed (a grid `capture`). Nothing
     /// changed: the terminal and its program carry on. The message says what was being read.
     pub const ENGINE_FAILED: &str = "engine_failed";
+    /// (1.9, feature `take_if_vacant`) `subscribe` (as `own`) or `take` with `if_vacant: true`
+    /// while another connection owns the terminal; `error.owner` names it and the size did not change.
+    pub const OWNED: &str = "owned";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";
@@ -193,10 +224,16 @@ pub enum Op {
     TerminalsFollow,
     /// (1.8) Stop following it.
     TerminalsUnfollow,
+    /// (1.9, feature `release`) Give up ownership in place, demoting to `attach` (`lossy`).
+    Release(Release),
+    /// (1.9, feature `viewport`) Advisory per-subscriber viewport dimensions (never resizes).
+    Viewport(Viewport),
+    /// (1.9, feature `sync`) Barrier ordered behind earlier input on this connection.
+    Sync(HandleOnly),
 }
 
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
-pub const KNOWN_OPS: [&str; 22] = [
+pub const KNOWN_OPS: [&str; 25] = [
     "create",
     "list",
     "kill",
@@ -219,6 +256,9 @@ pub const KNOWN_OPS: [&str; 22] = [
     "mouse",
     "terminals_follow",
     "terminals_unfollow",
+    "release",
+    "viewport",
+    "sync",
 ];
 
 /// (1.2) `key`: one key event, with W3C `KeyboardEvent` semantics (PROTOCOL.md, "`key`").
@@ -785,6 +825,9 @@ pub struct StatusSubscriber {
     pub lagging: bool,
     pub lags: u64,
     pub view: u64,
+    /// (1.9, feature `viewport`) Advisory viewer dimensions, absent until set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Size>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -914,6 +957,19 @@ pub struct Subscribe {
     pub cols: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// (1.9, feature `take_if_vacant`) With `role: "own"`: refuse (`owned`) if another
+    /// connection owns the terminal, without touching the PTY size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_vacant: Option<bool>,
+    /// (1.9, feature `transient_take`) With `role: "own"`: take a transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) Same-generation recall token from a prior transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    /// (1.9, feature `viewport`) Initial advisory viewport hint (never resizes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Size>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -921,13 +977,39 @@ pub struct HandleOnly {
     pub handle: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Take {
     pub handle: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u16>,
+    /// (1.9, feature `take_if_vacant`) Refuse (`owned`) if another connection owns the terminal,
+    /// without touching the PTY size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_vacant: Option<bool>,
+    /// (1.9, feature `transient_take`) Take a transient lease (default: durable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) Same-generation recall token from a prior transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+}
+
+/// (1.9, feature `release`) Give up ownership in place, demoting to `attach` (`lossy`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub handle: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Size>,
+}
+
+/// (1.9, feature `viewport`) Advisory per-subscriber viewport dimensions (never resizes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub handle: u32,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,11 +1200,48 @@ pub struct SubscribeReply {
     pub seq: u64,
     pub cols: u16,
     pub rows: u16,
+    /// (1.9, feature `transient_take`) With `role: "own"`: whether ownership is a transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) With `role: "own"`: the brain generation this ownership belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// (1.9, feature `transient_take`) With a transient lease: its random hex recall token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeReply {
     pub role: Role,
+    /// (1.9) The terminal's size after the take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// (1.9, feature `transient_take`) Whether this ownership is a transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// (1.9, feature `transient_take`) The brain generation this ownership belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// (1.9, feature `transient_take`) With a transient lease: its random hex recall token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+}
+
+/// (1.9, feature `release`) The `release` reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReply {
+    pub role: Role,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// (1.9, feature `sync`) The `sync` reply: the terminal's output `seq` once earlier input landed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReply {
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

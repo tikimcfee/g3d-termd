@@ -329,6 +329,10 @@ fn attach_repaints_types_filters_queries_and_detaches() {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     c.input(s.handle, b"echo BEFORE-$((40+2))\r").unwrap();
@@ -1014,7 +1018,16 @@ fn attach_exits_on_exiting_without_reconnecting() {
         let req_frame = next_frame(&mut s);
         assert_eq!(req_frame.ty, ty::REQUEST);
         let req: Request = serde_json::from_slice(&req_frame.payload).unwrap();
-        let sub_reply = SubscribeReply { handle: 1, role: Role::Attach, seq: 5, cols: 80, rows: 24 };
+        let sub_reply = SubscribeReply {
+            handle: 1,
+            role: Role::Attach,
+            seq: 5,
+            cols: 80,
+            rows: 24,
+            transient: None,
+            generation: None,
+            lease: None,
+        };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply })).unwrap();
         let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
         s.write_all(&frame::encode_repaint(1, head, b"READY")).unwrap();
@@ -1163,7 +1176,16 @@ fn reconnect_exiting_ends_attach_watch_and_status_cleanly() {
             let req_frame = next(&mut s);
             assert_eq!(req_frame.ty, ty::REQUEST);
             let req: Request = serde_json::from_slice(&req_frame.payload).unwrap();
-            let sub_reply = SubscribeReply { handle: 1, role: Role::Attach, seq: 5, cols: 80, rows: 24 };
+            let sub_reply = SubscribeReply {
+                handle: 1,
+                role: Role::Attach,
+                seq: 5,
+                cols: 80,
+                rows: 24,
+                transient: None,
+                generation: None,
+                lease: None,
+            };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply }))
                 .unwrap();
             let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
@@ -1352,6 +1374,10 @@ fn attach_demotion_exits_nonzero_and_clean_detach_exits_zero() {
             flow: None,
             cols: Some(100),
             rows: Some(30),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     let st = demoted.wait_exit_event(5);

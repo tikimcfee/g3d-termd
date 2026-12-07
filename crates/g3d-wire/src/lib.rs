@@ -108,7 +108,19 @@ mod tests {
         let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
         assert!(head.ok && head.req == 2 && head.error.is_none());
         let body: SubscribeReply = serde_json::from_slice(&f.payload).unwrap();
-        assert_eq!(body, SubscribeReply { handle: 7, role: Role::Attach, seq: 2, cols: 80, rows: 24 });
+        assert_eq!(
+            body,
+            SubscribeReply {
+                handle: 7,
+                role: Role::Attach,
+                seq: 2,
+                cols: 80,
+                rows: 24,
+                transient: None,
+                generation: None,
+                lease: None,
+            }
+        );
         assert_eq!(encode_json(ty::REPLY, 0, &ReplyOk { req: 2, ok: true, body: &body }), v[3]);
 
         // REPAINT
@@ -161,9 +173,25 @@ mod tests {
                 flow: Some(Flow::Block),
                 cols: Some(100),
                 rows: Some(30),
+                if_vacant: Some(true),
+                transient: Some(true),
+                lease: Some("deadbeef".into()),
+                viewport: Some(Size { cols: 80, rows: 24 }),
             }),
             Op::Unsubscribe(HandleOnly { handle: 3 }),
-            Op::Take(Take { handle: 3, cols: None, rows: None }),
+            Op::Take(Take { handle: 3, ..Default::default() }),
+            Op::Take(Take {
+                handle: 3,
+                cols: Some(48),
+                rows: Some(28),
+                if_vacant: Some(true),
+                transient: Some(true),
+                lease: Some("0123456789abcdef".into()),
+            }),
+            Op::Release(Release { handle: 3, restore: None }),
+            Op::Release(Release { handle: 3, restore: Some(Size { cols: 120, rows: 40 }) }),
+            Op::Viewport(Viewport { handle: 3, cols: 80, rows: 24 }),
+            Op::Sync(HandleOnly { handle: 3 }),
             Op::Resize(Resize { handle: 3, cols: 1, rows: 4096 }),
             Op::Repaint(RepaintOp { handle: 3, history_rows: None }),
             Op::View(View { handle: 3, delta: Some(-5), live: None }),
@@ -391,6 +419,81 @@ mod tests {
         // A change from a later minor is read as unknown, not refused.
         let later: Event = serde_json::from_str(r#"{"ev":"terminal","change":"renamed","id":"t","handle":1}"#).unwrap();
         assert_eq!(later, Event::Terminal(TerminalChange::Unknown));
+    }
+
+    /// (1.9) PROTOCOL.md's `take`, `owned`, `release`, `viewport`, `sync` and `WELCOME` examples
+    /// round-trip through the wire types field for field, and every `Op` name is in `KNOWN_OPS`.
+    #[test]
+    fn protocol_md_1_9_examples_are_wire_types() {
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let block = |head: &str| {
+            let start = spec.find(&format!("```json\n{head}")).unwrap_or_else(|| panic!("no example {head}")) + 8;
+            &spec[start..start + spec[start..].find("\n```").unwrap()]
+        };
+
+        // WELCOME example lists PROTO and DAEMON_FEATURES.
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 9]"#)).unwrap();
+        let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
+        assert_eq!(w.proto, PROTO);
+        assert_eq!(w.features, DAEMON_FEATURES.map(String::from).to_vec());
+        assert_eq!(serde_json::to_value(&w).unwrap(), w_val);
+
+        // take request, reply, and `owned` refusal.
+        let take_req_v: serde_json::Value =
+            serde_json::from_str(block(r#"{"req": 6, "op": "take", "handle": 7"#)).unwrap();
+        let take_req: Request = serde_json::from_value(take_req_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&take_req).unwrap(), take_req_v);
+
+        let take_rep_v: serde_json::Value =
+            serde_json::from_str(block(r#"{"req": 6, "ok": true, "role": "own""#)).unwrap();
+        let take_rep: TakeReply = serde_json::from_value(take_rep_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(ReplyOk { req: 6, ok: true, body: &take_rep }).unwrap(), take_rep_v);
+        assert_eq!(
+            (take_rep.cols, take_rep.rows, take_rep.transient, take_rep.generation),
+            (Some(120), Some(40), Some(true), Some(2))
+        );
+        assert!(take_rep.lease.is_some());
+
+        let owned_v: serde_json::Value =
+            serde_json::from_str(block(r#"{"req": 6, "ok": false, "error": {"code": "owned""#)).unwrap();
+        let owned: ReplyErr = serde_json::from_value(owned_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&owned).unwrap(), owned_v);
+        assert_eq!(
+            owned.error.owner,
+            Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: false })
+        );
+
+        // release request & reply.
+        let rel_req_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 22, "op": "release""#)).unwrap();
+        let rel_req: Request = serde_json::from_value(rel_req_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&rel_req).unwrap(), rel_req_v);
+
+        let rel_rep_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 22, "ok": true"#)).unwrap();
+        let rel_rep: ReleaseReply = serde_json::from_value(rel_rep_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(ReplyOk { req: 22, ok: true, body: &rel_rep }).unwrap(), rel_rep_v);
+
+        // viewport request.
+        let vp_req_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 23, "op": "viewport""#)).unwrap();
+        let vp_req: Request = serde_json::from_value(vp_req_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&vp_req).unwrap(), vp_req_v);
+
+        // sync request & reply.
+        let sy_req_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 24, "op": "sync""#)).unwrap();
+        let sy_req: Request = serde_json::from_value(sy_req_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&sy_req).unwrap(), sy_req_v);
+
+        let sy_rep_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 24, "ok": true"#)).unwrap();
+        let sy_rep: SyncReply = serde_json::from_value(sy_rep_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(ReplyOk { req: 24, ok: true, body: &sy_rep }).unwrap(), sy_rep_v);
+
+        // 1.8 replies without the new optional fields still decode.
+        let old_take: TakeReply = serde_json::from_str(r#"{"role":"own"}"#).unwrap();
+        assert_eq!(
+            old_take,
+            TakeReply { role: Role::Own, cols: None, rows: None, transient: None, generation: None, lease: None }
+        );
+        let old_err: WireError = serde_json::from_str(r#"{"code":"not_owner","message":"m"}"#).unwrap();
+        assert_eq!(old_err.owner, None);
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

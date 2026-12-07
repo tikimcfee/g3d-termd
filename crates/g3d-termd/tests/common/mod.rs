@@ -253,6 +253,10 @@ pub fn subscribe(c: &mut Client, id: &str, role: Role, flow: Option<Flow>) -> Su
         flow,
         cols: None,
         rows: None,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
     }))
     .unwrap()
 }
@@ -366,6 +370,10 @@ pub fn sub_req(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Optio
         flow,
         cols: size.map(|s| s.0),
         rows: size.map(|s| s.1),
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
     })
 }
 

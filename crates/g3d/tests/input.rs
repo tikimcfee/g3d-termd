@@ -108,6 +108,10 @@ impl Hex {
                 flow: None,
                 cols: None,
                 rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
             }))
             .unwrap();
         let mut h = Hex { c, out: Vec::new() };
@@ -212,6 +216,10 @@ fn sink(socket: &Path, id: &str, setup: &str, file: &Path) -> Client {
             flow: None,
             cols: None,
             rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
         }))
         .unwrap();
     let mut seen = Vec::new();

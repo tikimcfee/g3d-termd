@@ -2192,10 +2192,29 @@ would trade it back and forth. **Every other viewer scales**: it draws the owner
 whatever cell size fits its own window, with bars where the shapes differ. A client that draws
 from its own emulator can do that with what it is sent today (the `size` events, each `REPAINT`'s
 size); a client that can't draw (`g3d attach` in a real terminal: raw bytes can be neither scaled
-nor clipped) says so and offers `--take`, as below. Decided by the operator, 2026-11-27. Not
-built, and additive when they are: a viewport hint (a subscriber saying what its own window is,
-shown in the status document), size policies beside the explicit take, and a rectangle of cells
-for a viewer that can't draw (`cells`, not built).
+nor clipped) says so and offers `--take`, as below. Decided by the operator, 2026-11-27.
+
+Protocol **1.9** builds on this rule with zero timers:
+
+- **`if_vacant`** (`take_if_vacant`): `subscribe` (as `own`) and `take` check ownership before
+  resizing and refuse with `owned` (`error.owner`) without touching the PTY size.
+- **Timerless transient leases** (`transient_take`): `transient: true` records `pre_lease_size`
+  and `prior_owner` (inherited across chained transient takes) and returns a generation-scoped
+  hex `lease` token. `release` restores `pre_lease_size` and reinstates `prior_owner` (with its
+  original `want_flow`) in place; `unsubscribe` and connection EOF (`SIGKILL` / drop) restore
+  immediately (0 ms) and leave an inert `last_lease` recall record for the same `generation`
+  (invalidated by any explicit `take`, `subscribe` as `own`, `resize`, `release`, terminal close,
+  or brain `upgrade`, where the cut restores `pre_lease_size` before encoding the unchanged
+  `G3DBLOB1` handoff blob).
+- **`release`**: demotes any owner in place to `attach` (`lossy`), keeping the size for a durable
+  owner unless `restore` is given.
+- **`viewport`**: advisory per-subscriber `(cols, rows)` surfaced in `status`; never resizes.
+- **`sync`**: an input-ordered barrier (`{handle}` → `{ok, seq}`) working on `mode: "none"` too,
+  waiting behind this connection's in-flight `paste` chunk and queued in `p.held` behind any
+  earlier input held by another writer's open streaming `paste`.
+
+Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that
+can't draw (`cells`, not built).
 
 ## `g3d`: attach from any terminal
 

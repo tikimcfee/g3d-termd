@@ -41,7 +41,7 @@ fn the_set_then_each_terminal_as_it_is_created() {
     let d = Daemon::start();
     let mut c = d.client();
     assert!(c.welcome.features.iter().any(|f| f == "terminals_follow"));
-    assert_eq!(c.welcome.proto, [1, 8]);
+    assert!(c.welcome.proto >= [1, 8]);
     let t1 = create(&mut c, "t1", SLEEPER, 80, 24);
     let mut f = d.client();
     let set = f.terminals_follow().unwrap();

@@ -41,25 +41,8 @@ fn handshake_refuses_another_major() {
 
     let c = d.client();
     assert_eq!(c.welcome.proto, PROTO);
-    assert_eq!(
-        c.welcome.features,
-        vec![
-            "raw",
-            "view",
-            "capture",
-            "status",
-            "upgrade",
-            "env",
-            "key",
-            "paste",
-            "option_as_alt",
-            "mouse",
-            "paste_stream",
-            "capture_grid",
-            "terminals_follow"
-        ]
-    );
-    assert_eq!(c.welcome.proto, [1, 8]);
+    assert_eq!(c.welcome.features, DAEMON_FEATURES);
+    assert_eq!(c.welcome.proto, [1, 9]);
     // 1.1: the namespace's identity, the brain's generation, the holder.
     assert_eq!(c.welcome.instance.as_ref().map(String::len), Some(16));
     assert_eq!(c.welcome.generation, Some(1));
@@ -2485,4 +2468,1145 @@ fn a_namespace_holds_no_more_terminals_than_its_next_brain_can_take_back() {
     assert_eq!(again.code(), Some(code::TOO_MANY), "{again}");
     let _: Empty = c.request(Op::Kill(Kill { id: "t0".into(), signal: None })).unwrap();
     let _: CreateReply = c.request(two_screens("in-its-place")).expect("a terminal in the place of the one that ended");
+}
+
+// ============================================================================
+// Protocol 1.9: if_vacant, timerless transient leases, release, viewport, sync
+// ============================================================================
+
+fn term_size(c: &mut Client, id: &str) -> (u16, u16) {
+    let l: ListReply = c.request(Op::List).unwrap();
+    let t = l.terminals.iter().find(|t| t.id == id).unwrap_or_else(|| panic!("no terminal {id}"));
+    (t.cols, t.rows)
+}
+
+fn sub_1_9(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Option<(u16, u16)>) -> Subscribe {
+    Subscribe {
+        id: id.into(),
+        mode,
+        role,
+        history_rows: None,
+        flow,
+        cols: size.map(|s| s.0),
+        rows: size.map(|s| s.1),
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
+    }
+}
+
+fn wire_err(e: g3d::ClientError) -> WireError {
+    match e {
+        g3d::ClientError::Wire(w) => w,
+        other => panic!("expected ClientError::Wire, got {other:?}"),
+    }
+}
+
+/// Waits on `status_follow` events (no sleep/poll loops) until `pred` matches a status document.
+fn wait_status(f: &mut Client, mut pred: impl FnMut(&Status) -> bool) -> Status {
+    f.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    loop {
+        let frame = f.next_frame().unwrap();
+        if frame.ty == ty::EVENT
+            && frame.stream == 0
+            && let Event::Status(doc) = serde_json::from_slice::<Event>(&frame.payload).unwrap()
+            && pred(&doc)
+        {
+            return *doc;
+        }
+    }
+}
+
+fn follow_status(d: &Daemon) -> Client {
+    let mut f = d.client();
+    let _: StatusFollowReply = f.request(Op::StatusFollow(StatusFollow { interval_ms: Some(20) })).unwrap();
+    f
+}
+
+/// (1.9) `if_vacant: true` on `subscribe` (as `own`) and `take` is evaluated before `set_size`:
+/// when another connection owns the terminal it refuses with `code::OWNED` and `error.owner`
+/// without touching the PTY size (even if the requested size would fail `too_large`). A caller
+/// already owning passes `if_vacant: true`, and vacant terminals accept it.
+#[test]
+fn protocol_1_9_if_vacant_checks_before_resize_and_reports_owner() {
+    const REFUSED: (u16, u16) = (4093, 4091);
+    let d = Daemon::start();
+    let mut a = Client::connect(&d.socket, "wall-durable/1.0").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(a.welcome.proto, PROTO);
+    for feat in ["take_if_vacant", "release", "transient_take", "viewport", "sync"] {
+        assert!(a.welcome.features.iter().any(|f| f == feat), "missing feature {feat}: {:?}", a.welcome.features);
+    }
+
+    create(&mut a, "t", &["sleep", "100"], 120, 40);
+
+    // Invalid 1.9 option combinations return bad_request before touching anything.
+    let mut bad = sub_1_9("t", Mode::None, Role::Attach, None, None);
+    bad.if_vacant = Some(true);
+    assert_eq!(a.request::<SubscribeReply>(Op::Subscribe(bad)).unwrap_err().code(), Some(code::BAD_REQUEST));
+    let mut bad2 = sub_1_9("t", Mode::None, Role::Own, None, None);
+    bad2.lease = Some("deadbeef".into());
+    assert_eq!(a.request::<SubscribeReply>(Op::Subscribe(bad2)).unwrap_err().code(), Some(code::BAD_REQUEST));
+
+    // Vacant terminal: subscribe as own with if_vacant succeeds.
+    let mut sa_req = sub_1_9("t", Mode::None, Role::Own, None, Some((127, 40)));
+    sa_req.if_vacant = Some(true);
+    let sa: SubscribeReply = a.request(Op::Subscribe(sa_req)).unwrap();
+    assert_eq!((sa.cols, sa.rows, sa.transient, sa.generation), (127, 40, Some(false), Some(1)));
+    assert_eq!(sa.lease, None);
+
+    // Learn A's conn id from status.
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let a_conn = st.terminals[0].subscribers[0].conn;
+
+    // Another client subscribing as own with if_vacant: refused `owned` + OwnerInfo, size untouched.
+    let mut b = Client::connect(&d.socket, "viewer-b/1.0").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut sb_own = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    sb_own.if_vacant = Some(true);
+    let err = wire_err(b.request::<SubscribeReply>(Op::Subscribe(sb_own)).unwrap_err());
+    assert_eq!(err.code, code::OWNED);
+    assert_eq!(err.owner, Some(OwnerInfo { conn: a_conn, client: "wall-durable/1.0".into(), transient: false }));
+    assert_eq!(term_size(&mut a, "t"), (127, 40));
+
+    // Even with TEST_RESIZE_FAILS, if_vacant runs BEFORE set_size, returning `owned`, not `too_large`.
+    let mut sb_refused = sub_1_9("t", Mode::None, Role::Own, None, Some(REFUSED));
+    sb_refused.if_vacant = Some(true);
+    let err = wire_err(b.request::<SubscribeReply>(Op::Subscribe(sb_refused)).unwrap_err());
+    assert_eq!(err.code, code::OWNED, "if_vacant must run before set_size: {err}");
+    assert_eq!(term_size(&mut a, "t"), (127, 40));
+
+    // B subscribes as attach and tries `take { if_vacant: true }` with normal size and REFUSED size.
+    let sb = subscribe(&mut b, "t", Role::Attach, None);
+    for (c, r) in [(48, 28), REFUSED] {
+        let err = wire_err(
+            b.request::<TakeReply>(Op::Take(Take {
+                handle: sb.handle,
+                cols: Some(c),
+                rows: Some(r),
+                if_vacant: Some(true),
+                ..Default::default()
+            }))
+            .unwrap_err(),
+        );
+        assert_eq!(err.code, code::OWNED);
+        assert_eq!(err.owner, Some(OwnerInfo { conn: a_conn, client: "wall-durable/1.0".into(), transient: false }));
+        assert_eq!(term_size(&mut a, "t"), (127, 40));
+    }
+
+    // Current durable owner passes `if_vacant: true` on `take` (durable self-take).
+    let r: TakeReply = a
+        .request(Op::Take(Take {
+            handle: sa.handle,
+            cols: Some(130),
+            rows: Some(42),
+            if_vacant: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!((r.role, r.cols, r.rows, r.transient, r.lease), (Role::Own, Some(130), Some(42), Some(false), None));
+    assert_eq!(term_size(&mut a, "t"), (130, 42));
+
+    // B force-takes transiently; now C's `if_vacant` reports `transient: true` and B's client.
+    let tk_b: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_b.transient, Some(true));
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let b_conn = st.terminals[0].subscribers.iter().find(|s| s.role == Role::Own).unwrap().conn;
+    let mut c = Client::connect(&d.socket, "viewer-c/1.0").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut sc_req = sub_1_9("t", Mode::None, Role::Own, None, Some((90, 30)));
+    sc_req.if_vacant = Some(true);
+    let err = wire_err(c.request::<SubscribeReply>(Op::Subscribe(sc_req)).unwrap_err());
+    assert_eq!(err.code, code::OWNED);
+    assert_eq!(err.owner, Some(OwnerInfo { conn: b_conn, client: "viewer-b/1.0".into(), transient: true }));
+    assert_eq!(term_size(&mut a, "t"), (48, 28));
+
+    // B (already owning transiently) passes `if_vacant: true` on transient self re-take.
+    let tk_b2: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(50),
+            rows: Some(30),
+            if_vacant: Some(true),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_b2.lease, tk_b.lease);
+    assert_eq!(term_size(&mut a, "t"), (50, 30));
+}
+
+/// (1.9) Transient lease lifecycle + `release` (transient & durable) + `prior_owner` reinstatement
+/// with its original `want_flow` (`block` and `lossy`) + durable disconnect never restoring.
+#[test]
+fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    create(&mut a, "t", &["sleep", "100"], 127, 40);
+
+    // Durable owner A with default flow (`want_flow: None` -> `Flow::Block`).
+    let sa = subscribe(&mut a, "t", Role::Own, None);
+    let mut b = Client::connect(&d.socket, "phone-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let sb = subscribe(&mut b, "t", Role::Attach, None);
+
+    // Non-owner cannot release.
+    assert_eq!(
+        b.request::<ReleaseReply>(Op::Release(Release { handle: sb.handle, restore: None })).unwrap_err().code(),
+        Some(code::NOT_OWNER)
+    );
+
+    // B takes transient lease at 48x28.
+    let tk: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(
+        (tk.role, tk.cols, tk.rows, tk.transient, tk.generation),
+        (Role::Own, Some(48), Some(28), Some(true), Some(1))
+    );
+    let token = tk.lease.expect("transient take returns hex lease token");
+    assert_eq!(token.len(), 32);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // A hears `role: attach` before `size: 48x28`, and status shows A demoted to lossy.
+    let mut a_seen = Seen::default();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
+    assert!(r_pos < s_pos, "demoted owner hears role before size: {:?}", a_seen.events);
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let sub_a = st.terminals[0].subscribers.iter().find(|s| s.client == "wall-a").unwrap();
+    assert_eq!((sub_a.role, sub_a.flow), (Role::Attach, Flow::Lossy));
+
+    // Invalid restore size on release -> bad_request, nothing changed.
+    assert_eq!(
+        b.request::<ReleaseReply>(Op::Release(Release {
+            handle: sb.handle,
+            restore: Some(Size { cols: 0, rows: 24 })
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BAD_REQUEST)
+    );
+
+    // B calls `release`: B gets REPLY (role: attach, 127x40) then `size`; A gets `role: own` then `size`.
+    let rel_req = b.send_request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    let mut b_order = Vec::new();
+    while !(b_order.contains(&"reply") && b_order.contains(&"size")) {
+        let f = b.next_frame().unwrap();
+        match f.ty {
+            ty::REPLY => {
+                let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(h.req, rel_req);
+                let rep: ReleaseReply = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(rep, ReleaseReply { role: Role::Attach, cols: 127, rows: 40 });
+                b_order.push("reply");
+            }
+            ty::EVENT => {
+                if let Event::Size { cols: 127, rows: 40, .. } = serde_json::from_slice(&f.payload).unwrap() {
+                    b_order.push("size");
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(b_order, ["reply", "size"]);
+
+    a_seen.events.clear();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 127, rows: 40, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 127, rows: 40, .. })).unwrap();
+    assert!(r_pos < s_pos, "reinstated prior_owner hears role(own) before size: {:?}", a_seen.events);
+
+    // A's original `want_flow` (None -> Block) is restored, and B is demoted to Attach/Lossy.
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let sub_a = st.terminals[0].subscribers.iter().find(|s| s.client == "wall-a").unwrap();
+    let sub_b = st.terminals[0].subscribers.iter().find(|s| s.client == "phone-b").unwrap();
+    assert_eq!((sub_a.role, sub_a.flow), (Role::Own, Flow::Block));
+    assert_eq!((sub_b.role, sub_b.flow), (Role::Attach, Flow::Lossy));
+
+    // Intentional `release` cleared `last_lease`: B trying to recall with `if_vacant: true` is refused `owned`.
+    let err = wire_err(
+        b.request::<TakeReply>(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            if_vacant: Some(true),
+            transient: Some(true),
+            lease: Some(token),
+        }))
+        .unwrap_err(),
+    );
+    assert_eq!(err.code, code::OWNED);
+
+    // Durable `release` without `restore` keeps size and leaves ownership vacant.
+    let rel_a: ReleaseReply = a.request(Op::Release(Release { handle: sa.handle, restore: None })).unwrap();
+    assert_eq!(rel_a, ReleaseReply { role: Role::Attach, cols: 127, rows: 40 });
+    let l: ListReply = a.request(Op::List).unwrap();
+    assert_eq!(l.terminals[0].subscribers.own, 0);
+
+    // Durable owner with explicit `flow: Some(Flow::Lossy)` keeps `Lossy` after transient reinstatement.
+    let mut c = Client::connect(&d.socket, "wall-lossy").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let sc = subscribe(&mut c, "t", Role::Own, Some(Flow::Lossy));
+    let _: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(60),
+            rows: Some(20),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let _: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    let sub_c = st.terminals[0].subscribers.iter().find(|s| s.client == "wall-lossy").unwrap();
+    assert_eq!((sub_c.role, sub_c.flow), (Role::Own, Flow::Lossy));
+
+    // Durable `release` WITH explicit `restore` resizes and leaves vacant.
+    let rel_c: ReleaseReply =
+        c.request(Op::Release(Release { handle: sc.handle, restore: Some(Size { cols: 100, rows: 30 }) })).unwrap();
+    assert_eq!(rel_c, ReleaseReply { role: Role::Attach, cols: 100, rows: 30 });
+    assert_eq!(term_size(&mut a, "t"), (100, 30));
+
+    // Durable `Detach` never restores size.
+    let _: TakeReply =
+        c.request(Op::Take(Take { handle: sc.handle, cols: Some(90), rows: Some(25), ..Default::default() })).unwrap();
+    drop(c);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "t" && t.subscribers.iter().all(|s| s.role != Role::Own))
+    });
+    assert_eq!(term_size(&mut a, "t"), (90, 25), "durable detach must not restore size");
+}
+
+/// Helper process for `protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall`.
+/// In an ordinary `cargo test` run it returns immediately.
+#[test]
+fn sigkill_lease_helper() {
+    let Ok(sock) = std::env::var("G3D_TEST_LEASE_SOCK") else { return };
+    use std::io::{Read, Write};
+    let mut c = Client::connect(std::path::Path::new(&sock), "sigkill-lessee").unwrap();
+    let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    req.transient = Some(true);
+    let rep: SubscribeReply = c.request(Op::Subscribe(req)).unwrap();
+    println!("\nLEASE={}", rep.lease.expect("lease token"));
+    std::io::stdout().flush().unwrap();
+    // Hold the socket open until parent SIGKILLs us.
+    let mut b = [0u8; 1];
+    let _ = std::io::stdin().read(&mut b);
+}
+
+/// (1.9) `SIGKILL` of a process holding a transient lease (and `Unsubscribe`) restores
+/// `pre_lease_size` and reinstates `prior_owner` immediately (0 ms, no timer), and saves an inert
+/// `last_lease` recall token that passes `if_vacant: true` in the same generation even after
+/// automatic EOF reinstatement.
+#[test]
+fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "desktop-wall").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    create(&mut wall, "t", &["sleep", "100"], 120, 35);
+    let _sw = subscribe(&mut wall, "t", Role::Own, None);
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Spawn a separate process that takes a transient lease at 48x28, then SIGKILL it.
+    let exe = std::env::current_exe().unwrap();
+    let mut child = KillOnDrop(
+        Command::new(exe)
+            .args(["--exact", "sigkill_lease_helper", "--nocapture", "--test-threads=1"])
+            .env("G3D_TEST_LEASE_SOCK", &d.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut reader = BufReader::new(child.0.stdout.take().unwrap());
+    let token = loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "helper exited before printing LEASE=");
+        if let Some((_, tok)) = line.trim().split_once("LEASE=") {
+            break tok.to_owned();
+        }
+    };
+
+    // Wall observed demotion + 48x28.
+    let mut w_seen = Seen::default();
+    read_until(&mut wall, &mut w_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    assert!(w_seen.events.contains(&Event::Role { role: Role::Attach }));
+    assert_eq!(term_size(&mut wall, "t"), (48, 28));
+
+    // SIGKILL the lessee process: kernel closes its socket -> immediate EOF restore.
+    child.0.kill().unwrap();
+    let _ = child.0.wait().unwrap();
+
+    w_seen.events.clear();
+    read_until(&mut wall, &mut w_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let r_pos = w_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let s_pos = w_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(r_pos < s_pos);
+    assert_eq!(term_size(&mut wall, "t"), (120, 35));
+
+    // Same-generation reconnect with `lease` token + `if_vacant: true` passes even though `wall`
+    // was automatically reinstated, preserving the original token and pre_lease_size (120x35).
+    let mut reconn = Client::connect(&d.socket, "phone-reconn").unwrap();
+    reconn.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let sr = subscribe(&mut reconn, "t", Role::Attach, None);
+    let tk: TakeReply = reconn
+        .request(Op::Take(Take {
+            handle: sr.handle,
+            cols: Some(52),
+            rows: Some(22),
+            if_vacant: Some(true),
+            transient: Some(true),
+            lease: Some(token.clone()),
+        }))
+        .unwrap();
+    assert_eq!(tk.lease.as_deref(), Some(token.as_str()));
+    assert_eq!((tk.cols, tk.rows, tk.transient, tk.generation), (Some(52), Some(22), Some(true), Some(1)));
+
+    // `Unsubscribe` also restores immediately and saves `last_lease`.
+    w_seen.events.clear();
+    let _: Empty = reconn.request(Op::Unsubscribe(HandleOnly { handle: sr.handle })).unwrap();
+    read_until(&mut wall, &mut w_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    assert!(w_seen.events.contains(&Event::Role { role: Role::Own }));
+
+    // Recall via direct `subscribe { role: own, if_vacant: true, transient: true, lease }` works too.
+    let mut sub_recall = sub_1_9("t", Mode::None, Role::Own, None, Some((46, 26)));
+    sub_recall.if_vacant = Some(true);
+    sub_recall.transient = Some(true);
+    sub_recall.lease = Some(token.clone());
+    let sr2: SubscribeReply = reconn.request(Op::Subscribe(sub_recall)).unwrap();
+    assert_eq!(sr2.lease.as_deref(), Some(token.as_str()));
+    assert_eq!((sr2.cols, sr2.rows), (46, 26));
+
+    // Explicit `release` restores 120x35, reinstates wall, and clears `last_lease`.
+    let rel: ReleaseReply = reconn.request(Op::Release(Release { handle: sr2.handle, restore: None })).unwrap();
+    assert_eq!(rel, ReleaseReply { role: Role::Attach, cols: 120, rows: 35 });
+    let err = wire_err(
+        reconn
+            .request::<TakeReply>(Op::Take(Take {
+                handle: sr2.handle,
+                cols: Some(46),
+                rows: Some(26),
+                if_vacant: Some(true),
+                transient: Some(true),
+                lease: Some(token),
+            }))
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, code::OWNED);
+}
+
+/// (1.9) Every invalidation cause clears `last_lease`: explicit `take` (durable & new transient),
+/// explicit `subscribe` as `own`, explicit `resize`, explicit `release`, terminal close, and
+/// brain `upgrade` (`generation` G -> G+1, which also restores `pre_lease_size` at the cut).
+#[test]
+fn protocol_1_9_last_lease_invalidation_matrix() {
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let instance = wall.welcome.instance.clone().unwrap();
+    create(&mut wall, "t", &["sleep", "100"], 110, 32);
+    let sw = subscribe(&mut wall, "t", Role::Own, None);
+
+    // Helper: take a transient lease on a fresh client, unsubscribe to save `last_lease`, return token.
+    let take_and_drop = |d: &Daemon, wall: &mut Client, cols: u16, rows: u16| -> String {
+        let mut p = d.client();
+        let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((cols, rows)));
+        req.transient = Some(true);
+        let rep: SubscribeReply = p.request(Op::Subscribe(req)).unwrap();
+        let tok = rep.lease.unwrap();
+        let _: Empty = p.request(Op::Unsubscribe(HandleOnly { handle: rep.handle })).unwrap();
+        // Wait for wall to be reinstated so ordering is deterministic.
+        let mut seen = Seen::default();
+        read_until(wall, &mut seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+        tok
+    };
+    let assert_recall_owned = |d: &Daemon, tok: &str| {
+        let mut c = d.client();
+        let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+        req.if_vacant = Some(true);
+        req.transient = Some(true);
+        req.lease = Some(tok.to_owned());
+        assert_eq!(c.request::<SubscribeReply>(Op::Subscribe(req)).unwrap_err().code(), Some(code::OWNED));
+    };
+
+    // 1. Invalidation by explicit `take` (durable, even by the reinstated owner).
+    let tok = take_and_drop(&d, &mut wall, 48, 28);
+    let _: TakeReply = wall.request(Op::Take(Take { handle: sw.handle, ..Default::default() })).unwrap();
+    assert_recall_owned(&d, &tok);
+
+    // 2. Invalidation by explicit `resize` (reinstated owner resizes).
+    let tok = take_and_drop(&d, &mut wall, 48, 28);
+    let _: Empty = wall.request(Op::Resize(Resize { handle: sw.handle, cols: 112, rows: 34 })).unwrap();
+    assert_recall_owned(&d, &tok);
+
+    // 3. Invalidation by explicit `subscribe { role: Own }` (durable AND non-recall transient).
+    let tok = take_and_drop(&d, &mut wall, 48, 28);
+    let mut tr_other = d.client();
+    let mut tr_sub = sub_1_9("t", Mode::None, Role::Own, None, Some((64, 24)));
+    tr_sub.transient = Some(true);
+    let str_rep: SubscribeReply = tr_other.request(Op::Subscribe(tr_sub)).unwrap();
+    assert_recall_owned(&d, &tok);
+    let _: ReleaseReply = tr_other.request(Op::Release(Release { handle: str_rep.handle, restore: None })).unwrap();
+    drop(tr_other);
+
+    let tok = take_and_drop(&d, &mut wall, 48, 28);
+    let mut other = d.client();
+    let so: SubscribeReply = other.request(sub_req("t", Mode::None, Role::Own, None, Some((100, 30)))).unwrap();
+    assert_recall_owned(&d, &tok);
+
+    // 3b. Invalidation by explicit non-recall transient `take` by another subscriber.
+    let tok = take_and_drop(&d, &mut other, 48, 28);
+    let mut taker = d.client();
+    let staker = subscribe(&mut taker, "t", Role::Attach, None);
+    let _: TakeReply = taker
+        .request(Op::Take(Take {
+            handle: staker.handle,
+            cols: Some(54),
+            rows: Some(26),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_recall_owned(&d, &tok);
+    let _: ReleaseReply = taker.request(Op::Release(Release { handle: staker.handle, restore: None })).unwrap();
+    drop(taker);
+
+    // 4. Invalidation by explicit `release` (reinstated owner releases -> terminal vacant at 100x30).
+    //    Reconnecting with stale `tok` does NOT recall: gets a NEW token and pre_lease_size = 100x30.
+    let tok = take_and_drop(&d, &mut other, 48, 28);
+    let _: ReleaseReply = other.request(Op::Release(Release { handle: so.handle, restore: None })).unwrap();
+    let mut stale = d.client();
+    let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((50, 25)));
+    req.if_vacant = Some(true);
+    req.transient = Some(true);
+    req.lease = Some(tok.clone());
+    let rep: SubscribeReply = stale.request(Op::Subscribe(req)).unwrap();
+    assert_ne!(rep.lease.as_deref(), Some(tok.as_str()), "stale token must mint a fresh lease, not recall");
+    let rel: ReleaseReply = stale.request(Op::Release(Release { handle: rep.handle, restore: None })).unwrap();
+    assert_eq!((rel.cols, rel.rows), (100, 30));
+    drop(stale);
+    drop(other);
+
+    // 5. Invalidation by terminal close + recreate with the same id.
+    let _: TakeReply = wall
+        .request(Op::Take(Take { handle: sw.handle, cols: Some(110), rows: Some(32), ..Default::default() }))
+        .unwrap();
+    let tok = take_and_drop(&d, &mut wall, 48, 28);
+    let _: Empty = wall.request(Op::Kill(Kill { id: "t".into(), signal: None })).unwrap();
+    create(&mut wall, "t", &["sleep", "100"], 110, 32);
+    let _sw2 = subscribe(&mut wall, "t", Role::Own, None);
+    assert_recall_owned(&d, &tok);
+
+    // 6. Brain `upgrade` (generation 1 -> 2): active transient lease restores `pre_lease_size`
+    //    (110x32) at the cut without blob format changes, and generation 2 cannot recall old lease.
+    let mut lessee = d.client();
+    let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    req.transient = Some(true);
+    let rep: SubscribeReply = lessee.request(Op::Subscribe(req)).unwrap();
+    let upg_tok = rep.lease.unwrap();
+    assert_eq!(term_size(&mut wall, "t"), (48, 28));
+
+    let upg: UpgradeReply = wall.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    // Wait for `ERROR restart` on wall (event-driven: cut + commit finished).
+    loop {
+        match wall.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart, got {e}"),
+        }
+    }
+    drop(wall);
+    drop(lessee);
+
+    let mut after = d.reconnect(&instance);
+    assert_eq!(after.welcome.generation, Some(2));
+    assert_eq!(term_size(&mut after, "t"), (110, 32), "upgrade cut must restore pre_lease_size before handoff");
+
+    // In generation 2, presenting `upg_tok` does NOT recall: with another owner, `if_vacant` refuses `owned`.
+    let _sa = subscribe(&mut after, "t", Role::Own, None);
+    assert_recall_owned(&d, &upg_tok);
+}
+
+/// (1.9) Chained transient takes preserve original `pre_lease_size` & durable `prior_owner`;
+/// self-resize/re-take keeps lease state; durable owner transient take is `bad_request`;
+/// prior owner taking transiently doesn't self-reinstate; self-promotion to durable clears lease.
+#[test]
+fn protocol_1_9_chained_transients_self_resize_and_durable_guard() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    create(&mut a, "t", &["sleep", "100"], 120, 36);
+    let sa = subscribe(&mut a, "t", Role::Own, None);
+
+    // Durable owner calling `take { transient: true }` -> `bad_request`, size untouched.
+    assert_eq!(
+        a.request::<TakeReply>(Op::Take(Take {
+            handle: sa.handle,
+            cols: Some(40),
+            rows: Some(20),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BAD_REQUEST)
+    );
+    assert_eq!(term_size(&mut a, "t"), (120, 36));
+
+    // B takes transiently (50x25), then C displaces B transiently (42x22): inherits 120x36 & A.
+    let mut b = d.client();
+    let sb = subscribe(&mut b, "t", Role::Attach, None);
+    let tk_b: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(50),
+            rows: Some(25),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let mut c = d.client();
+    let sc = subscribe(&mut c, "t", Role::Attach, None);
+    let tk_c: TakeReply = c
+        .request(Op::Take(Take {
+            handle: sc.handle,
+            cols: Some(42),
+            rows: Some(22),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_ne!(tk_c.lease, tk_b.lease);
+
+    // B hears demotion (`role: attach`).
+    let mut b_seen = Seen::default();
+    read_until(&mut b, &mut b_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Attach }));
+
+    // C self-resizes via `resize` AND self re-takes transiently: keeps token, 120x36, and prior_owner A.
+    let _: Empty = c.request(Op::Resize(Resize { handle: sc.handle, cols: 44, rows: 24 })).unwrap();
+    let tk_c2: TakeReply = c
+        .request(Op::Take(Take {
+            handle: sc.handle,
+            cols: Some(46),
+            rows: Some(26),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_c2.lease, tk_c.lease);
+
+    // C releases -> restores original 120x36 and reinstates original durable owner A (not B!).
+    let mut a_seen = Seen::default();
+    let rel: ReleaseReply = c.request(Op::Release(Release { handle: sc.handle, restore: None })).unwrap();
+    assert_eq!(rel, ReleaseReply { role: Role::Attach, cols: 120, rows: 36 });
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+
+    // Edge case: A (original durable owner) takes transiently while B holds transient lease ->
+    // A must NOT reinstate itself on its own `release`; ownership becomes vacant at 120x36.
+    let _: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(50),
+            rows: Some(25),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let _: TakeReply = a
+        .request(Op::Take(Take {
+            handle: sa.handle,
+            cols: Some(60),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let rel_a: ReleaseReply = a.request(Op::Release(Release { handle: sa.handle, restore: None })).unwrap();
+    assert_eq!(rel_a, ReleaseReply { role: Role::Attach, cols: 120, rows: 36 });
+    assert_eq!(a.request::<ListReply>(Op::List).unwrap().terminals[0].subscribers.own, 0);
+
+    // Transient lessee promoting itself to durable clears the lease: subsequent Detach does not restore.
+    let _: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(70),
+            rows: Some(24),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let promo: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(72),
+            rows: Some(25),
+            transient: Some(false),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!((promo.transient, promo.lease), (Some(false), None));
+    drop(b);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "t" && t.subscribers.iter().all(|s| s.role != Role::Own))
+    });
+    assert_eq!(term_size(&mut a, "t"), (72, 25));
+}
+
+/// (1.9) Restore failure (`too_large`): on explicit `release`, caller keeps ownership and gets
+/// `ok: false, too_large`; on `Detach`, lease is dropped, `prior_owner` is reinstated at the
+/// current size, and `restore_failed` is recorded in `status.errors`.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn protocol_1_9_restore_failure_too_large_on_release_and_detach() {
+    let d = Daemon::start_env(&["--idle-exit", "0"], &[("G3D_TERMD_TEST_RESIZE_FAIL_FILE", "fail-resize")]);
+    let fail_file = d.dir.join("fail-resize");
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    create(&mut a, "t", &["sleep", "100"], 80, 24);
+    let sa = subscribe(&mut a, "t", Role::Own, None);
+
+    let mut b = Client::connect(&d.socket, "phone-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let sb = subscribe(&mut b, "t", Role::Attach, None);
+    let tk: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(20),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let token = tk.lease.unwrap();
+
+    // Explicit `restore` hitting TEST_RESIZE_FAILS keeps ownership on B.
+    let err = b
+        .request::<ReleaseReply>(Op::Release(Release {
+            handle: sb.handle,
+            restore: Some(Size { cols: 4093, rows: 4091 }),
+        }))
+        .unwrap_err();
+    assert_eq!(err.code(), Some(code::TOO_LARGE));
+    assert_eq!(term_size(&mut a, "t"), (48, 20));
+    assert_eq!(
+        a.request::<Empty>(Op::Resize(Resize { handle: sa.handle, cols: 90, rows: 24 })).unwrap_err().code(),
+        Some(code::NOT_OWNER)
+    );
+
+    // Arm the resize-fail hook: `release` trying to restore `pre_lease_size` (80x24) fails
+    // `too_large` and B keeps ownership.
+    std::fs::write(&fail_file, "1").unwrap();
+    let err = b.request::<ReleaseReply>(Op::Release(Release { handle: sb.handle, restore: None })).unwrap_err();
+    assert_eq!(err.code(), Some(code::TOO_LARGE));
+    assert_eq!(term_size(&mut a, "t"), (48, 20));
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st.terminals[0].subscribers.iter().find(|s| s.client == "phone-b").unwrap().role, Role::Own);
+
+    // Drain A's backlog before dropping B so we wait cleanly on A's reinstatement event.
+    let mut a_seen = Seen::default();
+    for f in a.take_backlog() {
+        a_seen.take(&f);
+    }
+    a_seen.events.clear();
+
+    // Drop B (`Detach`) while restore still fails: drops lease, reinstates A at current size
+    // (48x20), records `restore_failed` in `status.errors`, and leaves no recallable `last_lease`.
+    drop(b);
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+    assert_eq!(term_size(&mut a, "t"), (48, 20));
+
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    assert!(
+        st.errors.iter().any(|e| e.code == "restore_failed" && e.id.as_deref() == Some("t")),
+        "expected restore_failed in status.errors: {:?}",
+        st.errors
+    );
+    assert_eq!(st.terminals[0].subscribers.iter().find(|s| s.client == "wall-a").unwrap().role, Role::Own);
+
+    // Disarm hook and confirm `last_lease` was dropped on restore_failed.
+    std::fs::remove_file(&fail_file).unwrap();
+    let mut c = d.client();
+    let mut req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 20)));
+    req.if_vacant = Some(true);
+    req.transient = Some(true);
+    req.lease = Some(token);
+    assert_eq!(c.request::<SubscribeReply>(Op::Subscribe(req)).unwrap_err().code(), Some(code::OWNED));
+}
+
+/// (1.9) `viewport` op (and `subscribe.viewport`) records advisory per-subscriber dimensions in
+/// `status` without ever resizing the PTY. Works on `watch`, `attach`, and `own`.
+#[test]
+fn protocol_1_9_viewport_advisory_in_status_never_resizes() {
+    let d = Daemon::start();
+    let mut a = Client::connect(&d.socket, "owner-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    create(&mut a, "t", &["sleep", "100"], 120, 40);
+
+    // `subscribe.viewport` on attach + `Op::Viewport` on watch and own.
+    let sa = subscribe(&mut a, "t", Role::Own, None);
+    let mut b = Client::connect(&d.socket, "attach-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut sb_req = sub_1_9("t", Mode::None, Role::Attach, None, None);
+    sb_req.viewport = Some(Size { cols: 48, rows: 28 });
+    let sb: SubscribeReply = b.request(Op::Subscribe(sb_req)).unwrap();
+
+    let mut w = Client::connect(&d.socket, "watch-w").unwrap();
+    w.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let sw = subscribe(&mut w, "t", Role::Watch, None);
+
+    // Before `viewport` is set on `owner-a` and `watch-w`, raw status omits `viewport`.
+    let raw = a.request_raw(Op::Status).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let subs = v["status"]["terminals"][0]["subscribers"].as_array().unwrap();
+    assert!(subs.iter().find(|s| s["client"] == "owner-a").unwrap().get("viewport").is_none());
+    assert_eq!(
+        subs.iter().find(|s| s["client"] == "attach-b").unwrap()["viewport"],
+        serde_json::json!({"cols": 48, "rows": 28})
+    );
+
+    // Set viewport via `Op::Viewport` on watch, own, and update on attach.
+    let _: Empty = w.request(Op::Viewport(Viewport { handle: sw.handle, cols: 80, rows: 24 })).unwrap();
+    let _: Empty = a.request(Op::Viewport(Viewport { handle: sa.handle, cols: 140, rows: 45 })).unwrap();
+    let _: Empty = b.request(Op::Viewport(Viewport { handle: sb.handle, cols: 64, rows: 32 })).unwrap();
+
+    // Invalid viewport sizes and unsubscribed handle are refused.
+    assert_eq!(
+        b.request::<Empty>(Op::Viewport(Viewport { handle: sb.handle, cols: 0, rows: 24 })).unwrap_err().code(),
+        Some(code::BAD_REQUEST)
+    );
+    assert_eq!(
+        b.request::<Empty>(Op::Viewport(Viewport { handle: 999, cols: 80, rows: 24 })).unwrap_err().code(),
+        Some(code::NO_TERMINAL)
+    );
+
+    // Status reflects all three viewports and PTY size never moved.
+    assert_eq!(term_size(&mut a, "t"), (120, 40));
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let vp_of = |name: &str| st.terminals[0].subscribers.iter().find(|s| s.client == name).unwrap().viewport;
+    assert_eq!(vp_of("owner-a"), Some(Size { cols: 140, rows: 45 }));
+    assert_eq!(vp_of("attach-b"), Some(Size { cols: 64, rows: 32 }));
+    assert_eq!(vp_of("watch-w"), Some(Size { cols: 80, rows: 24 }));
+}
+
+/// (1.9) `sync` works on `mode: "none"`, orders strictly behind prior `INPUT` `EVENT error`s,
+/// behind this connection's own stalled streaming `paste` chunk, and behind held input during
+/// another writer's open streaming `paste` (answering only once the paste ends and the held input
+/// flushes, with `seq` covering the paste bytes).
+#[test]
+fn protocol_1_9_sync_ordering_mode_none_errors_and_open_paste() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--input-buffer",
+        "4096",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let mut sf = follow_status(&d);
+
+    // Part A: `mode: "none"` + `INPUT` error ordering + missing subscription errors.
+    let mut watch_none = d.client();
+    create(&mut watch_none, "echo", &["sh", "-c", "stty raw -echo; printf 'READY\\n'; exec cat"], 80, 24);
+    assert_eq!(
+        watch_none.request::<SyncReply>(Op::Sync(HandleOnly { handle: 9999 })).unwrap_err().code(),
+        Some(code::NO_TERMINAL)
+    );
+    let sw_raw_conn = &mut d.client();
+    let sw_raw = subscribe(sw_raw_conn, "echo", Role::Watch, None);
+    let mut raw_seen = Seen::default();
+    read_until(sw_raw_conn, &mut raw_seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    // Unsubscribed client gets `not_subscribed` for live handle.
+    assert_eq!(
+        watch_none.request::<SyncReply>(Op::Sync(HandleOnly { handle: sw_raw.handle })).unwrap_err().code(),
+        Some(code::NOT_SUBSCRIBED)
+    );
+
+    // Watch (`mode: "none"`): `INPUT` -> `EVENT error (read_only)` strictly before `SyncReply`.
+    let wn: SubscribeReply = watch_none.request(sub_req("echo", Mode::None, Role::Watch, None, None)).unwrap();
+    watch_none.input(wn.handle, b"nope").unwrap();
+    let sy: SyncReply = watch_none.request(Op::Sync(HandleOnly { handle: wn.handle })).unwrap();
+    assert!(sy.seq > 0);
+    let backlog = watch_none.take_backlog();
+    assert!(
+        backlog.iter().any(|f| {
+            f.ty == ty::EVENT
+                && f.stream == wn.handle
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Error { ref code, .. }) if code == code::READ_ONLY)
+        }),
+        "read_only EVENT error must arrive before SyncReply: {backlog:?}"
+    );
+
+    // Attach (`mode: "none"`): oversized `INPUT` (> 4096 B) -> `EVENT error (input_full)` before `SyncReply`.
+    let mut c = d.client();
+    let sc: SubscribeReply = c.request(sub_req("echo", Mode::None, Role::Attach, None, None)).unwrap();
+    c.input(sc.handle, &vec![b'x'; 5000]).unwrap();
+    let _: SyncReply = c.request(Op::Sync(HandleOnly { handle: sc.handle })).unwrap();
+    let backlog = c.take_backlog();
+    assert!(
+        backlog.iter().any(|f| {
+            f.ty == ty::EVENT
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Error { ref code, .. }) if code == code::INPUT_FULL)
+        }),
+        "input_full EVENT error must arrive before SyncReply: {backlog:?}"
+    );
+
+    // Part B: `sync` during another writer's open streaming paste waits until that paste ends and
+    // the held input flushes to the PTY, with `seq` covering the paste bytes.
+    let mut w = d.client();
+    let sw: SubscribeReply = w.request(sub_req("echo", Mode::None, Role::Attach, None, None)).unwrap();
+    let out_start = raw_seen.output.len();
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "FIRST".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    read_until(sw_raw_conn, &mut raw_seen, 10, |s| contains(&s.output[out_start..], b"FIRST"));
+    let seq_after_first = raw_seen.next_seq.unwrap();
+
+    // C sends `INPUT "HELD"` (held behind W's open paste) then `Sync` (pipelined without blocking test thread).
+    c.input(sc.handle, b"HELD").unwrap();
+    let sync_req = c.send_request(Op::Sync(HandleOnly { handle: sc.handle })).unwrap();
+    // Wait on status event until C's 4 bytes are confirmed held in `p.held` before W sends SECOND.
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "echo" && t.input_queued == 4));
+
+    // W sends a second paste chunk and we wait until the program echoes it (`seq_after_second`).
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "SECOND".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    read_until(sw_raw_conn, &mut raw_seen, 10, |s| contains(&s.output[out_start..], b"FIRSTSECOND"));
+    let seq_after_second = raw_seen.next_seq.unwrap();
+    assert!(seq_after_second > seq_after_first);
+    assert!(!contains(&raw_seen.output[out_start..], b"HELD"), "HELD must stay behind open paste");
+
+    // While W's paste is still open, C must NOT have received SyncReply yet (non-blocking check).
+    c.stream().set_nonblocking(true).unwrap();
+    let mut peek = [0u8; 1];
+    let early = std::io::Read::read(&mut c.stream(), &mut peek);
+    assert!(
+        matches!(early, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "sync answered while held input was still behind another writer's open paste: {early:?}"
+    );
+    c.stream().set_nonblocking(false).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+
+    // W finishes the paste: held "HELD" flushes, then C's SyncReply arrives with seq >= seq_after_second.
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: String::new(), allow_unsafe: None, more: Some(false) }))
+        .unwrap();
+    let f = c.next_frame().unwrap();
+    assert_eq!(f.ty, ty::REPLY);
+    let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+    assert!(head.ok && head.req == sync_req, "{head:?}");
+    let sy: SyncReply = serde_json::from_slice(&f.payload).unwrap();
+    assert!(
+        sy.seq >= seq_after_second,
+        "sync seq {} must cover paste bytes echoed up to {} (started at {})",
+        sy.seq,
+        seq_after_second,
+        seq_after_first
+    );
+    read_until(sw_raw_conn, &mut raw_seen, 10, |s| contains(&s.output[out_start..], b"FIRSTSECONDHELD"));
+    assert_eq!(&raw_seen.output[out_start..], b"FIRSTSECONDHELD");
+
+    // Rejected INPUT during another writer's open paste still delivers `EVENT error` before `SyncReply`.
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "OPEN".into(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    c.input(sc.handle, &vec![b'y'; 5000]).unwrap();
+    let _: SyncReply = c.request(Op::Sync(HandleOnly { handle: sc.handle })).unwrap();
+    let backlog = c.take_backlog();
+    assert!(
+        backlog.iter().any(|f| {
+            f.ty == ty::EVENT
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Error { ref code, .. }) if code == code::INPUT_FULL)
+        }),
+        "rejected INPUT during open paste must deliver EVENT error before SyncReply: {backlog:?}"
+    );
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: String::new(), allow_unsafe: None, more: Some(false) }))
+        .unwrap();
+
+    // Part C: `sync` behind this connection's OWN stalled streaming `paste` chunk (waiting on
+    // `--input-buffer 4096`) answers strictly after that chunk's `WrittenReply`.
+    let fifo = d.dir.join("go.fifo");
+    let out = d.dir.join("paste.out");
+    let st = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(st.success(), "mkfifo failed");
+    const HALF: usize = 128 * 1024;
+    let total = HALF * 2;
+    let script = format!(
+        "stty raw -echo; printf 'READY\\n'; read _ < '{}'; exec head -c {total} > '{}'",
+        fifo.display(),
+        out.display()
+    );
+    let mut p = d.client();
+    create(&mut p, "stalled", &["sh", "-c", &script], 80, 24);
+    let sp = subscribe(&mut p, "stalled", Role::Attach, None);
+    let mut p_seen = Seen::default();
+    read_until(&mut p, &mut p_seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    // Use 128 KiB chunks (far above kernel PTY input buffer and 4096 B `--input-buffer`): chunk 1
+    // enters `self.input` (since it was empty) and leaves > 4096 B queued, so chunk 2 stalls in
+    // `p.waiting` until the program unblocks on the FIFO and starts reading.
+    let chunk_a = "A".repeat(HALF);
+    let chunk_b = "B".repeat(HALF);
+    let _: WrittenReply = p
+        .request(Op::Paste(Paste { handle: sp.handle, text: chunk_a.clone(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    let paste_req = p
+        .send_request(Op::Paste(Paste {
+            handle: sp.handle,
+            text: chunk_b.clone(),
+            allow_unsafe: None,
+            more: Some(false),
+        }))
+        .unwrap();
+    let sync_req2 = p.send_request(Op::Sync(HandleOnly { handle: sp.handle })).unwrap();
+
+    // Confirm chunk 2 is genuinely waiting for room (`paste.idle_since` is `None`) before unblocking.
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "stalled" && t.paste.as_ref().is_some_and(|p| p.idle_since.is_none()))
+    });
+
+    // Unblock the program via the FIFO (event-driven, no sleeps) and verify reply order:
+    // paste chunk reply strictly before sync reply, and all 256 KiB reach the program intact.
+    std::fs::write(&fifo, b"\n").unwrap();
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
+        let f = p.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            assert!(h.ok, "{h:?}");
+            replies.push(h.req);
+        } else {
+            p_seen.take(&f);
+        }
+    }
+    assert_eq!(replies, [paste_req, sync_req2], "sync must answer strictly after own stalled paste chunk");
+    read_until(&mut p, &mut p_seen, 10, |s| s.closed);
+    let got = std::fs::read(&out).unwrap();
+    assert_eq!(got.len(), total);
+    assert!(got[..HALF] == *chunk_a.as_bytes() && got[HALF..] == *chunk_b.as_bytes());
+}
+
+/// (1.9) A protocol 1.8 client (sending `HELLO [1, 8]` and omitting all 1.9 fields) works
+/// unchanged, and a 1.8 durable `take` without `cols`/`rows` during an active transient lease
+/// clears the lease so the current size stays durable.
+#[test]
+fn protocol_1_8_client_compatibility() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+    let mut modern = d.client();
+    create(&mut modern, "t", &["sleep", "100"], 120, 40);
+    let mut tr_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    tr_req.transient = Some(true);
+    let _tr: SubscribeReply = modern.request(Op::Subscribe(tr_req)).unwrap();
+
+    // Raw 1.8 client connects with `proto: [1, 8]` and sends 1.8 JSON payloads (no 1.9 fields).
+    let mut sock = UnixStream::connect(&d.socket).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut dec = FrameDecoder::default();
+    let mut buf = [0u8; 4096];
+    let mut next_frame = |s: &mut UnixStream| -> frame::Frame {
+        loop {
+            if let Some(f) = dec.next_frame().unwrap() {
+                return f;
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            dec.feed(&buf[..n]);
+        }
+    };
+
+    sock.write_all(&frame::encode(ty::HELLO, 0, br#"{"proto":[1,8],"client":"legacy-1.8"}"#)).unwrap();
+    let wf = next_frame(&mut sock);
+    assert_eq!(wf.ty, ty::WELCOME);
+    let w: Welcome = serde_json::from_slice(&wf.payload).unwrap();
+    assert_eq!(w.proto, [1, 9]);
+
+    // 1.8 `subscribe` as attach: reply has no 1.9-only fields (`transient`, `generation`, `lease`).
+    sock.write_all(&frame::encode(
+        ty::REQUEST,
+        0,
+        br#"{"req":1,"op":"subscribe","id":"t","mode":"none","role":"attach"}"#,
+    ))
+    .unwrap();
+    let rf = loop {
+        let f = next_frame(&mut sock);
+        if f.ty == ty::REPLY {
+            break f;
+        }
+    };
+    let v: serde_json::Value = serde_json::from_slice(&rf.payload).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v.get("transient").is_none() && v.get("generation").is_none() && v.get("lease").is_none(), "{v}");
+    let handle = v["handle"].as_u64().unwrap();
+
+    // 1.8 `take` with no cols/rows during active transient lease -> durable, clears lease.
+    let take_json = format!(r#"{{"req":2,"op":"take","handle":{handle}}}"#);
+    sock.write_all(&frame::encode(ty::REQUEST, 0, take_json.as_bytes())).unwrap();
+    let tf = loop {
+        let f = next_frame(&mut sock);
+        if f.ty == ty::REPLY {
+            break f;
+        }
+    };
+    let tv: serde_json::Value = serde_json::from_slice(&tf.payload).unwrap();
+    assert_eq!(tv["ok"], true);
+    assert_eq!(tv["role"], "own");
+    assert_eq!(tv["transient"], false);
+
+    // Dropping the 1.8 durable owner does NOT restore 120x40 (size stays 48x28).
+    drop(sock);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "t" && t.subscribers.iter().all(|s| s.role != Role::Own))
+    });
+    assert_eq!(term_size(&mut modern, "t"), (48, 28));
 }

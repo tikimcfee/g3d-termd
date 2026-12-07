@@ -38,7 +38,14 @@ temporary directory.
   terminal keeps its pace), `take` freeing a wedged blocking owner (and the frame order of `take`
   and subscribe-as-own; a `take` with a size from one reading the old size's bytes before the
   `size` event, and no more than 256 KiB of them when the program is a `yes`: eight takes, each
-  measured from where the wedged terminal stood), a late subscriber told `modes` and the title, a blocking owner and
+  measured from where the wedged terminal stood; protocol 1.9 `if_vacant` checked pre-resize
+  returning `owned` + `error.owner`, timerless transient leases with immediate `release` /
+  `unsubscribe` / `SIGKILL`-EOF / `upgrade`-cut restore and `prior_owner` `want_flow`
+  reinstatement, same-generation `last_lease` recall and invalidation by explicit `take` /
+  `subscribe` as `own` / `resize` / `release` / close / `upgrade`, chained transients, `too_large`
+  restore failure and `restore_failed` in `status.errors`, advisory `viewport` in `status`, `sync`
+  ordered behind `INPUT` errors, own stalled streaming paste and another writer's open streaming
+  paste, and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an
   unwritable log), stop, a daemonized

@@ -30,7 +30,8 @@ temporary directory.
   each on a private socket (`CARGO_TARGET_TMPDIR`; process state and RSS read with `ps`, so they
   measure on macOS too):
   repaints replayed into a fresh libghostty equal the live screen (primary and alternate, modes,
-  cursor, title), one `INPUT` of 256 KiB reaching a raw program whole (past the kernel's PTY input
+  cursor, title; and after a stream cut mid-CSI, mid-OSC, mid-DCS, or inside an open DEC 2026
+  synchronized-update frame), one `INPUT` of 256 KiB reaching a raw program whole (past the kernel's PTY input
   queue), a subscribe cut mid-escape-sequence, the resize event's exact seq, queries
   answered once, `view` anchoring, history rows, a lossy subscriber resynced (one `lagged`, its
   repaint, the state), two stalled clients beside a BEL+title flood (daemon RSS bounded, the
@@ -148,7 +149,8 @@ temporary directory.
   `g3d send`/`key`/`paste` against a private daemon, and 64 MiB through `g3d paste` into
   `cat > file` byte for byte, bracketed and not (`crates/g3d/tests/input.rs`);
   and `g3d attach`/`watch`/`--take` driven through a real PTY (repaint, typing, no query reaching
-  the outer terminal, detach; both riding an upgrade, a holder's upgrade and a brain crash; `g3d
+  the outer terminal, detach; `ERROR exiting` and `stop` ending cleanly without reconnecting;
+  ownership demotion exiting 3 vs clean detach 0; both riding an upgrade, a holder's upgrade and a brain crash; `g3d
   upgrade --holder` failing at once, saying so, when the namespace ends in its commit), `g3d new` sending its
   environment as the base (a stale `DISPLAY` and `FOO` arrive, `REX_SESSION` doesn't; `-e`;
   `--clean` taking the session's fresh `DISPLAY`; `-e NAME` with a non-UTF-8 value refused; a

@@ -54,9 +54,10 @@ What the first daemon had, and where it departs from the plan below:
   `--take` owns the size and follows `SIGWINCH`), `watch` (`Ctrl-C` or the detach chord
   quits), `ls`, `new` (starts the daemon if needed), `capture`, `kill`, `stop`. Attach
   subscribes `flow: "lossy"` even with `--take`, so a slow tty never stalls the program.
-  When another client takes the terminal, `attach --take` ends (`[another client took
+  When another client takes the terminal, `attach --take` ends with exit code 3 (`[another client took
   <id>; attach again]`): its window no longer sets the size, so its raw view would wrap
-  wrong. A plain `attach` stays through ownership changes.
+  wrong, and the non-zero status keeps callers from treating demotion as a clean detach (exit 0).
+  A plain `attach` stays through ownership changes.
 - **Gates**: see [CHECKS.md](./CHECKS.md).
 - **Not done in S1**: the resize-at-a-live-prompt comparison against a client's emulator
   (the "resize clearing prompt lines" risk below), and `g3d attach` under vim and Claude Code
@@ -2217,9 +2218,13 @@ for a viewer that can't draw (`cells`, not built).
   as `g3d status --follow` does: on `ERROR restart` or a dropped
   connection, reconnect (`start::reconnect` in the `g3d` crate, the one implementation), check the
   instance, `subscribe` again by id with the same role (`--take` takes the size again), and let the
-  `REPAINT` redraw. Keys typed meanwhile are dropped. It ends with `[<id> exited]` when the
-  terminal ended meanwhile (`no_terminal`), and with a message when the namespace is gone or no
-  engine answers within `--reconnect-window` (30 s, `G3D_RECONNECT_WINDOW`);
+  `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` the namespace is leaving
+  on purpose, so `attach` exits `0` at once without entering reconnect. It also exits `0` on clean
+  detach (`Ctrl-\ Ctrl-\`, EOF, `watch` `Ctrl-C`) and when the terminal ends (`closed`, or
+  `no_terminal` after a restart, `[<id> exited]`); it exits `3` when `--take` is demoted because
+  another client took ownership (`[another client took <id>; attach again]`), `2` on invalid
+  command-line arguments (clap), and `1` on connection, daemon, or I/O errors (including when no
+  engine answers within `--reconnect-window`, 30 s, `G3D_RECONNECT_WINDOW`);
 - `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
   the ops;
 - `g3d send <id> [text]` types bytes as given (stdin when no text: tmux's `send-keys -l`),

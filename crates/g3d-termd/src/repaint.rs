@@ -11,11 +11,12 @@ use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::style::{Style, StyleColor, Underline};
 
-/// Every repaint starts here: leave the alternate screen, soft-reset, put back the modes a
-/// soft reset leaves alone (autowrap on; mouse reporting, focus events, bracketed paste and
-/// Kitty keyboard flags off), then home and clear. The formatter then sets every mode that
+/// Every repaint starts here: abort any unfinished escape sequence (CAN, ST), end any open
+/// synchronized-update frame (DEC 2026), leave the alternate screen, soft-reset, put back the
+/// modes a soft reset leaves alone (autowrap on; mouse reporting, focus events, bracketed paste
+/// and Kitty keyboard flags off), then home and clear. The formatter then sets every mode that
 /// differs from its default, so the viewer ends in termd's state whatever it held before.
-const PREAMBLE: &[u8] = b"\x1b[?1049l\x1b[!p\x1b[?7h\
+const PREAMBLE: &[u8] = b"\x18\x1b\\\x1b[?2026l\x1b[?1049l\x1b[!p\x1b[?7h\
 \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
 \x1b[?1004l\x1b[?2004l\x1b[=0;1u\x1b[H\x1b[2J";
 

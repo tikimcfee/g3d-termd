@@ -353,6 +353,9 @@ pub fn reconnect(
             Err(e) if not_running(&e) => {
                 return Err("nothing listens any more: the namespace and its terminals are gone".into());
             }
+            Err(e) if e.code() == Some(g3d_wire::code::EXITING) => {
+                return Err(e.to_string());
+            }
             Err(e) if Instant::now() >= until => return Err(format!("no termd engine answered for {window:?}: {e}")),
             Err(_) => {}
         }

@@ -473,6 +473,7 @@ mod tests {
     #[test]
     fn keeps_everything_else() {
         let kept: &[&[u8]] = &[
+            b"\x18\x1b\\\x1b[?2026l",
             b"\x1b[1;31mred\x1b[0m",
             b"\x1b[?1049h",
             b"\x1b[?2004h",

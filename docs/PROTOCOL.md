@@ -1157,10 +1157,12 @@ Writing the VT bytes to an emulator (or a real terminal) of `cols` × `rows` mak
 show what termd's emulator shows, so the `OUTPUT` that follows parses correctly. A
 repaint:
 
-1. leaves the alternate screen (`CSI ? 1049 l`) and soft-resets (`CSI ! p`, which
-   resets modes, styles and margins but not colours or scrollback), then puts back what a
-   soft reset leaves alone: autowrap on (`CSI ? 7 h`), mouse reporting, focus events and
-   bracketed paste off, Kitty keyboard flags 0 (`CSI = 0 ; 1 u`),
+1. aborts any unfinished escape sequence (`CAN`, `0x18`, then `ST`, `ESC \`) and ends
+   synchronized output (`CSI ? 2026 l`), then leaves the alternate screen (`CSI ? 1049 l`)
+   and soft-resets (`CSI ! p`, which resets modes, styles and margins but not colours or
+   scrollback), and puts back what a soft reset leaves alone: autowrap on (`CSI ? 7 h`),
+   mouse reporting, focus events and bracketed paste off, Kitty keyboard flags 0
+   (`CSI = 0 ; 1 u`),
 2. homes the cursor and clears the screen (`CSI H`, `CSI 2 J`),
 3. with `history_rows` > 0, first prints that many scrollback rows (styled text) so
    they scroll into the client's own scrollback, then clears again,
@@ -1173,8 +1175,9 @@ repaint:
 6. ends with the program's unfinished escape sequence, if `seq` fell in the middle of
    one, so the first `OUTPUT` byte continues it.
 
-A repaint never turns on synchronized output (mode 2026), even if the program had it
-on: a client would wait for an end that already happened.
+A repaint always clears synchronized output (mode 2026) and never turns it on, even if
+the program had it on: a client would otherwise wait for an end that already happened or
+was lost when its stream broke.
 
 A repaint can only rebuild the screen being shown. While a program is on the alternate
 screen, the primary screen behind it is not in the repaint. When the program leaves the

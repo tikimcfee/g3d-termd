@@ -111,7 +111,7 @@ impl Outer {
         let name = ptsname(&master, Vec::new()).unwrap();
         let slave = rustix::fs::open(
             name.as_c_str(),
-            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY,
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )
         .unwrap();
@@ -185,6 +185,109 @@ impl Outer {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Event-driven wait for `needle` on the PTY master using `poll(2)` (no sleeps).
+    fn expect_poll(&mut self, needle: &[u8], secs: u64) {
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut buf = [0u8; 65536];
+        loop {
+            if self.seen.windows(needle.len()).any(|w| w == needle) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "never saw {:?}; outer terminal got {:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&self.seen)
+            );
+            let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: valid single pollfd owned here.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll master: {e}");
+            }
+            assert!(
+                rc > 0,
+                "never saw {:?}; outer terminal got {:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&self.seen)
+            );
+            match rustix::io::read(&self.master, &mut buf) {
+                Ok(0) | Err(rustix::io::Errno::IO) => {
+                    assert!(
+                        self.seen.windows(needle.len()).any(|w| w == needle),
+                        "PTY reached EOF before {:?}; outer terminal got {:?}",
+                        String::from_utf8_lossy(needle),
+                        String::from_utf8_lossy(&self.seen)
+                    );
+                    return;
+                }
+                Ok(n) => self.seen.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::AGAIN) => {
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        assert!(
+                            self.seen.windows(needle.len()).any(|w| w == needle),
+                            "PTY hung up before {:?}; outer terminal got {:?}",
+                            String::from_utf8_lossy(needle),
+                            String::from_utf8_lossy(&self.seen)
+                        );
+                        return;
+                    }
+                }
+                Err(e) => panic!("read master: {e}"),
+            }
+        }
+    }
+
+    /// Event-driven wait for the PTY to reach EOF (all slave fds closed when `g3d` exits) and then
+    /// reap the process via blocking `wait()` (no sleeps).
+    fn wait_exit_event(&mut self, secs: u64) -> std::process::ExitStatus {
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut buf = [0u8; 65536];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "g3d did not exit within {secs} s; outer terminal got {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: valid single pollfd owned here.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll master: {e}");
+            }
+            assert!(
+                rc > 0,
+                "g3d did not exit within {secs} s; outer terminal got {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            match rustix::io::read(&self.master, &mut buf) {
+                Ok(0) | Err(rustix::io::Errno::IO) => break,
+                Ok(n) => self.seen.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::AGAIN) => {
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        break;
+                    }
+                }
+                Err(e) => panic!("read master: {e}"),
+            }
+        }
+        self.child.wait().unwrap()
     }
 }
 
@@ -845,4 +948,212 @@ fn upgrade_holder_rescue_cli_times_out_on_wedged_brain_and_rescues() {
     assert_eq!(st.status.daemon.brain.last_start.reason, "crash");
     assert_eq!(st.status.terminals.len(), 1);
     assert_eq!(st.status.terminals[0].id, "a");
+}
+
+fn scrub_attach_env(cmd: &mut Command) {
+    for k in ["CLAUDECODE", "AI_AGENT", "AGENT_NAME", "G3D_TERMD_SOCKET", "G3D_RECONNECT_WINDOW", "G3D_DETACH_KEY"] {
+        cmd.env_remove(k);
+    }
+}
+
+/// `g3d attach` exits cleanly (status 0) on `ERROR exiting` without entering `start::reconnect`,
+/// and exits cleanly when a real scratch daemon stops (`Op::Stop`). No sleeps: waits on PTY
+/// `poll(2)`, socket frames, and process exit.
+#[test]
+fn attach_exits_on_exiting_without_reconnecting() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    // 1. Wire-level proof: a listener accepts the first connection, completes HELLO/WELCOME +
+    //    subscribe + REPAINT, then sends `ERROR exiting` and closes the connection while keeping
+    //    the listening socket bound. Any reconnect attempt increments `reconnects`.
+    let dir = mkdtemp("g3d-exit");
+    let sock = dir.join("termd-exit.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let (send_exit_tx, send_exit_rx) = mpsc::channel::<()>();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let reconnects = Arc::new(AtomicUsize::new(0));
+    let stopping_srv = stopping.clone();
+    let reconnects_srv = reconnects.clone();
+
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = ln.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut next_frame = |s: &mut UnixStream| -> Frame {
+            loop {
+                if let Some(f) = dec.next_frame().unwrap() {
+                    return f;
+                }
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "client closed before expected frame");
+                dec.feed(&buf[..n]);
+            }
+        };
+
+        let hello = next_frame(&mut s);
+        assert_eq!(hello.ty, ty::HELLO);
+        let welcome = Welcome {
+            proto: PROTO,
+            daemon: "g3d-termd/test".into(),
+            engine: "mock".into(),
+            ns: Some("exit-test".into()),
+            pid: Some(std::process::id()),
+            features: DAEMON_FEATURES.map(String::from).to_vec(),
+            max_frame: frame::DEFAULT_MAX_FRAME as u64,
+            instance: Some("inst-exiting-001".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
+
+        let req_frame = next_frame(&mut s);
+        assert_eq!(req_frame.ty, ty::REQUEST);
+        let req: Request = serde_json::from_slice(&req_frame.payload).unwrap();
+        let sub_reply = SubscribeReply { handle: 1, role: Role::Attach, seq: 5, cols: 80, rows: 24 };
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply })).unwrap();
+        let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
+        s.write_all(&frame::encode_repaint(1, head, b"READY")).unwrap();
+
+        // Wait until `g3d attach` has displayed READY, then deliver `ERROR exiting`.
+        if send_exit_rx.recv().is_err() {
+            return;
+        }
+        let err = WireError::new(
+            code::EXITING,
+            "the namespace is leaving (stop): its terminals are ended and nothing will listen here",
+        );
+        s.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        drop(s);
+
+        // Keep accepting until teardown signals `stopping`: any connection before then is an
+        // unwanted reconnect attempt by `g3d attach`.
+        for conn in ln.incoming() {
+            let Ok(_conn) = conn else { break };
+            if stopping_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            reconnects_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut o = Outer::spawn_with(&sock, &["--reconnect-window", "30", "attach", "t"], 80, 24, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    o.expect_poll(b"READY", 5);
+    send_exit_tx.send(()).unwrap();
+    let st = o.wait_exit_event(5);
+
+    stopping.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let out = String::from_utf8_lossy(&o.seen);
+    assert_eq!(st.code(), Some(0), "g3d attach must exit 0 on ERROR exiting; got {st:?}, output: {out:?}");
+    assert_eq!(
+        reconnects.load(Ordering::SeqCst),
+        0,
+        "g3d attach must not reconnect after ERROR exiting; output: {out:?}"
+    );
+    assert!(out.contains("exiting") && out.contains("(stop)"), "expected exiting notice, got: {out:?}");
+
+    // 2. Real scratch daemon receiving `stop`: `g3d attach` exits 0 promptly without waiting out
+    //    its reconnect window.
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    let mut o = Outer::spawn_with(&d.socket, &["--reconnect-window", "30", "attach", "t"], 80, 24, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    o.expect_poll(b"READY", 5);
+    let _: Empty = c.request(Op::Stop).unwrap();
+    let st = o.wait_exit_event(5);
+    assert_eq!(st.code(), Some(0), "g3d attach must exit 0 when scratch daemon stops; got {st:?}");
+    assert_eq!(c.next_frame().unwrap_err().code(), Some(code::EXITING));
+}
+
+/// Ownership demotion (`attach --take` when another client takes ownership) exits with a distinct
+/// non-zero status (`3`), while a clean `Ctrl-\ Ctrl-\` detach exits `0`. No sleeps.
+#[test]
+fn attach_demotion_exits_nonzero_and_clean_detach_exits_zero() {
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "test").unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+
+    // 1. Clean Ctrl-\ Ctrl-\ detach on `attach --take` exits 0.
+    let mut owned = Outer::spawn_with(&d.socket, &["attach", "t", "--take"], 80, 24, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    owned.expect_poll(b"READY", 5);
+    owned.type_(b"\x1c\x1c");
+    let st = owned.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&owned.seen);
+    assert_eq!(st.code(), Some(0), "clean detach with --take must exit 0; output: {out:?}");
+    assert!(out.contains("[detached from t]"), "expected detach notice, got: {out:?}");
+
+    // 2. Clean Ctrl-\ Ctrl-\ detach on plain `attach` exits 0.
+    let mut plain = Outer::spawn_with(&d.socket, &["attach", "t"], 80, 24, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    plain.expect_poll(b"READY", 5);
+    plain.type_(b"\x1c\x1c");
+    let st = plain.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&plain.seen);
+    assert_eq!(st.code(), Some(0), "clean detach must exit 0; output: {out:?}");
+    assert!(out.contains("[detached from t]"), "expected detach notice, got: {out:?}");
+
+    // 3. Ownership demotion: another client takes ownership -> `attach --take` exits 3 (distinct
+    //    from 0 clean detach, 1 operational error, and 2 clap usage error).
+    let mut demoted = Outer::spawn_with(&d.socket, &["attach", "t", "--take"], 80, 24, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    demoted.expect_poll(b"READY", 5);
+    let _: SubscribeReply = c
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: Some(100),
+            rows: Some(30),
+        }))
+        .unwrap();
+    let st = demoted.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&demoted.seen);
+    assert!(!st.success(), "demotion must not exit 0; output: {out:?}");
+    assert_eq!(st.code(), Some(3), "expected distinct demotion exit code 3; got {st:?}, output: {out:?}");
+    assert!(out.contains("[another client took t; attach again]"), "expected demotion notice, got: {out:?}");
+
+    // Terminal stays alive at the new owner's size.
+    let l = list(&d.socket);
+    assert_eq!(l.len(), 1);
+    assert_eq!((l[0].cols, l[0].rows), (100, 30));
+
+    // Confirm CLI argument errors exit 2 so demotion's 3 is distinct from 0, 1, and 2.
+    let mut bad = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut bad);
+    let bad_out = bad.args(["attach", "--no-such-flag", "t"]).output().unwrap();
+    assert_eq!(bad_out.status.code(), Some(2), "clap usage errors must exit 2");
 }

@@ -280,6 +280,86 @@ fn repaint_rebuilds_the_alternate_screen() {
     );
 }
 
+/// A raw-tty viewer whose prior stream broke mid-escape-sequence (CSI, OSC, DCS) or inside an
+/// open DEC 2026 synchronized-update frame recovers cleanly on the next `REPAINT`: replaying the
+/// broken prefix followed by `REPAINT` into a fresh libghostty equals the live screen (and ends
+/// mode 2026 without dispatching the aborted OSC).
+#[test]
+fn repaint_preamble_recovers_from_mid_csi_osc_dcs_and_sync_2026() {
+    let d = Daemon::start();
+    let mut early_c = d.client();
+    let script = concat!(
+        r#"stty -opost; printf '\033]2;live title\007\033[?2004h\033[?1h';"#,
+        r#"printf '\033[31mline 1 \033[1mbold\033[0m\r\n\033[32mline 2\033[0m\r\n';"#,
+        r#"printf '\033[4;5HcursorREADY'; exec cat"#,
+    );
+    create(&mut early_c, "t", &["sh", "-c", script], 60, 12);
+    let _early = subscribe(&mut early_c, "t", Role::Attach, None);
+    let mut truth_seen = Seen::default();
+    read_until(&mut early_c, &mut truth_seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut late_c = d.client();
+    let _late = subscribe(&mut late_c, "t", Role::Watch, None);
+    let mut late_seen = Seen::default();
+    read_until(&mut late_c, &mut late_seen, 10, |s| !s.repaints.is_empty());
+    let (_, repaint_vt) = &late_seen.repaints[0];
+    assert!(
+        repaint_vt.starts_with(b"\x18\x1b\\\x1b[?2026l"),
+        "REPAINT must start with CAN, ST, and DEC 2026 reset; got {:?}",
+        &repaint_vt[..repaint_vt.len().min(24)]
+    );
+
+    let truth = viewer(60, 12, &truth_seen.bytes);
+    let broken_streams: &[(&str, &[u8])] = &[
+        ("mid-csi", b"STALE-CSI\x1b[?1049h\x1b[38;2;255;0"),
+        ("mid-osc-fg", b"STALE-OSC\x1b]10;#ff0000"),
+        ("mid-osc-pwd", b"STALE-PWD\x1b]7;file://workstation/stale"),
+        ("mid-dcs", b"STALE-DCS\x1bP+q54"),
+        ("open-sync-2026", b"STALE-SYNC\x1b[?2026hinside-sync-frame"),
+        ("open-sync-2026-and-mid-csi", b"STALE-BOTH\x1b[?2026hinside\x1b[38;5;"),
+    ];
+    for (label, broken) in broken_streams {
+        let mut combined = Vec::with_capacity(broken.len() + repaint_vt.len());
+        combined.extend_from_slice(broken);
+        combined.extend_from_slice(repaint_vt);
+        let recovered = viewer(60, 12, &combined);
+        assert_eq!(plain(&recovered), plain(&truth), "{label}: plain text differs");
+        assert_eq!(
+            format(&recovered, libghostty_vt::fmt::Format::Vt),
+            format(&truth, libghostty_vt::fmt::Format::Vt),
+            "{label}: styled text differs"
+        );
+        assert_eq!(
+            (recovered.cursor_x().unwrap(), recovered.cursor_y().unwrap()),
+            (truth.cursor_x().unwrap(), truth.cursor_y().unwrap()),
+            "{label}: cursor differs"
+        );
+        assert_eq!(
+            recovered.active_screen().unwrap(),
+            truth.active_screen().unwrap(),
+            "{label}: active screen differs"
+        );
+        assert!(
+            !recovered.mode(libghostty_vt::mode::Mode::SYNC_OUTPUT).unwrap(),
+            "{label}: DEC 2026 synchronized output stayed on after REPAINT"
+        );
+        for m in [
+            libghostty_vt::mode::Mode::BRACKETED_PASTE,
+            libghostty_vt::mode::Mode::CURSOR_VISIBLE,
+            libghostty_vt::mode::Mode::DECCKM,
+            libghostty_vt::mode::Mode::NORMAL_MOUSE,
+            libghostty_vt::mode::Mode::SGR_MOUSE,
+            libghostty_vt::mode::Mode::WRAPAROUND,
+            libghostty_vt::mode::Mode::ORIGIN,
+        ] {
+            assert_eq!(recovered.mode(m).unwrap(), truth.mode(m).unwrap(), "{label}: mode {m:?} differs");
+        }
+        assert_eq!(recovered.title().unwrap(), truth.title().unwrap(), "{label}: title differs");
+        assert_eq!(recovered.fg_color().unwrap(), truth.fg_color().unwrap(), "{label}: fg_color differs");
+        assert_eq!(recovered.pwd().unwrap(), truth.pwd().unwrap(), "{label}: pwd differs");
+    }
+}
+
 #[test]
 fn subscribe_cut_mid_escape_sequence_continues_it() {
     let d = Daemon::start();

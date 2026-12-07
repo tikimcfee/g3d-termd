@@ -82,10 +82,13 @@ enum Cmd {
         json: bool,
     },
     /// Attach this terminal: see the screen, type into it.
+    #[command(
+        after_help = "Exit codes:\n  0  detached cleanly (Ctrl-\\ Ctrl-\\ or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments\n  3  ownership demotion (--take: another client took the terminal)"
+    )]
     Attach {
         id: String,
         /// Own the size: this window's size becomes the terminal's, for every viewer.
-        /// Ends when another client takes the terminal (attach again to take it back).
+        /// Ends with exit code 3 when another client takes the terminal (attach again to take it back).
         #[arg(long)]
         take: bool,
         /// The key pressed twice to detach, as ^X (some keyboard layouts need another).
@@ -517,10 +520,16 @@ fn parse_key(s: &str) -> u8 {
     }
 }
 
+/// Exit status when `g3d attach --take` loses ownership to another client: distinct from 0 (clean
+/// detach, terminal exit, or namespace exiting), 1 (operational error), and 2 (CLI usage error).
+const EXIT_DEMOTED: i32 = 3;
+
 /// What the tty held before attach, put back exactly once on the way out.
 static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
-/// Leaves the viewer's terminal as a shell expects it: main screen, modes off, cleared.
-const RESET: &[u8] = b"\x1b[?1049l\x1b[!p\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
+/// Leaves the viewer's terminal as a shell expects it: any unfinished escape sequence aborted,
+/// synchronized output off, main screen, modes off, cleared.
+const RESET: &[u8] =
+    b"\x18\x1b\\\x1b[?2026l\x1b[?1049l\x1b[!p\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
 \x1b[?1004l\x1b[?2004l\x1b[=0;1u\x1b[0m\x1b[H\x1b[2J";
 
 fn leave(msg: &str, code: i32) -> ! {
@@ -605,6 +614,9 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
             let f = match c.next_frame() {
                 Ok(f) => f,
                 Err(why) => {
+                    if why.code() == Some(code::EXITING) {
+                        leave(&format!("g3d: {why}"), 0);
+                    }
                     let planned = why.code() == Some(code::RESTART);
                     c = start::reconnect(&target, "g3d", planned, instance.as_deref(), window)
                         .unwrap_or_else(|gone| leave(&format!("g3d: {why}; {gone}"), 1));
@@ -616,6 +628,7 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                             handle.store(s.handle, Ordering::SeqCst);
                         }
                         Err(e) if e.code() == Some(code::NO_TERMINAL) => leave(&format!("[{name} exited]"), 0),
+                        Err(e) if e.code() == Some(code::EXITING) => leave(&format!("g3d: {e}"), 0),
                         Err(e) => leave(&format!("g3d: subscribe {name} again after {why}: {e}"), 1),
                     }
                     // The REPAINT that follows starts the screen over.
@@ -644,7 +657,7 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                         leave(&format!("[{name} exited]"), 0);
                     }
                     Ok(Event::Role { role: Role::Attach }) if role == Role::Own => {
-                        leave(&format!("[another client took {name}; attach again]"), 0);
+                        leave(&format!("[another client took {name}; attach again]"), EXIT_DEMOTED);
                     }
                     _ => {}
                 },
@@ -956,6 +969,12 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
             }
         };
         // The engine restarted (or the connection dropped): ride it, as every client does.
+        if why.code() == Some(code::EXITING) {
+            if !json {
+                eprintln!("g3d: {why}");
+            }
+            return;
+        }
         let planned = why.code() == Some(code::RESTART);
         if !json {
             eprintln!("g3d: {why}; reconnecting");

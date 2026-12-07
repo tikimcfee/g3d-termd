@@ -55,6 +55,8 @@ pub struct SlowStats {
     pub restored: Option<&'static str>,
     /// With `restored`: its output the previous brain read and never saved.
     pub unseen: u64,
+    /// (1.9, feature `writer_meta`) Most recent interactive writer still subscribed.
+    pub last_writer: Option<WriterInfo>,
     pub subs: Vec<SubStat>,
 }
 
@@ -431,6 +433,8 @@ impl Hub {
                     saved_seq: (saved != u64::MAX).then_some(saved),
                     processes,
                     paste: s.paste.lock().unwrap().clone(),
+                    owner: i.owner,
+                    last_writer: slow.last_writer.clone(),
                     subscribers: slow
                         .subs
                         .iter()

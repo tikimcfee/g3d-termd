@@ -88,6 +88,11 @@
         "resident": "int",
         "compressed": "int"
       },
+      "owner": {
+        "conn": "int",
+        "client": "string",
+        "transient": "bool"
+      },
       "subscribers": [
         {
           "conn": "int",

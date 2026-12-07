@@ -11,9 +11,9 @@ pub const PROTO: [u32; 2] = [1, 9];
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
-/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`, `viewport`
-/// and `sync` (1.9).
-pub const DAEMON_FEATURES: [&str; 18] = [
+/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`, `viewport`,
+/// `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9).
+pub const DAEMON_FEATURES: [&str; 21] = [
     "raw",
     "view",
     "capture",
@@ -32,6 +32,9 @@ pub const DAEMON_FEATURES: [&str; 18] = [
     "transient_take",
     "viewport",
     "sync",
+    "owner_meta",
+    "writer_meta",
+    "mouse_grab",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -73,12 +76,21 @@ pub struct HolderInfo {
     pub version: String,
 }
 
-/// (1.9) The current owner of a terminal (carried on `code: "owned"` replies and `EVENT owner`).
+/// (1.9) The current owner of a terminal (carried on `code: "owned"` replies, `EVENT owner`,
+/// `list`, and `status`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerInfo {
     pub conn: u64,
     pub client: String,
     pub transient: bool,
+}
+
+/// (1.9, feature `writer_meta`) The connection that most recently wrote interactive input to a
+/// terminal (carried on `EVENT writer` and `status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterInfo {
+    pub conn: u64,
+    pub client: String,
 }
 
 /// (1.9) A terminal or viewer size in columns and rows (`release.restore`, `viewport`, `status`).
@@ -788,6 +800,12 @@ pub struct StatusTerminal {
     /// (1.5) The paste streaming into it now, absent when none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paste: Option<StatusPaste>,
+    /// (1.9, feature `owner_meta`) Current owner of the terminal, absent when vacant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerInfo>,
+    /// (1.9, feature `writer_meta`) Most recent interactive writer still subscribed, absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_writer: Option<WriterInfo>,
     pub subscribers: Vec<StatusSubscriber>,
 }
 
@@ -1184,6 +1202,9 @@ pub struct TermInfo {
     pub seq: u64,
     pub created_at: u64,
     pub subscribers: SubscriberCounts,
+    /// (1.9, feature `owner_meta`) Current owner of the terminal, absent when vacant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerInfo>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1414,6 +1435,16 @@ pub enum Event {
     },
     Role {
         role: Role,
+    },
+    /// (1.9, feature `owner_meta`) Current owner of the terminal (`null` when vacant).
+    Owner {
+        #[serde(default)]
+        owner: Option<OwnerInfo>,
+    },
+    /// (1.9, feature `writer_meta`) Edge-triggered last writer (`null` when cleared or none).
+    Writer {
+        #[serde(default)]
+        writer: Option<WriterInfo>,
     },
     Lagged {
         dropped: u64,

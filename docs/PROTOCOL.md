@@ -28,9 +28,11 @@ in 1.8: the set of terminals followed as events (`terminals_follow`, `terminals_
 marked **(1.9)** is new in 1.9: vacant-only ownership checks (`if_vacant` on `subscribe` and
 `take`, the `owned` code, feature `take_if_vacant`), timerless transient leases (`transient` and
 `lease` on `subscribe` and `take`, feature `transient_take`), releasing ownership in place
-(`release`, feature `release`), advisory subscriber viewports (`viewport`, feature `viewport`), and
-input-ordered barriers (`sync`, feature `sync`). The daemon speaks all of 1.9 and announces
-`proto` `[1, 9]`.
+(`release`, feature `release`), advisory subscriber viewports (`viewport`, feature `viewport`),
+input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live owner metadata and
+`owner` events (`owner_meta`), edge-triggered `writer` events and `last_writer` (`writer_meta`), and
+timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). The daemon speaks all of 1.9
+and announces `proto` `[1, 9]`.
 
 ## At a glance
 
@@ -190,7 +192,10 @@ The first frame a client sends is `HELLO`:
 ```
 
 - `proto`: `[major, minor]` the client speaks. Required.
-- `client`: a free-form name for logs. Required.
+- `client`: a free-form name for logs and metadata. Required. (1.9) The daemon sanitizes `client`
+  once on `HELLO`: C0/C1 controls, DEL, and Unicode bidi/format characters (and line/paragraph
+  separators) are stripped, and the result is clipped to at most 128 UTF-8 bytes on a character
+  boundary.
 
 The daemon replies `WELCOME`:
 
@@ -198,7 +203,7 @@ The daemon replies `WELCOME`:
 {"proto": [1, 9], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "viewport", "sync"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -213,7 +218,8 @@ The daemon replies `WELCOME`:
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
-  `release`, `transient_take`, `viewport`, `sync` (1.9), `cells` (packed cells, reserved).
+  `release`, `transient_take`, `viewport`, `sync`, `owner_meta`, `writer_meta`, `mouse_grab`
+  (1.9), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -408,7 +414,8 @@ kept no record answers an empty `env`. An unknown id is `no_terminal`.
 ```
 
 `argv` is what runs, as `create` answered it (the resolved path first). `created_at` is Unix epoch
-milliseconds. `title` is the last OSC 0/2 title. Only live
+milliseconds. `title` is the last OSC 0/2 title. (1.9, feature `owner_meta`) `owner` (`{"conn",
+"client", "transient"}`) names the current owner and is absent when ownership is vacant. Only live
 terminals are listed: a terminal leaves the list when its program exits. (1.8) To learn when the
 list changes without asking again, follow it ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)).
 
@@ -468,7 +475,8 @@ Reply, then frames, in this order:
    `transient`, `generation`, and (when `transient` is `true`) `lease`.
 2. With `mode: "raw"`, one `REPAINT` at that `seq`.
 3. The terminal's state as events, so a client learns it without waiting for a change:
-   `modes`, then `title` if the program set one, then `pwd` if it reported one.
+   `modes`, then `title` if the program set one, then `pwd` if it reported one, then (1.9) `owner`
+   and `writer` (`null` when vacant / none).
 4. `OUTPUT` from that `seq` on, and events as they happen.
 
 One connection holds at most one subscription per terminal. To switch modes,
@@ -545,8 +553,9 @@ or a transient lease (`transient: true`), with zero timers:
 - **Brain `upgrade`:** at the upgrade cut (`generation` `G` → `G+1`), termd restores
   `pre_lease_size` before handing the terminal over and drops all lease state.
 
-Frames: the previous owner gets a `role` event, then a `size` event if the size changed.
-The taker gets its `REPLY`, then the `size` event (every subscriber gets one).
+Frames: the previous owner gets a `role` event, then (1.9) every subscriber gets an `owner` event
+(when ownership or `transient` changed), then a `size` event if the size changed. The taker gets its
+`REPLY`, then (1.9) the `owner` event, then the `size` event (every subscriber gets one).
 
 ### `release` (1.9)
 
@@ -569,7 +578,8 @@ Feature `release`. Gives up ownership in place, demoting this connection's `own`
 - If the restore resize fails (`too_large`), nothing changes: the caller keeps ownership (and its
   lease, if transient) and receives `ok: false` with `too_large`.
 - Frames: the caller gets its `REPLY`, the reinstated `prior_owner` (if any) gets a `role` event
-  (`"own"`), and every subscriber gets a `size` event if the size changed.
+  (`"own"`), every subscriber gets an `owner` event (`OwnerInfo` or `null`), and every subscriber
+  gets a `size` event if the size changed (`owner` is always strictly before `size`).
 
 ### `viewport` (1.9)
 
@@ -984,8 +994,25 @@ so they go past 223; SGR (1006) writes decimal numbers and ends a release with `
 writes decimal numbers with the default format's button code.
 
 Reply: `{"req": 19, "ok": true, "written": 9}`, the bytes written for the program (0: the program
-didn't ask to hear this event). The bytes join the program's input as `key`'s do, and the errors
+didn't ask to hear this event, or (1.9) another connection currently holds a `mouse_grab` and this
+request was a `move` or `release`). The bytes join the program's input as `key`'s do, and the errors
 are the same.
+
+**Timerless `mouse_grab` and per-connection `last_cell` (1.9, feature `mouse_grab`).** Each
+subscription keeps its own mouse encoder `last_cell` for motion deduplication, so two pointers do
+not clobber each other's cell tracking. When mouse tracking is active, a non-wheel `press` that
+writes bytes starts (or extends) a grab `(conn, held_buttons, last_cell)` for that connection, with
+zero timers:
+
+- While connection A holds the grab, `move` and `release` requests from any other connection B are
+  dropped (`ok: true, written: 0`) so two pointers never interleave inside one drag. `wheel-*`
+  notches from B pass through without disturbing A's grab.
+- A non-wheel `press` from B ends A's grab first: termd synthesizes a release for each of A's held
+  buttons at A's `last_cell` in the terminal's current mouse format, writes those bytes ahead of B's
+  press, and starts B's grab.
+- The grab ends when A releases all held buttons, when the program turns mouse tracking off (dropped
+  without synthesizing), or when A unsubscribes, disconnects (EOF), or an upgrade cut runs (termd
+  synthesizes the release(s) at A's `last_cell`).
 
 ### `ping`
 
@@ -1072,6 +1099,8 @@ Unix epoch milliseconds, sizes are bytes):
     "last_output_at": 1794519127390, "flow": "live", "input_queued": 0,
     "scrollback_rows": 1567, "memory": {"resident": 1986560, "compressed": 0},
     "restored": "snapshot", "processes": 3,
+    "owner": {"conn": 12, "client": "example-client/1.0", "transient": false},
+    "last_writer": {"conn": 12, "client": "example-client/1.0"},
     "subscribers": [
       {"conn": 12, "client": "example-client/1.0", "pid": 5011, "role": "own", "mode": "raw",
        "flow": "block", "queued": 0, "lagging": false, "lags": 0, "view": 0,
@@ -1117,7 +1146,9 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 | `saved_seq` | (1.5) the `seq` a crash now would bring it back to: its newest crash-restore save's (a snapshot, every `snapshots.interval_ms` while its `seq` moves; an upgrade's handoff), so a crash now loses `seq − saved_seq`. A change like any other field: a follower hears the save. Absent while a terminal restored from a snapshot or blank waits for its first save. It is what the daemon's holder has confirmed it keeps: a save the holder had no descriptor for doesn't move it (the error `unsaved` says so), and the daemon tries again at the next interval |
 | `processes` | (1.5) how many processes its tree holds now (its program and everything it started); a gauge, like `memory` |
 | `paste` | (1.5) the paste streaming into it now, absent when none is: `conn` (its writer's connection), `since` (its first chunk), `written` (bytes of its text the program has been given), `idle_since` (when termd answered its last chunk and began waiting for the writer's next; absent while a chunk waits for room). An `idle_since` long ago is a writer gone quiet, which the paste timeout ends |
-| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live), and (1.9) `viewport` (`{"cols", "rows"}`, absent until set by `viewport` or `subscribe.viewport`) |
+| `owner` | (1.9, feature `owner_meta`) the current owner `{"conn", "client", "transient"}`, absent when ownership is vacant |
+| `last_writer` | (1.9, feature `writer_meta`) the connection `{"conn", "client"}` that most recently wrote interactive input (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; excluding focus reports `\x1b[I`/`\x1b[O`, wheel, and daemon query replies), absent until someone writes or after that subscriber leaves |
+| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its sanitized `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live), and (1.9) `viewport` (`{"cols", "rows"}`, absent until set by `viewport` or `subscribe.viewport`) |
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
@@ -1332,7 +1363,9 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (1000, 1002 or 1003) |
 | `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
-| `role` | `role` | your role changed (another client took ownership) |
+| `role` | `role` | your role changed (another client took ownership, or (1.9) `release`/reinstatement) |
+| `owner` | `owner` (`{"conn", "client", "transient"}` or `null`) | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync |
+| `writer` | `writer` (`{"conn", "client"}` or `null`) | (1.9, feature `writer_meta`) edge-triggered last interactive writer: sent when a different connection writes (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; not focus-only `\x1b[I`/`\x1b[O`, wheel, or daemon query replies), and as `null` when that writer unsubscribes, disconnects or the terminal closes (before `exit`/`closed`); no decay timer and no rate limit; also sent as current state (`WriterInfo` or `null`) on subscribe and after a lag resync |
 | `lagged` | `dropped` (bytes), `seq` | you fell behind and were resynced (see [Flow control](#flow-control)) |
 | `exit` | `code` or `signal`, `seq` | the program exited; `seq` is the end of its output. `code` is its exit status; `signal`, the name of the signal that ended it, without `SIG` (`"HUP"`). Only the one that applies is present; the other is absent, not `null`. Both are absent if termd couldn't learn the status |
 | `closed` | | the terminal is gone; the handle is dead. Always last |
@@ -1352,9 +1385,19 @@ whole; `busy`: an `INPUT` dropped during an upgrade's handoff) plus one of its o
 | `panic` | the terminal failed inside termd and is closing |
 
 Events are for whoever is subscribed when they happen. What happened before a subscription
-began reaches it only as state: a new subscriber is told the terminal's `modes`, `title` and
-`pwd` ([`subscribe`](#subscribe)), and nothing of what came and went, so a bell a program rings
-between its `create` and the first `subscribe` is heard by nobody (`create` does not subscribe).
+began reaches it only as state: a new subscriber is told the terminal's `modes`, `title`, `pwd`,
+(1.9) `owner` and `writer` ([`subscribe`](#subscribe)), and nothing of what came and went, so a bell
+a program rings between its `create` and the first `subscribe` is heard by nobody (`create` does not
+subscribe).
+
+(1.9) `owner` and `writer` event payloads (one per line):
+
+```json
+{"ev": "owner", "owner": {"conn": 12, "client": "example-client/1.0", "transient": true}}
+{"ev": "owner", "owner": null}
+{"ev": "writer", "writer": {"conn": 12, "client": "example-client/1.0"}}
+{"ev": "writer", "writer": null}
+```
 
 Clients must ignore events they don't know.
 
@@ -1388,8 +1431,8 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
 
 - **`flow: "lossy"`** (the default for `watch` and `attach`): when a frame would take a
   subscriber's queue past 4 MiB, the subscriber **lags**. termd drops its queued `OUTPUT`,
-  `REPAINT`, `title`, `modes`, `pwd`, `size` and `bell` frames (never `role`, `lagged`,
-  `exit`, `closed` or `error`) and queues nothing more for it until it has read everything
+  `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer` and `bell` frames (never `role`,
+  `lagged`, `exit`, `closed` or `error`) and queues nothing more for it until it has read everything
   still on its way. Then it **resyncs**, in this order:
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
@@ -1397,7 +1440,8 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
      which get no output);
   2. with `mode: "raw"`, a `REPAINT` at that `seq` (a view repaint if you are scrolled
      back); with `mode: "none"`, a `size` event;
-  3. the state events, as at subscribe: `modes`, then `title` and `pwd` when set.
+  3. the state events, as at subscribe: `modes`, then `title` and `pwd` when set, then (1.9) `owner`
+     and `writer`.
 
   Your screen and state are right again; only the dropped bytes' scrollback is missing
   from your emulator. Each lag ends in exactly one `lagged`. A subscriber that keeps
@@ -1701,10 +1745,14 @@ writes, and send keystrokes as `INPUT`.
   `last_lease` recall invalidated by explicit `take`/`subscribe` as `own`/`resize`/`release`/close/
   generation bump, `restore_failed` in status `errors`, feature `transient_take`); `release` to
   demote an owner in place to `attach` (`lossy`) with optional `restore` (feature `release`);
-  advisory per-subscriber `viewport` shown in `status` without resizing (feature `viewport`); and
+  advisory per-subscriber `viewport` shown in `status` without resizing (feature `viewport`);
   `sync` (`{handle}` → `{ok, seq}`), ordered strictly behind earlier input and open streaming
-  pastes on `mode: "none"` too (feature `sync`). Additive: a 1.8 client never sends the new fields
-  or ops and is served as before.
+  pastes on `mode: "none"` too without blocking the connection (feature `sync`); sanitized
+  `HELLO.client` (128 UTF-8 bytes, controls/bidi/format stripped); `EVENT owner` (before `size`,
+  plus subscribe/resync and `list`/`status`, feature `owner_meta`); edge-triggered `EVENT writer`
+  and `status.last_writer` without timers (feature `writer_meta`); and timerless `mouse_grab` with
+  per-connection `last_cell` (feature `mouse_grab`). Additive: a 1.8 client never sends the new
+  fields or ops and ignores the new events and fields, so it is served as before.
 - **1.8**: the set of terminals followed as events: `terminals_follow` (the set, then a `terminal`
   event as each terminal is created, its program exits, it closes; nothing on an interval) and
   `terminals_unfollow`, the feature `terminals_follow`, the events `terminal`, `terminals_lagged`

@@ -324,6 +324,10 @@ mod tests {
             Event::Bell,
             Event::Pwd { pwd: "/".into() },
             Event::Role { role: Role::Attach },
+            Event::Owner { owner: Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: true }) },
+            Event::Owner { owner: None },
+            Event::Writer { writer: Some(WriterInfo { conn: 12, client: "example-client/1.0".into() }) },
+            Event::Writer { writer: None },
             Event::Lagged { dropped: 9, seq: 10 },
             Event::Exit { code: Some(0), signal: None, seq: 11 },
             Event::Exit { code: None, signal: Some("HUP".into()), seq: 11 },
@@ -494,6 +498,17 @@ mod tests {
         );
         let old_err: WireError = serde_json::from_str(r#"{"code":"not_owner","message":"m"}"#).unwrap();
         assert_eq!(old_err.owner, None);
+
+        // EVENT owner and EVENT writer examples (including explicit `null`).
+        let ev_lines: Vec<&str> = block(r#"{"ev": "owner", "owner": {"conn""#).lines().collect();
+        assert_eq!(ev_lines.len(), 4, "{ev_lines:?}");
+        for l in &ev_lines {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let ev: Event = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
+        }
+        assert_eq!(serde_json::to_string(&Event::Owner { owner: None }).unwrap(), r#"{"ev":"owner","owner":null}"#);
+        assert_eq!(serde_json::to_string(&Event::Writer { writer: None }).unwrap(), r#"{"ev":"writer","writer":null}"#);
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

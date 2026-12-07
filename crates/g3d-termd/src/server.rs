@@ -746,6 +746,49 @@ enum Flow {
     Close,
 }
 
+/// Strips C0/C1 controls, DEL, Unicode line/paragraph separators, and Unicode format / bidi
+/// characters (`Cf`), then clips to at most 128 UTF-8 bytes on a character boundary.
+pub(crate) fn sanitize_client(raw: &str) -> String {
+    const MAX_BYTES: usize = 128;
+    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
+    for c in raw.chars() {
+        if is_disallowed_client_char(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > MAX_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_disallowed_client_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE007F
+        )
+}
+
 fn fatal(out: &ConnOut, code: &str, message: impl Into<String>) -> Flow {
     out.frame(frame::encode_json(ty::ERROR, 0, &WireError::new(code, message)));
     out.close_after_drain();
@@ -848,7 +891,7 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             );
         }
         c.hello = true;
-        c.client = hello.client;
+        c.client = sanitize_client(&hello.client);
         srv.hub.conn_open(c.id, &c.client, c.pid);
         let hw = &srv.hold.welcome;
         let w = Welcome {

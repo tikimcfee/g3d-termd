@@ -229,6 +229,7 @@ impl TermRef {
                 seq: 0,
                 created_at: 0,
                 subscribers: SubscriberCounts::default(),
+                owner: None,
             }),
             stats: TermStats::default(),
         })
@@ -629,6 +630,7 @@ fn start_owner(
             seq: 0,
             created_at: meta.created_at,
             subscribers: SubscriberCounts::default(),
+            owner: None,
         }),
         // Not known until its owner thread has restored it (or started it fresh).
         stats: TermStats { saved_seq: AtomicU64::new(u64::MAX), ..TermStats::default() },
@@ -695,6 +697,18 @@ struct Sub {
     sent_end: u64,
     /// Lagging (lossy only): where delivery stopped. Resynced once its queue drains.
     lag: Option<u64>,
+    /// (1.9, feature `mouse_grab`) Per-connection mouse encoder (keeps this connection's own
+    /// `last_cell` deduplication state so two pointers don't clobber each other).
+    mouse: Option<Mouse>,
+}
+
+/// (1.9, feature `mouse_grab`) Timerless pointer drag grab: tracks the connection holding one or
+/// more non-wheel mouse buttons while mouse tracking is active, so disconnect/takeover/cut can
+/// synthesize clean button releases at `last_pos`.
+struct MouseGrab {
+    conn: ConnId,
+    held_buttons: Vec<libghostty_vt::mouse::Button>,
+    last_pos: (f64, f64),
 }
 
 /// (1.9) Active timerless transient ownership lease on this terminal.
@@ -725,9 +739,6 @@ struct Owner {
     term: Terminal<'static, 'static>,
     /// Its key encoder (libghostty's, made on first use): `key` ops.
     keyboard: Option<Keyboard>,
-    /// Its mouse encoder (libghostty's, made on first use): `mouse` ops. It remembers the cell it
-    /// last reported, so motion is reported once per cell.
-    mouse: Option<Mouse>,
     fx: Rc<Fx>,
     master: Option<OwnedFd>,
     slot: u32,
@@ -774,6 +785,10 @@ struct Owner {
     /// (1.9) Inert recall token from the last transient lease ended by `unsubscribe`/EOF.
     /// Invariant: never `Some` while `lease` is `Some`.
     last_lease: Option<LastLease>,
+    /// (1.9, feature `writer_meta`) Most recent interactive writer still subscribed.
+    last_writer: Option<WriterInfo>,
+    /// (1.9, feature `mouse_grab`) Active pointer grab while mouse tracking is enabled.
+    mouse_grab: Option<MouseGrab>,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1089,7 +1104,6 @@ impl Owner {
             rx,
             term,
             keyboard: None,
-            mouse: None,
             fx,
             master: Some(held.master),
             slot: held.slot,
@@ -1122,6 +1136,8 @@ impl Owner {
             paste_over: Vec::new(),
             lease: None,
             last_lease: None,
+            last_writer: None,
+            mouse_grab: None,
         };
         o.modes = o.current_modes();
         {
@@ -1535,6 +1551,9 @@ impl Owner {
         }
         let m = self.current_modes();
         if m != self.modes {
+            if !m.mouse {
+                self.mouse_grab = None;
+            }
             self.modes = m;
             self.event_all(false, &Event::Modes(m));
         }
@@ -1623,7 +1642,8 @@ impl Owner {
     }
 
     /// The terminal's state as events, for a subscriber that has none of it yet or lost
-    /// some: `modes`, then `title` and `pwd` when the program set them.
+    /// some: `modes`, then `title` and `pwd` when the program set them, then (1.9) `owner` and
+    /// `writer` (`null` when vacant / none).
     fn send_state(&mut self, i: usize) {
         self.event_to(i, false, &Event::Modes(self.modes));
         if !self.title.is_empty() {
@@ -1632,6 +1652,10 @@ impl Owner {
         if !self.pwd.is_empty() {
             self.event_to(i, false, &Event::Pwd { pwd: self.pwd.clone() });
         }
+        let owner = self.current_owner();
+        self.event_to(i, false, &Event::Owner { owner });
+        let writer = self.last_writer.clone();
+        self.event_to(i, false, &Event::Writer { writer });
     }
 
     fn event_to(&mut self, i: usize, keep: bool, ev: &Event) {
@@ -1665,7 +1689,37 @@ impl Owner {
                 Role::Watch => c.watch += 1,
             }
         }
-        self.tref.info.lock().unwrap().subscribers = c;
+        let owner = self.current_owner();
+        let mut info = self.tref.info.lock().unwrap();
+        info.subscribers = c;
+        info.owner = owner;
+    }
+
+    fn current_owner(&self) -> Option<OwnerInfo> {
+        self.owner_index().map(|idx| self.owner_info(idx))
+    }
+
+    /// (1.9, feature `writer_meta`) Records subscription `i` as the most recent interactive writer,
+    /// emitting edge-triggered `EVENT writer` only when the writer's `conn` changes.
+    fn note_writer(&mut self, i: usize) {
+        let conn = self.subs[i].conn;
+        if self.last_writer.as_ref().is_some_and(|w| w.conn == conn) {
+            return;
+        }
+        let w = WriterInfo { conn, client: self.subs[i].client.clone() };
+        self.last_writer = Some(w.clone());
+        self.tref.stats.slow.lock().unwrap().last_writer = Some(w.clone());
+        self.event_all(false, &Event::Writer { writer: Some(w) });
+    }
+
+    /// Clears `last_writer` if it belonged to `conn` (on `unsubscribe` or `Detach`) and emits
+    /// `EVENT writer` with `null` to remaining subscribers.
+    fn clear_last_writer_of(&mut self, conn: ConnId) {
+        if self.last_writer.as_ref().is_some_and(|w| w.conn == conn) {
+            self.last_writer = None;
+            self.tref.stats.slow.lock().unwrap().last_writer = None;
+            self.event_all(false, &Event::Writer { writer: None });
+        }
     }
 
     fn sub_index(&self, conn: ConnId) -> Option<usize> {
@@ -1759,6 +1813,8 @@ impl Owner {
             self.reinstate_owner(j);
             self.subs[j].conn
         });
+        let owner = self.current_owner();
+        self.event_all(false, &Event::Owner { owner });
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -1795,6 +1851,8 @@ impl Owner {
         if let Some(j) = prior_idx {
             self.reinstate_owner(j);
         }
+        let owner = self.current_owner();
+        self.event_all(false, &Event::Owner { owner });
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -1984,8 +2042,9 @@ impl Owner {
                         return false;
                     }
                 };
-                // The old owner hears `role`, then `size`. The new subscriber joins after
-                // the resize: its reply and repaint carry the size.
+                // The old owner hears `role`, then existing subscribers hear `owner`, then `size`.
+                // The new subscriber joins after the resize: its reply, repaint and `send_state`
+                // carry the new size and owner.
                 if s.role == Role::Own {
                     if transient {
                         let (token, pre_lease_size, prior_owner) = if is_recall {
@@ -2005,6 +2064,8 @@ impl Owner {
                         self.last_lease = None;
                         self.demote_owners(None);
                     }
+                    let new_owner = OwnerInfo { conn, client: client.clone(), transient };
+                    self.event_all(false, &Event::Owner { owner: Some(new_owner) });
                 }
                 if let Some(r) = resized {
                     self.announce_size(r);
@@ -2022,6 +2083,7 @@ impl Owner {
                     view: None,
                     sent_end: self.seq,
                     lag: None,
+                    mouse: None,
                 });
                 let i = self.subs.len() - 1;
                 self.update_counts();
@@ -2056,11 +2118,16 @@ impl Owner {
             }
             TermOp::Unsubscribe => match self.sub_index(conn) {
                 Some(i) => {
+                    let was_owner = self.subs[i].role == Role::Own;
                     self.end_paste_of(conn, "its writer unsubscribed", true);
+                    self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
+                    self.clear_last_writer_of(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
+                    } else if was_owner {
+                        self.event_all(false, &Event::Owner { owner: None });
                     }
                     self.update_counts();
                     reply_ok(out, req, &Empty {});
@@ -2073,11 +2140,16 @@ impl Owner {
             },
             TermOp::Detach => {
                 if let Some(i) = self.sub_index(conn) {
+                    let was_owner = self.subs[i].role == Role::Own;
                     self.end_paste_of(conn, "its writer's connection closed", false);
+                    self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
+                    self.clear_last_writer_of(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
+                    } else if was_owner {
+                        self.event_all(false, &Event::Owner { owner: None });
                     }
                     self.update_counts();
                 }
@@ -2129,6 +2201,7 @@ impl Owner {
                     reply_owned(out, req, &self.tref.id, self.owner_info(oi));
                     return false;
                 }
+                let before_owner = self.current_owner();
                 let old_size = self.cols_rows();
                 // A take that can't have its size is no take: the owner and lease stay as they were.
                 let resized = match size.map(|(c, r)| self.set_size(c, r, Some(i))).transpose() {
@@ -2138,7 +2211,8 @@ impl Owner {
                         return false;
                     }
                 };
-                // The old owner hears `role`, then `size`; the taker gets its reply, then `size`.
+                // The old owner hears `role`, then `owner` (when ownership changed), then `size`;
+                // the taker gets its reply, then `owner`, then `size`.
                 if already_owner && already_transient && transient {
                     // Self re-take while holding a transient lease keeps its pre_lease_size,
                     // prior_owner and token intact.
@@ -2162,6 +2236,7 @@ impl Owner {
                     self.make_owner(i);
                 }
                 self.update_counts();
+                let after_owner = self.current_owner();
                 let (cols, rows) = self.cols_rows();
                 let (reply_transient, reply_lease) = match &self.lease {
                     Some(l) => (true, Some(l.token.clone())),
@@ -2179,6 +2254,9 @@ impl Owner {
                         lease: reply_lease,
                     },
                 );
+                if after_owner != before_owner {
+                    self.event_all(false, &Event::Owner { owner: after_owner });
+                }
                 if let Some(r) = resized {
                     self.announce_size(r);
                 }
@@ -2233,7 +2311,9 @@ impl Owner {
                     self.reinstate_owner(j);
                 }
                 self.update_counts();
+                let after_owner = self.current_owner();
                 reply_ok(out, req, &ReleaseReply { role: Role::Attach, cols, rows });
+                self.event_all(false, &Event::Owner { owner: after_owner });
                 if let Some(r) = resized {
                     self.announce_size(r);
                 }
@@ -2398,7 +2478,12 @@ impl Owner {
                     }
                 }
                 match self.write_input(i, &bytes) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        if !is_focus_only(&bytes) {
+                            self.note_writer(i);
+                        }
+                        true
+                    }
                     Err((code, msg)) => {
                         err(code, msg);
                         false
@@ -2430,36 +2515,13 @@ impl Owner {
                         return false;
                     }
                 };
-                self.written(out, req, i, &bytes)
-            }
-            TermOp::Mouse(spec) => {
-                let i = match self.writer(conn, "mouse") {
-                    Ok(i) => i,
-                    Err((code, msg)) => {
-                        reply_err(out, req, code, msg);
-                        return false;
-                    }
-                };
-                if self.mouse.is_none() {
-                    match Mouse::new() {
-                        Ok(m) => self.mouse = Some(m),
-                        Err(e) => {
-                            reply_err(out, req, code::UNSUPPORTED, e);
-                            return false;
-                        }
-                    }
+                let ok = self.written(out, req, i, &bytes);
+                if ok && !bytes.is_empty() {
+                    self.note_writer(i);
                 }
-                let (cols, rows, cell_w, cell_h) = self.fx.size.get();
-                let Some(m) = self.mouse.as_mut() else { unreachable!("made above") };
-                let bytes = match m.encode(&self.term, mouse::Geometry { cols, rows, cell_w, cell_h }, &spec) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        reply_err(out, req, code::BAD_REQUEST, e);
-                        return false;
-                    }
-                };
-                self.written(out, req, i, &bytes)
+                ok
             }
+            TermOp::Mouse(spec) => self.handle_mouse(conn, out, req, &spec),
             TermOp::Paste { text, allow_unsafe, more } => self.paste(conn, out, req, &text, allow_unsafe, !more, done),
             TermOp::Kill { signal, reply } => {
                 if self.cut && reply {
@@ -2488,6 +2550,7 @@ impl Owner {
             }
             TermOp::Cut { snapshot } => {
                 self.cut_paste();
+                self.release_mouse_grab_on_cut();
                 self.flush_input();
                 self.restore_lease_on_cut();
                 self.cut = true;
@@ -2568,6 +2631,9 @@ impl Owner {
                 p.waiting = Some(Waiting { bytes, last, out: out.clone(), req, done: done.take(), syncs: Vec::new() });
                 self.pump_paste();
                 self.publish_input();
+                if !text.is_empty() {
+                    self.note_writer(i);
+                }
                 true
             }
             Err(r) => {
@@ -2739,6 +2805,204 @@ impl Owner {
             self.paste_over.push((conn, code::BUSY, why));
         }
         self.release_paste_with(waiting_syncs);
+    }
+
+    /// (1.9, feature `mouse_grab`) Encodes and writes a `mouse` op using subscription `i`'s own
+    /// mouse encoder (per-connection `last_cell`) and maintains the timerless pointer grab.
+    fn handle_mouse(&mut self, conn: ConnId, out: &ConnOut, req: u64, spec: &mouse::Spec) -> bool {
+        use libghostty_vt::mouse::Action;
+
+        let i = match self.writer(conn, "mouse") {
+            Ok(i) => i,
+            Err((code, msg)) => {
+                reply_err(out, req, code, msg);
+                return false;
+            }
+        };
+        let is_wheel = spec.button.is_some_and(mouse::is_wheel_button);
+        let non_wheel_press = spec.action == Action::Press && spec.button.is_some() && !is_wheel;
+
+        // While another connection holds a grab, drop this connection's Move/Release (`written: 0`)
+        // so two pointers never interleave inside one drag; wheel passes through; a non-wheel
+        // press takes over below (synthesizing the old connection's release first).
+        if let Some(grab) = &self.mouse_grab
+            && grab.conn != conn
+            && !is_wheel
+            && !non_wheel_press
+        {
+            reply_ok(out, req, &WrittenReply { written: 0 });
+            return true;
+        }
+
+        if self.subs[i].mouse.is_none() {
+            match Mouse::new() {
+                Ok(m) => self.subs[i].mouse = Some(m),
+                Err(e) => {
+                    reply_err(out, req, code::UNSUPPORTED, e);
+                    return false;
+                }
+            }
+        }
+        let (cols, rows, cell_w, cell_h) = self.fx.size.get();
+        let geom = mouse::Geometry { cols, rows, cell_w, cell_h };
+        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        let bytes = match self.subs[i].mouse.as_mut().expect("made above").encode(&self.term, geom, spec) {
+            Ok(b) => b,
+            Err(e) => {
+                reply_err(out, req, code::BAD_REQUEST, e);
+                return false;
+            }
+        };
+
+        // Takeover: another connection holds the grab and this connection's non-wheel press
+        // produced bytes -> synthesize the old connection's release(s) first, atomically checked
+        // against `self.cut` and `input_max`.
+        let taking_over = non_wheel_press
+            && tracking
+            && !bytes.is_empty()
+            && self.mouse_grab.as_ref().is_some_and(|g| g.conn != conn);
+        if taking_over {
+            if self.cut {
+                reply_err(
+                    out,
+                    req,
+                    code::BUSY,
+                    format!("termd is upgrading; {} B of input to {} dropped", bytes.len(), self.tref.id),
+                );
+                return false;
+            }
+            let old_conn = self.mouse_grab.as_ref().expect("checked").conn;
+            let old_sub = self.sub_index(old_conn);
+            let synth = self.encode_active_grab_releases(geom, old_sub);
+            let held = self.pasting.as_ref().map_or(0, |p| p.held_bytes);
+            if self.input.len() + held + synth.len() + bytes.len() > self.reg.cfg.input_max {
+                let msg = format!(
+                    "{} has {} B of unread input; {} B refused",
+                    self.tref.id,
+                    self.input.len() + held,
+                    synth.len() + bytes.len()
+                );
+                self.reg.errors.record(code::INPUT_FULL, Some(&self.tref.id), msg.clone());
+                reply_err(out, req, code::INPUT_FULL, msg);
+                return false;
+            }
+            self.push_grab_bytes(old_conn, &synth);
+            self.mouse_grab = None;
+        }
+
+        if !self.written(out, req, i, &bytes) {
+            return false;
+        }
+
+        // Update grab state and `last_writer` only after the write succeeded.
+        if non_wheel_press && tracking && !bytes.is_empty() {
+            let btn = spec.button.expect("checked");
+            match &mut self.mouse_grab {
+                Some(g) if g.conn == conn => {
+                    if !g.held_buttons.contains(&btn) {
+                        g.held_buttons.push(btn);
+                    }
+                    g.last_pos = (spec.col, spec.row);
+                }
+                _ => {
+                    self.mouse_grab = Some(MouseGrab { conn, held_buttons: vec![btn], last_pos: (spec.col, spec.row) });
+                }
+            }
+            self.note_writer(i);
+        } else if let Some(g) = self.mouse_grab.as_mut()
+            && g.conn == conn
+        {
+            match spec.action {
+                Action::Motion if !bytes.is_empty() => {
+                    g.last_pos = (spec.col, spec.row);
+                }
+                Action::Release => {
+                    if let Some(btn) = spec.button {
+                        g.held_buttons.retain(|&b| b != btn);
+                        if g.held_buttons.is_empty() {
+                            self.mouse_grab = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Encodes synthesized releases for every button in the active `mouse_grab` at its `last_pos`.
+    fn encode_active_grab_releases(&mut self, geom: mouse::Geometry, sub_idx: Option<usize>) -> Vec<u8> {
+        let Some(grab) = &self.mouse_grab else { return Vec::new() };
+        if !self.term.is_mouse_tracking().unwrap_or(false) {
+            return Vec::new();
+        }
+        let buttons = grab.held_buttons.clone();
+        let (col, row) = grab.last_pos;
+        let mut fallback = None;
+        let enc = match sub_idx.and_then(|j| self.subs[j].mouse.as_mut()) {
+            Some(m) => m,
+            None => match Mouse::new() {
+                Ok(m) => fallback.insert(m),
+                Err(_) => return Vec::new(),
+            },
+        };
+        let mut out = Vec::new();
+        for btn in buttons {
+            if let Ok(b) = enc.encode_release(&self.term, geom, btn, col, row) {
+                out.extend_from_slice(&b);
+            }
+        }
+        out
+    }
+
+    /// Ends `conn`'s active `mouse_grab` when its subscription leaves (`unsubscribe` or `Detach`),
+    /// synthesizing button release(s) at `last_pos` (unless an upgrade cut already happened).
+    fn release_mouse_grab_for(&mut self, conn: ConnId, sub_idx: usize) {
+        if !self.mouse_grab.as_ref().is_some_and(|g| g.conn == conn) {
+            return;
+        }
+        if !self.cut {
+            let (cols, rows, cell_w, cell_h) = self.fx.size.get();
+            let synth = self.encode_active_grab_releases(mouse::Geometry { cols, rows, cell_w, cell_h }, Some(sub_idx));
+            self.mouse_grab = None;
+            self.push_grab_bytes(conn, &synth);
+        } else {
+            self.mouse_grab = None;
+        }
+    }
+
+    /// Ends any active `mouse_grab` at an upgrade cut so the handoff blob carries clean releases
+    /// and the program isn't left with a phantom held button after connections close on commit.
+    fn release_mouse_grab_on_cut(&mut self) {
+        let Some(conn) = self.mouse_grab.as_ref().map(|g| g.conn) else { return };
+        let sub_idx = self.sub_index(conn);
+        let (cols, rows, cell_w, cell_h) = self.fx.size.get();
+        let synth = self.encode_active_grab_releases(mouse::Geometry { cols, rows, cell_w, cell_h }, sub_idx);
+        self.mouse_grab = None;
+        self.push_grab_bytes(conn, &synth);
+    }
+
+    /// Queues synthesized `mouse_grab` release bytes into the terminal input stream (behind an
+    /// open streaming paste if one is active) without touching `last_writer`.
+    fn push_grab_bytes(&mut self, conn: ConnId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let held = self.pasting.as_ref().map_or(0, |p| p.held_bytes);
+        if self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
+            return;
+        }
+        self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
+        match self.pasting.as_mut() {
+            Some(p) => {
+                p.push_held_bytes(conn, bytes);
+                self.publish_input();
+            }
+            None => {
+                self.input.extend_from_slice(bytes);
+                self.flush_input();
+            }
+        }
     }
 
     /// The subscription `conn` writes through (`attach` or `own`), for an op named `what`.
@@ -2944,6 +3208,11 @@ impl Owner {
         }
         self.lease = None;
         self.last_lease = None;
+        self.mouse_grab = None;
+        if self.last_writer.take().is_some() {
+            self.tref.stats.slow.lock().unwrap().last_writer = None;
+            self.event_all(false, &Event::Writer { writer: None });
+        }
         if let Some(p) = self.pasting.take() {
             if let Some(w) = p.waiting {
                 reply_err(
@@ -3055,6 +3324,19 @@ pub async fn kill_all(reg: &Registry) {
     for w in waits {
         let _ = w.await;
     }
+}
+
+/// True when `bytes` is empty or consists solely of DEC focus-in (`ESC [ I`) / focus-out
+/// (`ESC [ O`) reports, which do not count as interactive typing for `last_writer`.
+fn is_focus_only(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        if let Some(rest) = bytes.strip_prefix(b"\x1b[I").or_else(|| bytes.strip_prefix(b"\x1b[O")) {
+            bytes = rest;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// A byte count for people: `512 B`, `4 MiB`.

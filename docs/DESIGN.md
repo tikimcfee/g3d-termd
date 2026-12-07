@@ -2217,6 +2217,19 @@ Protocol **1.9** builds on this rule with zero timers:
   detection), queued behind this connection's stalled `paste` chunk or held input in `p.held`
   (including the paster's own held input while its paste is open), and answering once that earlier
   input is queued to the terminal in order (or after its `EVENT` `error`).
+- **Sanitized `HELLO.client`, `EVENT owner`, `EVENT writer`, and timerless `mouse_grab`**
+  (`owner_meta`, `writer_meta`, `mouse_grab`): `HELLO.client` is sanitized once at handshake (C0/C1,
+  DEL, Unicode bidi/format and line/paragraph separators stripped, clipped to 128 UTF-8 bytes on a
+  char boundary). `EVENT owner` is emitted on subscribe, lag resync, and every ownership transition
+  strictly before `EVENT size`, and surfaced in `list` and `status`. `last_writer` updates on
+  interactive writes (`INPUT` excluding focus-only `\x1b[I`/`\x1b[O`, `key`, `paste`, non-wheel
+  `mouse` press; never daemon query replies or wheel), clears on `unsubscribe`/`Detach`/close, and
+  emits edge-triggered `EVENT writer` (plus current state in `send_state`) with zero timers. Each
+  subscription owns its own `Mouse` encoder (`last_cell`), and `mouse_grab` tracks `(conn,
+  held_buttons, last_pos)` on non-wheel presses during mouse tracking — dropping other connections'
+  `move`/`release` (`written: 0`), letting wheel pass through, synthesizing releases at `last_pos`
+  on disconnect/unsubscribe/cut/takeover by another connection's press, and clearing without
+  synthesis when mouse tracking turns off.
 
 Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that
 can't draw (`cells`, not built).

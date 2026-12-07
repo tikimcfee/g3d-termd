@@ -29,6 +29,11 @@ pub struct Spec {
     pub row: f64,
 }
 
+/// True for scroll wheel buttons (X11 buttons 4–7).
+pub fn is_wheel_button(b: Button) -> bool {
+    matches!(b, Button::Four | Button::Five | Button::Six | Button::Seven)
+}
+
 /// Which way a wheel turns, for alternate scroll.
 fn wheel_vertical(b: Button) -> Option<bool> {
     match b {
@@ -158,6 +163,19 @@ impl Mouse {
         let mut out = Vec::new();
         self.enc.encode_to_vec(&self.ev, &mut out).map_err(|e| format!("mouse encoding: {e}"))?;
         Ok(out)
+    }
+
+    /// Encodes a synthesized release of `button` at `(col, row)` with no modifiers in `term`'s
+    /// current mouse modes (used by 1.9 `mouse_grab` on disconnect, takeover, or upgrade cut).
+    pub fn encode_release(
+        &mut self,
+        term: &Terminal<'_, '_>,
+        g: Geometry,
+        button: Button,
+        col: f64,
+        row: f64,
+    ) -> Result<Vec<u8>, String> {
+        self.encode(term, g, &Spec { action: Action::Release, button: Some(button), mods: Mods::empty(), col, row })
     }
 }
 

@@ -4,7 +4,7 @@
 //!   g3d [--ns NS | --socket PATH] ls
 //!   g3d new <id> [--cols N --rows N] [--cwd DIR] [--clean] [-e NAME[=VALUE]]... [-- cmd...]
 //!   g3d env <id> [--json]
-//!   g3d attach <id> [--take] [--detach-key ^\]
+//!   g3d attach <id> [--take [--restore] [--if-vacant]] [--detach-key ^\]
 //!   g3d watch <id>
 //!   g3d capture <id> [--history N] [--vt | --grid]
 //!   g3d send <id> [text]          (stdin when no text)
@@ -24,8 +24,8 @@ use rustix::termios::{self, OptionalActions, Termios};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -83,7 +83,7 @@ enum Cmd {
     },
     /// Attach this terminal: see the screen, type into it.
     #[command(
-        after_help = "Exit codes:\n  0  detached cleanly (Ctrl-\\ Ctrl-\\ or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments\n  3  ownership demotion (--take: another client took the terminal)"
+        after_help = "Exit codes:\n  0  detached cleanly (Ctrl-\\ Ctrl-\\ or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments (or option unsupported by an older daemon)\n  3  ownership demotion (--take: another client took the terminal)\n  4  already owned (--take --if-vacant: another client owns the terminal)"
     )]
     Attach {
         id: String,
@@ -91,6 +91,15 @@ enum Cmd {
         /// Ends with exit code 3 when another client takes the terminal (attach again to take it back).
         #[arg(long)]
         take: bool,
+        /// With --take: take a transient lease (protocol 1.9) that restores the previous size and
+        /// prior owner on detach or disconnect. Against a 1.8 daemon, remembers the size and
+        /// resizes back on clean detach only.
+        #[arg(long, requires = "take")]
+        restore: bool,
+        /// With --take: refuse (exit 4) without resizing if another client already owns the
+        /// terminal (requires protocol 1.9).
+        #[arg(long, requires = "take")]
+        if_vacant: bool,
         /// The key pressed twice to detach, as ^X (some keyboard layouts need another).
         #[arg(long, default_value = "^\\", env = "G3D_DETACH_KEY")]
         detach_key: String,
@@ -390,11 +399,17 @@ fn main() {
         }
         Cmd::Upgrade { binary, holder, rescue } => upgrade(&target, binary, holder, rescue),
         Cmd::Status { json, follow, interval } => status(&target, json, follow, interval, window),
-        Cmd::Attach { id, take, detach_key } => {
+        Cmd::Attach { id, take, restore, if_vacant, detach_key } => {
             let role = if take { Role::Own } else { Role::Attach };
-            attach(&target, &id, role, parse_key(&detach_key), window);
+            attach(&target, &id, AttachOpts { role, restore, if_vacant }, parse_key(&detach_key), window);
         }
-        Cmd::Watch { id, detach_key } => attach(&target, &id, Role::Watch, parse_key(&detach_key), window),
+        Cmd::Watch { id, detach_key } => attach(
+            &target,
+            &id,
+            AttachOpts { role: Role::Watch, restore: false, if_vacant: false },
+            parse_key(&detach_key),
+            window,
+        ),
     }
 }
 
@@ -528,8 +543,12 @@ fn parse_key(s: &str) -> u8 {
 }
 
 /// Exit status when `g3d attach --take` loses ownership to another client: distinct from 0 (clean
-/// detach, terminal exit, or namespace exiting), 1 (operational error), and 2 (CLI usage error).
+/// detach, terminal exit, or namespace exiting), 1 (operational error), 2 (CLI usage error), and
+/// 4 (`--if-vacant` refusal).
 const EXIT_DEMOTED: i32 = 3;
+/// Exit status when `g3d attach --take --if-vacant` is refused because another client owns the
+/// terminal.
+const EXIT_OWNED: i32 = 4;
 
 /// What the tty held before attach, put back exactly once on the way out.
 static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
@@ -557,13 +576,57 @@ fn local_size() -> Option<(u16, u16)> {
 
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1 << 32);
 
-fn send_request(w: &Mutex<UnixStream>, op: Op) {
+fn send_request(w: &Mutex<UnixStream>, op: Op) -> u64 {
     let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
     let _ = w.lock().unwrap().write_all(&frame::encode_json(ty::REQUEST, 0, &Request { req, op }));
+    req
 }
 
-/// The subscription `attach` holds: the same request at the start and after every reconnect.
-fn subscribe(c: &mut Client, id: &str, role: Role) -> Result<SubscribeReply, ClientError> {
+#[derive(Clone, Copy)]
+struct AttachOpts {
+    role: Role,
+    restore: bool,
+    if_vacant: bool,
+}
+
+/// Active 1.9 transient lease held by this `attach` session.
+struct TransientLease {
+    generation: Option<u64>,
+    token: Option<String>,
+}
+
+/// Shared ownership/lease state between the output thread (reconnects) and input/SIGWINCH threads.
+struct LeaseState {
+    role: Role,
+    /// Active 1.9 transient lease, when `--take --restore` was granted one by the daemon.
+    transient: Option<TransientLease>,
+    /// 1.8 `--take --restore` fallback: pre-take `(cols, rows)` to resize back to on clean detach.
+    fallback_size: Option<(u16, u16)>,
+}
+
+fn has_feature(c: &Client, feat: &str) -> bool {
+    c.welcome.features.iter().any(|f| f == feat)
+}
+
+fn format_owned(id: &str, w: &WireError) -> String {
+    if let Some(o) = &w.owner {
+        let kind = if o.transient { "transient" } else { "durable" };
+        let who = if o.client.is_empty() { "<unnamed>" } else { o.client.as_str() };
+        format!("g3d: {id} is already owned by {who} (conn {}, {kind})", o.conn)
+    } else {
+        format!("g3d: {id} is already owned ({})", w.message)
+    }
+}
+
+/// Subscribes `attach`/`watch` with the requested role and 1.9 ownership options.
+fn subscribe(
+    c: &mut Client,
+    id: &str,
+    role: Role,
+    if_vacant: bool,
+    transient: bool,
+    lease: Option<String>,
+) -> Result<SubscribeReply, ClientError> {
     let size = if role == Role::Own { local_size() } else { None };
     c.request(Op::Subscribe(Subscribe {
         id: id.to_owned(),
@@ -573,11 +636,44 @@ fn subscribe(c: &mut Client, id: &str, role: Role) -> Result<SubscribeReply, Cli
         flow: Some(Flow::Lossy),
         cols: size.map(|s| s.0),
         rows: size.map(|s| s.1),
-        if_vacant: None,
-        transient: None,
-        lease: None,
+        if_vacant: if_vacant.then_some(true),
+        transient: transient.then_some(true),
+        lease,
         viewport: None,
     }))
+}
+
+/// Sends `release` (1.9 transient lease) or fallback `resize` (1.8 `--take --restore`) on clean
+/// detach and waits for the daemon's `REPLY` before leaving the process.
+fn clean_detach(
+    id: &str,
+    writer: &Mutex<UnixStream>,
+    handle: &AtomicU32,
+    lease_state: &Mutex<LeaseState>,
+    pending_detach: &Mutex<Option<(u64, mpsc::Sender<()>)>>,
+) -> ! {
+    let op = {
+        let st = lease_state.lock().unwrap();
+        if st.role == Role::Own && st.transient.is_some() {
+            Some(Op::Release(Release { handle: handle.load(Ordering::SeqCst), restore: None }))
+        } else if st.role == Role::Own
+            && let Some((cols, rows)) = st.fallback_size
+        {
+            Some(Op::Resize(Resize { handle: handle.load(Ordering::SeqCst), cols, rows }))
+        } else {
+            None
+        }
+    };
+    if let Some(op) = op {
+        let (tx, rx) = mpsc::channel();
+        let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+        *pending_detach.lock().unwrap() = Some((req, tx));
+        if writer.lock().unwrap().write_all(&frame::encode_json(ty::REQUEST, 0, &Request { req, op })).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        *pending_detach.lock().unwrap() = None;
+    }
+    leave(&format!("[detached from {id}]"), 0);
 }
 
 /// `g3d attach` / `g3d watch`. A restart of termd's engine (a crash, an upgrade) is ridden by the
@@ -585,11 +681,35 @@ fn subscribe(c: &mut Client, id: &str, role: Role) -> Result<SubscribeReply, Cli
 /// again by id; the `REPAINT` brings the screen back. Keys typed while it reconnects are dropped
 /// (input is at most once). It ends when the terminal does, the namespace goes, or no engine
 /// answers within `window`.
-fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
+fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Duration) {
     let mut c = connect(target);
     let tty = termios::isatty(std::io::stdin()) && termios::isatty(std::io::stdout());
-    let sub = subscribe(&mut c, id, role).unwrap_or_else(|e| die(e));
-    if role != Role::Own
+    if opts.if_vacant && !has_feature(&c, "take_if_vacant") {
+        eprintln!(
+            "g3d: --if-vacant requires protocol 1.9 (feature `take_if_vacant`); {} does not support it",
+            c.welcome.daemon
+        );
+        std::process::exit(2);
+    }
+    let use_transient =
+        opts.role == Role::Own && opts.restore && has_feature(&c, "transient_take") && has_feature(&c, "release");
+    let fallback_size = if opts.role == Role::Own && opts.restore && !use_transient {
+        c.request::<ListReply>(Op::List)
+            .ok()
+            .and_then(|l| l.terminals.into_iter().find(|t| t.id == id))
+            .map(|t| (t.cols, t.rows))
+    } else {
+        None
+    };
+    let sub = match subscribe(&mut c, id, opts.role, opts.if_vacant, use_transient, None) {
+        Ok(s) => s,
+        Err(ClientError::Wire(w)) if w.code == code::OWNED => {
+            eprintln!("{}", format_owned(id, &w));
+            std::process::exit(EXIT_OWNED);
+        }
+        Err(e) => die(e),
+    };
+    if opts.role != Role::Own
         && let Some((lc, lr)) = local_size()
         && (lc < sub.cols || lr < sub.rows)
     {
@@ -607,10 +727,15 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
         termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &raw).unwrap_or_else(|e| die(format!("tty: {e}")));
         *SAVED.lock().unwrap() = Some(saved);
     }
-    // The connection's write side and the subscription's handle, both replaced on a reconnect.
+    // The connection's write side, subscription handle, lease state, and clean-detach reply waiter.
     let writer = Mutex::new(c.try_clone_stream().unwrap_or_else(|e| die(e)));
     let writer: &'static Mutex<UnixStream> = Box::leak(Box::new(writer));
     let handle: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(sub.handle)));
+    let initial_transient = (use_transient && sub.transient == Some(true))
+        .then(|| TransientLease { generation: sub.generation.or(c.welcome.generation), token: sub.lease.clone() });
+    let lease_state: &'static Mutex<LeaseState> =
+        Box::leak(Box::new(Mutex::new(LeaseState { role: sub.role, transient: initial_transient, fallback_size })));
+    let pending_detach: &'static Mutex<Option<(u64, mpsc::Sender<()>)>> = Box::leak(Box::new(Mutex::new(None)));
     let name = id.to_owned();
     let target = target.clone();
 
@@ -625,6 +750,12 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
             let f = match c.next_frame() {
                 Ok(f) => f,
                 Err(why) => {
+                    // If the input thread is already waiting on a clean-detach release reply, let
+                    // it exit cleanly instead of reconnecting.
+                    if let Some((_, tx)) = pending_detach.lock().unwrap().take() {
+                        let _ = tx.send(());
+                        return;
+                    }
                     if why.code() == Some(code::EXITING) {
                         leave(&format!("g3d: {why}"), 0);
                     }
@@ -635,11 +766,54 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                         Reconnect::Failed(gone) => leave(&format!("g3d: {why}; {gone}"), 1),
                     };
                     instance = c.welcome.instance.clone();
-                    match subscribe(&mut c, &name, role) {
+                    let (req_role, req_if_vacant, req_transient, req_lease, lease_ended) = {
+                        let st = lease_state.lock().unwrap();
+                        match &st.transient {
+                            Some(tl)
+                                if tl.generation.is_some()
+                                    && c.welcome.generation == tl.generation
+                                    && tl.token.is_some() =>
+                            {
+                                (Role::Own, opts.if_vacant, true, tl.token.clone(), false)
+                            }
+                            Some(_) => (Role::Attach, false, false, None, true),
+                            None => (st.role, st.role == Role::Own && opts.if_vacant, false, None, false),
+                        }
+                    };
+                    if req_if_vacant && !has_feature(&c, "take_if_vacant") {
+                        leave(
+                            &format!(
+                                "g3d: --if-vacant requires protocol 1.9 (feature `take_if_vacant`); {} does not support it",
+                                c.welcome.daemon
+                            ),
+                            2,
+                        );
+                    }
+                    match subscribe(&mut c, &name, req_role, req_if_vacant, req_transient, req_lease) {
                         Ok(s) => {
+                            handle.store(s.handle, Ordering::SeqCst);
                             *writer.lock().unwrap() =
                                 c.try_clone_stream().unwrap_or_else(|e| leave(&format!("g3d: {e}"), 1));
-                            handle.store(s.handle, Ordering::SeqCst);
+                            let mut st = lease_state.lock().unwrap();
+                            st.role = s.role;
+                            if lease_ended {
+                                st.transient = None;
+                                st.fallback_size = None;
+                            } else if req_transient && s.transient == Some(true) {
+                                st.transient = Some(TransientLease {
+                                    generation: s.generation.or(c.welcome.generation),
+                                    token: s.lease.clone(),
+                                });
+                            } else if req_transient {
+                                st.transient = None;
+                            }
+                            drop(st);
+                            if lease_ended {
+                                eprintln!("g3d: {name}: transient lease ended (daemon generation changed)");
+                            }
+                        }
+                        Err(ClientError::Wire(w)) if w.code == code::OWNED => {
+                            leave(&format_owned(&name, &w), EXIT_OWNED)
                         }
                         Err(e) if e.code() == Some(code::NO_TERMINAL) => leave(&format!("[{name} exited]"), 0),
                         Err(e) if e.code() == Some(code::EXITING) => leave(&format!("g3d: {e}"), 0),
@@ -666,11 +840,29 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                         filter.filter(vt, &mut buf);
                     }
                 }
+                ty::REPLY => {
+                    if let Ok(head) = serde_json::from_slice::<ReplyHead>(&f.payload) {
+                        let matched = {
+                            let mut guard = pending_detach.lock().unwrap();
+                            if guard.as_ref().is_some_and(|(req, _)| *req == head.req) {
+                                guard.take().map(|(_, tx)| tx)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(tx) = matched {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
                 ty::EVENT => match serde_json::from_slice::<Event>(&f.payload) {
                     Ok(Event::Closed) => {
                         leave(&format!("[{name} exited]"), 0);
                     }
-                    Ok(Event::Role { role: Role::Attach }) if role == Role::Own => {
+                    Ok(Event::Role { role: Role::Attach })
+                        if lease_state.lock().unwrap().role == Role::Own
+                            && pending_detach.lock().unwrap().is_none() =>
+                    {
                         leave(&format!("[another client took {name}; attach again]"), EXIT_DEMOTED);
                     }
                     _ => {}
@@ -685,14 +877,16 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
     });
 
     // The owner follows this window's size.
-    if role == Role::Own {
+    if opts.role == Role::Own {
         std::thread::spawn(move || {
             let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH]).expect("SIGWINCH");
             let mut last = local_size();
             for _ in signals.forever() {
                 let now = local_size();
                 if now != last {
-                    if let Some((cols, rows)) = now {
+                    if let Some((cols, rows)) = now
+                        && lease_state.lock().unwrap().role == Role::Own
+                    {
                         send_request(writer, Op::Resize(Resize { handle: handle.load(Ordering::SeqCst), cols, rows }));
                     }
                     last = now;
@@ -707,7 +901,7 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
     let mut armed = false;
     loop {
         let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => leave(&format!("[detached from {id}]"), 0),
+            Ok(0) | Err(_) => clean_detach(id, writer, handle, lease_state, pending_detach),
             Ok(n) => n,
         };
         let mut send = Vec::with_capacity(n + 1);
@@ -715,7 +909,7 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
             if armed {
                 armed = false;
                 if b == detach {
-                    leave(&format!("[detached from {id}]"), 0);
+                    clean_detach(id, writer, handle, lease_state, pending_detach);
                 }
                 send.push(detach);
             }
@@ -725,7 +919,7 @@ fn attach(target: &Target, id: &str, role: Role, detach: u8, window: Duration) {
                 send.push(b);
             }
         }
-        if role == Role::Watch {
+        if opts.role == Role::Watch {
             if send.contains(&0x03) {
                 leave(&format!("[stopped watching {id}]"), 0);
             }

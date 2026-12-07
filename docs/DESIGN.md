@@ -2236,7 +2236,7 @@ can't draw (`cells`, not built).
 
 ## `g3d`: attach from any terminal
 
-`g3d attach <id> [--take] [--ns <ns>]` and `g3d watch <id>`:
+`g3d attach <id> [--take [--restore] [--if-vacant]] [--ns <ns>]` and `g3d watch <id>`:
 
 - put the local tty in raw mode, `subscribe {mode: "raw", role: attach | own | watch}`,
   write the repaint, then the bytes; send stdin as `INPUT` (not for `watch`);
@@ -2251,19 +2251,36 @@ can't draw (`cells`, not built).
   than the terminal, `g3d` says so on stderr before attaching and suggests `--take`. Raw bytes
   can't be clipped, so a smaller window shows broken wrapping. `--take` makes this tty
   the owner: its `SIGWINCH` resizes the terminal for everyone, and other viewers follow
-  the `size` events. A later version can draw a clipped or letterboxed view by running
+  the `size` events. Two flags refine `--take` (either without `--take` is a CLI argument error,
+  exit `2`):
+  - `--restore` takes a protocol 1.9 transient lease (`transient: true`). On clean detach
+    (`Ctrl-\ Ctrl-\` or stdin EOF), `g3d` sends `release` and waits for its `REPLY` before exiting
+    `0`; on `SIGKILL` or a dropped connection, termd's immediate EOF restore returns the previous
+    size and prior owner with nothing to do client-side. Against a 1.8 daemon (without
+    `transient_take`/`release`), `g3d` falls back to reading the pre-take size via `list` and
+    sending `resize` back on clean detach only;
+  - `--if-vacant` passes `if_vacant: true`. When another client owns the terminal, `g3d` prints
+    the owner info from `code::OWNED` (`client`, `conn`, `transient`/`durable`) and exits `4`
+    without resizing or entering raw mode. Against a 1.8 daemon (without `take_if_vacant`), `g3d`
+    says `--if-vacant` requires protocol 1.9 and exits `2` rather than silently taking.
+  A later version can draw a clipped or letterboxed view by running
   its own libghostty terminal and rendering it.
 - ride a restart of termd's engine by the client rule ([Riding a restart](#riding-a-restart-clients)),
   as `g3d status --follow` does: on `ERROR restart` or a dropped
   connection, reconnect (`start::reconnect` in the `g3d` crate, the one implementation), check the
-  instance, `subscribe` again by id with the same role (`--take` takes the size again), and let the
+  instance, `subscribe` again by id with the same role (`--take` takes the size again; a transient
+  lease recalls with its stored `lease` token when `WELCOME.generation` is unchanged, or reattaches
+  as `attach` without resizing and reports on stderr that the transient lease ended when the
+  generation changed), and let the
   `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` (on the live connection
   or during reconnect), the namespace is leaving on purpose, so `attach` and `watch` exit `0` at
   once with one exiting message and no further reconnect (`g3d status --follow` does the same).
   They also exit `0` on clean detach (`Ctrl-\ Ctrl-\`, EOF, `watch` `Ctrl-C`) and when the
   terminal ends (`closed`, or `no_terminal` after a restart, `[<id> exited]`); `attach --take`
   exits `3` when demoted because another client took ownership (`[another client took <id>; attach
-  again]`), `2` on invalid command-line arguments (clap), and `1` on connection, daemon, or I/O
+  again]`), `4` when `--take --if-vacant` is refused because another client owns the terminal, `2`
+  on invalid command-line arguments (or an option unsupported by an older daemon), and `1` on
+  connection, daemon, or I/O
   errors (including when no engine answers within `--reconnect-window`, 30 s,
   `G3D_RECONNECT_WINDOW`);
 - `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over

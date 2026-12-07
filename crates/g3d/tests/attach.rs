@@ -1397,3 +1397,688 @@ fn attach_demotion_exits_nonzero_and_clean_detach_exits_zero() {
     let bad_out = bad.args(["attach", "--no-such-flag", "t"]).output().unwrap();
     assert_eq!(bad_out.status.code(), Some(2), "clap usage errors must exit 2");
 }
+
+/// Reads events from a subscribed `Client` until `pred` matches (event-driven via socket read
+/// timeout, zero sleeps).
+fn wait_event(c: &mut Client, handle: u32, mut pred: impl FnMut(&Event) -> bool) -> Event {
+    use g3d_wire::frame::ty;
+    let mut seen = Vec::new();
+    loop {
+        let f = c.next_frame().unwrap_or_else(|e| panic!("wait_event failed ({e}); seen: {seen:?}"));
+        if f.ty == ty::EVENT
+            && f.stream == handle
+            && let Ok(ev) = serde_json::from_slice::<Event>(&f.payload)
+        {
+            if pred(&ev) {
+                return ev;
+            }
+            seen.push(ev);
+        }
+    }
+}
+
+fn read_mock_frame(s: &mut std::os::unix::net::UnixStream, dec: &mut FrameDecoder) -> Frame {
+    use std::io::Read;
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(f) = dec.next_frame().unwrap() {
+            return f;
+        }
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF reading frame from g3d");
+        dec.feed(&buf[..n]);
+    }
+}
+
+/// `g3d attach --take --restore`:
+/// - clean detach (`Ctrl-\ Ctrl-\` and stdin EOF) sends `release`, waits for its `REPLY` before
+///   exiting `0`, and restores the previous size and prior owner;
+/// - `SIGKILL` of the attach process restores the size and prior owner immediately (event-driven
+///   on the `size` event, no timer).
+#[test]
+fn attach_take_restore_clean_detach_eof_and_sigkill() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-owner").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    // 1. Clean Ctrl-\ Ctrl-\ detach restores size (120x35) and prior owner (wall-owner).
+    let mut a = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    a.expect_poll(b"READY", 5);
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    a.type_(b"\x1c\x1c");
+    let st = a.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&a.seen);
+    assert_eq!(st.code(), Some(0), "clean --take --restore detach must exit 0; output: {out:?}");
+    assert!(out.contains("[detached from t]"), "expected detach notice, got: {out:?}");
+
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (120, 35));
+    let owner = l[0].owner.as_ref().expect("prior owner reinstated");
+    assert_eq!(owner.client, "wall-owner");
+    assert!(!owner.transient);
+
+    // 2. Clean stdin EOF detach sends `release` and reinstates prior owner cleanly (exit 0).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    let mut eof_child = cmd
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["attach", "t", "--take", "--restore"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let eof_stdin = eof_child.stdin.take().unwrap();
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    drop(eof_stdin);
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    let eof_out = eof_child.wait_with_output().unwrap();
+    let eof_err = String::from_utf8_lossy(&eof_out.stderr);
+    assert_eq!(eof_out.status.code(), Some(0), "stdin EOF detach must exit 0; stderr: {eof_err:?}");
+    assert!(eof_err.contains("[detached from t]"), "expected detach notice on EOF, stderr: {eof_err:?}");
+
+    // 3. SIGKILL of `g3d attach --take --restore` restores 120x35 and prior owner immediately.
+    let mut killed = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    killed.expect_poll(b"READY", 5);
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    killed.child.kill().unwrap();
+    let _ = killed.child.wait().unwrap();
+
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (120, 35));
+    let owner = l[0].owner.as_ref().expect("prior owner reinstated after SIGKILL");
+    assert_eq!(owner.client, "wall-owner");
+    assert!(!owner.transient);
+
+    // 4. Wire ordering: on clean detach, `g3d` waits for the `release` `REPLY` before exiting.
+    let dir = mkdtemp("g3d-rel-ord");
+    let sock = dir.join("termd-rel.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let (got_release_tx, got_release_rx) = mpsc::channel::<()>();
+    let (send_reply_tx, send_reply_rx) = mpsc::channel::<()>();
+
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = ln.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut dec = FrameDecoder::default();
+        let hello = read_mock_frame(&mut s, &mut dec);
+        assert_eq!(hello.ty, ty::HELLO);
+        let w = Welcome {
+            proto: [1, 9],
+            daemon: "g3d-termd/test-1.9".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "transient_take".into(), "release".into(), "take_if_vacant".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-rel".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        s.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+
+        let f = read_mock_frame(&mut s, &mut dec);
+        assert_eq!(f.ty, ty::REQUEST);
+        let req: Request = serde_json::from_slice(&f.payload).unwrap();
+        match req.op {
+            Op::Subscribe(sub) => {
+                assert_eq!(sub.role, Role::Own);
+                assert_eq!(sub.transient, Some(true));
+                assert_eq!((sub.cols, sub.rows), (Some(48), Some(28)));
+            }
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+        let sr = SubscribeReply {
+            handle: 7,
+            cols: 48,
+            rows: 28,
+            seq: 5,
+            role: Role::Own,
+            transient: Some(true),
+            generation: Some(1),
+            lease: Some("lease-tok-1".into()),
+        };
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+        s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY")).unwrap();
+
+        let f = read_mock_frame(&mut s, &mut dec);
+        assert_eq!(f.ty, ty::REQUEST);
+        let rel_req: Request = serde_json::from_slice(&f.payload).unwrap();
+        match rel_req.op {
+            Op::Release(r) => {
+                assert_eq!(r.handle, 7);
+                assert_eq!(r.restore, None);
+            }
+            other => panic!("expected Release on clean detach, got {other:?}"),
+        }
+        // Hold the reply until the test verifies g3d has NOT exited yet.
+        got_release_tx.send(()).unwrap();
+        send_reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let rr = ReleaseReply { role: Role::Attach, cols: 120, rows: 35 };
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: rel_req.req, ok: true, body: &rr })).unwrap();
+    });
+
+    let mut ord = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    ord.expect_poll(b"READY", 5);
+    ord.type_(b"\x1c\x1c");
+    got_release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(ord.child.try_wait().unwrap().is_none(), "g3d exited before receiving Release REPLY");
+    send_reply_tx.send(()).unwrap();
+    let st = ord.wait_exit_event(5);
+    assert_eq!(st.code(), Some(0), "g3d must exit 0 after Release REPLY");
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `g3d attach --take --if-vacant`:
+/// - when durably or transiently owned: exits `4`, prints owner's client and transient/durable
+///   kind, and leaves the terminal size untouched;
+/// - when vacant: takes ownership and resizes the terminal.
+#[test]
+fn attach_take_if_vacant_owned_and_vacant() {
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-durable").unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub_wall: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    // 1. Durably owned -> exit 4, prints client + durable, size untouched (120x35).
+    let mut refused = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--if-vacant"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    let st = refused.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&refused.seen);
+    assert_eq!(st.code(), Some(4), "expected exit 4 when durably owned; output: {out:?}");
+    assert!(out.contains("wall-durable"), "expected owner client in output: {out:?}");
+    assert!(out.contains("durable"), "expected durable kind in output: {out:?}");
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (120, 35), "refused --if-vacant must not touch size");
+
+    // 2. Transiently owned -> exit 4, prints client + transient, size untouched (60x30).
+    let mut lessee = Client::connect(&d.socket, "viewer-tmp").unwrap();
+    let sub_lessee: SubscribeReply = lessee
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: Some(60),
+            rows: Some(30),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    assert_eq!((sub_lessee.cols, sub_lessee.rows), (60, 30));
+
+    let mut refused2 = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--if-vacant"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    let st = refused2.wait_exit_event(5);
+    let out = String::from_utf8_lossy(&refused2.seen);
+    assert_eq!(st.code(), Some(4), "expected exit 4 when transiently owned; output: {out:?}");
+    assert!(out.contains("viewer-tmp"), "expected transient owner client in output: {out:?}");
+    assert!(out.contains("transient"), "expected transient kind in output: {out:?}");
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (60, 30), "refused --if-vacant must not touch transient size");
+
+    // 3. Release transient lease and unsubscribe durable owner -> vacant at 120x35 -> takes!
+    let _: ReleaseReply = lessee.request(Op::Release(Release { handle: sub_lessee.handle, restore: None })).unwrap();
+    let _: Empty = wall.request(Op::Unsubscribe(HandleOnly { handle: sub_wall.handle })).unwrap();
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (120, 35));
+    assert!(l[0].owner.is_none());
+
+    let mut taken = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--if-vacant"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    taken.expect_poll(b"READY", 5);
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (48, 28), "--take --if-vacant must take and resize when vacant");
+    assert_eq!(l[0].subscribers.own, 1);
+
+    taken.type_(b"\x1c\x1c");
+    assert_eq!(taken.wait_exit_event(5).code(), Some(0));
+}
+
+/// Argument errors (`--restore` and `--if-vacant` without `--take`) exit `2`, and against a 1.8
+/// daemon (lacking `take_if_vacant`/`transient_take`/`release`):
+/// - `--take --if-vacant` exits `2` without sending `subscribe`;
+/// - `--take --restore` remembers size from `list` and sends `resize` back on clean detach.
+#[test]
+fn attach_restore_and_if_vacant_arg_errors_and_1_8_fallback() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    // 1. CLI argument errors (exit 2 via clap).
+    for args in [
+        &["attach", "t", "--restore"][..],
+        &["attach", "t", "--if-vacant"][..],
+        &["attach", "t", "--restore", "--if-vacant"][..],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        let out = cmd.args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "g3d {args:?} without --take must exit 2; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Mock 1.8 daemon: `--take --if-vacant` refuses with exit 2 and never sends `subscribe`.
+    let dir = mkdtemp("g3d-v18");
+    let sock = dir.join("termd-v18.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let saw_sub_on_if_vacant = Arc::new(AtomicBool::new(false));
+    let saw_sub_srv = saw_sub_on_if_vacant.clone();
+    let (got_resize_tx, got_resize_rx) = mpsc::channel::<(u16, u16)>();
+    let (allow_resize_reply_tx, allow_resize_reply_rx) = mpsc::channel::<()>();
+
+    let srv = std::thread::spawn(move || {
+        let welcome_18 = Welcome {
+            proto: [1, 8],
+            daemon: "g3d-termd/0.1.0-1.8".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "view".into(), "capture".into(), "status".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-18".into()),
+            generation: Some(1),
+            holder: None,
+        };
+
+        // Connection 1: `--take --if-vacant` -> client must disconnect right after WELCOME.
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+            let mut buf = [0u8; 256];
+            use std::io::Read;
+            if let Ok(n) = s.read(&mut buf)
+                && n > 0
+            {
+                saw_sub_srv.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Connection 2: `--take --restore` -> `list` (120x35), `subscribe` (48x28, no transient),
+        // then `resize` back to 120x35 on clean detach.
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+
+            let f = read_mock_frame(&mut s, &mut dec);
+            let list_req: Request = serde_json::from_slice(&f.payload).unwrap();
+            assert!(matches!(list_req.op, Op::List), "expected List on 1.8 --restore, got {:?}", list_req.op);
+            let list_reply = ListReply {
+                terminals: vec![TermInfo {
+                    id: "t".into(),
+                    handle: 7,
+                    pid: 42,
+                    argv: vec!["sh".into()],
+                    cwd: "/".into(),
+                    cols: 120,
+                    rows: 35,
+                    title: String::new(),
+                    alt: false,
+                    seq: 5,
+                    created_at: 0,
+                    subscribers: SubscriberCounts::default(),
+                    owner: None,
+                }],
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: list_req.req, ok: true, body: &list_reply }))
+                .unwrap();
+
+            let f = read_mock_frame(&mut s, &mut dec);
+            let sub_req: Request = serde_json::from_slice(&f.payload).unwrap();
+            match sub_req.op {
+                Op::Subscribe(sub) => {
+                    assert_eq!(sub.role, Role::Own);
+                    assert_eq!((sub.cols, sub.rows), (Some(48), Some(28)));
+                    assert_eq!(sub.transient, None, "must not send transient to 1.8 daemon");
+                    assert_eq!(sub.if_vacant, None);
+                    assert_eq!(sub.lease, None);
+                }
+                other => panic!("expected Subscribe, got {other:?}"),
+            }
+            let sr = SubscribeReply {
+                handle: 7,
+                cols: 48,
+                rows: 28,
+                seq: 5,
+                role: Role::Own,
+                transient: None,
+                generation: None,
+                lease: None,
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: sub_req.req, ok: true, body: &sr })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+
+            let f = read_mock_frame(&mut s, &mut dec);
+            let rz_req: Request = serde_json::from_slice(&f.payload).unwrap();
+            match rz_req.op {
+                Op::Resize(rz) => {
+                    assert_eq!(rz.handle, 7);
+                    got_resize_tx.send((rz.cols, rz.rows)).unwrap();
+                }
+                other => panic!("expected fallback Resize on 1.8 clean detach, got {other:?}"),
+            }
+            allow_resize_reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: rz_req.req, ok: true, body: &Empty {} }))
+                .unwrap();
+        }
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    let out = cmd.arg("--socket").arg(&sock).args(["attach", "t", "--take", "--if-vacant"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "--if-vacant against 1.8 daemon must exit 2; stderr: {err:?}");
+    assert!(err.contains("--if-vacant") && err.contains("1.9"), "expected 1.9 notice, stderr: {err:?}");
+    assert!(!saw_sub_on_if_vacant.load(Ordering::SeqCst), "must not send subscribe to 1.8 daemon on --if-vacant");
+
+    let mut fb = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    fb.expect_poll(b"READY", 5);
+    fb.type_(b"\x1c\x1c");
+    let restored_size = got_resize_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(restored_size, (120, 35), "1.8 --restore fallback must resize back to pre-take size");
+    assert!(fb.child.try_wait().unwrap().is_none(), "g3d exited before 1.8 fallback Resize REPLY");
+    allow_resize_reply_tx.send(()).unwrap();
+    assert_eq!(fb.wait_exit_event(5).code(), Some(0));
+
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reconnect behavior for `g3d attach --take --restore`:
+/// - same generation (dropped socket): recalls the transient lease with the stored `lease` token
+///   and preserves `pre_lease_size` and `prior_owner`;
+/// - changed generation (brain restart): keeps `attach` without re-taking and reports on stderr
+///   that the transient lease ended.
+#[test]
+fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
+    use g3d_wire::frame::ty;
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub_wall: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    // 1. Same-generation reconnect recall through a bidirectional Unix-socket splice proxy.
+    let pdir = mkdtemp("g3d-proxy");
+    let psock = pdir.join("termd-proxy.sock");
+    let ln = UnixListener::bind(&psock).unwrap();
+    let real_sock = d.socket.clone();
+    let (drop_conn1_tx, drop_conn1_rx) = mpsc::channel::<()>();
+    let (allow_conn2_tx, allow_conn2_rx) = mpsc::channel::<()>();
+    let (tokens_tx, tokens_rx) = mpsc::channel::<(Option<String>, Option<String>, Option<String>)>();
+
+    let proxy = std::thread::spawn(move || {
+        // Splices `a <-> b` while optionally snooping the first `Subscribe` request (`c2s`) and
+        // first `SubscribeReply` (`s2c`).
+        fn splice(
+            client: UnixStream,
+            daemon: UnixStream,
+            want_sub_req: bool,
+        ) -> (std::thread::JoinHandle<Option<String>>, std::thread::JoinHandle<Option<String>>) {
+            let mut c_r = client.try_clone().unwrap();
+            let mut d_w = daemon.try_clone().unwrap();
+            let t_c2s = std::thread::spawn(move || {
+                let mut dec = FrameDecoder::default();
+                let mut req_lease = None;
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = c_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if want_sub_req && req_lease.is_none() {
+                        dec.feed(&buf[..n]);
+                        while let Ok(Some(f)) = dec.next_frame() {
+                            if f.ty == ty::REQUEST
+                                && let Ok(Request { op: Op::Subscribe(sub), .. }) = serde_json::from_slice(&f.payload)
+                            {
+                                req_lease = sub.lease;
+                            }
+                        }
+                    }
+                    if d_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = d_w.shutdown(Shutdown::Both);
+                req_lease
+            });
+
+            let mut d_r = daemon;
+            let mut c_w = client;
+            let t_s2c = std::thread::spawn(move || {
+                let mut dec = FrameDecoder::default();
+                let mut reply_lease = None;
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = d_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if reply_lease.is_none() {
+                        dec.feed(&buf[..n]);
+                        while let Ok(Some(f)) = dec.next_frame() {
+                            if f.ty == ty::REPLY
+                                && let Ok(sr) = serde_json::from_slice::<SubscribeReply>(&f.payload)
+                                && sr.lease.is_some()
+                            {
+                                reply_lease = sr.lease;
+                            }
+                        }
+                    }
+                    if c_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = c_w.shutdown(Shutdown::Both);
+                reply_lease
+            });
+            (t_c2s, t_s2c)
+        }
+
+        // Conn 1: forward until test signals drop.
+        let (c1, _) = ln.accept().unwrap();
+        let d1 = UnixStream::connect(&real_sock).unwrap();
+        let c1_kill = c1.try_clone().unwrap();
+        let d1_kill = d1.try_clone().unwrap();
+        let (t1_c2s, t1_s2c) = splice(c1, d1, false);
+        drop_conn1_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _ = c1_kill.shutdown(Shutdown::Both);
+        let _ = d1_kill.shutdown(Shutdown::Both);
+        let _ = t1_c2s.join().unwrap();
+        let conn1_reply_lease = t1_s2c.join().unwrap();
+
+        // Wait until test confirms termd processed conn 1's EOF restore and saved `last_lease`.
+        allow_conn2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Conn 2: accept g3d's automatic redial and splice to the same generation-1 daemon.
+        let (c2, _) = ln.accept().unwrap();
+        let d2 = UnixStream::connect(&real_sock).unwrap();
+        let (t2_c2s, t2_s2c) = splice(c2, d2, true);
+        let conn2_req_lease = t2_c2s.join().unwrap();
+        let conn2_reply_lease = t2_s2c.join().unwrap();
+        let _ = tokens_tx.send((conn1_reply_lease, conn2_req_lease, conn2_reply_lease));
+    });
+
+    let mut a = Outer::spawn_with(
+        &psock,
+        &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
+        48,
+        28,
+        |cmd, _| scrub_attach_env(cmd),
+    );
+    a.expect_poll(b"READY", 5);
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    // Drop proxy conn 1 -> termd restores 120x35 + wall-a immediately and saves last_lease.
+    drop_conn1_tx.send(()).unwrap();
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+
+    // Let g3d's automatic redial connect to the same generation -> recalls the transient lease.
+    allow_conn2_tx.send(()).unwrap();
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    // Clean detach after recall still restores 120x35 + prior owner wall-a and exits 0.
+    a.type_(b"\x1c\x1c");
+    assert_eq!(a.wait_exit_event(5).code(), Some(0));
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+
+    let (tok1, req_tok2, rep_tok2) = tokens_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(tok1.is_some(), "conn 1 must receive a transient lease token");
+    assert_eq!(req_tok2, tok1, "same-gen reconnect must send stored lease token on subscribe");
+    assert_eq!(rep_tok2, tok1, "daemon must recall the exact lease token (not a fresh take)");
+    proxy.join().unwrap();
+    let _ = std::fs::remove_dir_all(&pdir);
+    drop(wall);
+
+    // 2. Generation change (brain SIGKILL: generation 1 -> 2): g3d reconnects as `attach` (does
+    //    not re-take ownership), prints that the transient lease ended, and stays interactive.
+    let mut b = Outer::spawn_with(
+        &d.socket,
+        &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
+        48,
+        28,
+        |cmd, _| scrub_attach_env(cmd),
+    );
+    b.expect_poll(b"READY", 5);
+    let check1 = Client::connect(&d.socket, "check1").unwrap();
+    assert_eq!(check1.welcome.generation, Some(1));
+    let old_brain = check1.welcome.pid.unwrap() as i32;
+    drop(check1);
+    let l1 = list(&d.socket);
+    assert_eq!((l1[0].cols, l1[0].rows), (48, 28));
+    assert_eq!(l1[0].subscribers.own, 1);
+
+    unsafe { libc::kill(old_brain, libc::SIGKILL) };
+    b.expect_poll(b"transient lease ended", 15);
+
+    let check2 = Client::connect(&d.socket, "check2").unwrap();
+    assert_eq!(check2.welcome.generation, Some(2), "brain must have restarted on generation 2");
+    drop(check2);
+    let l2 = list(&d.socket);
+    assert_eq!(l2[0].subscribers.own, 0, "g3d must not re-take ownership after generation changed");
+    assert_eq!(l2[0].subscribers.attach, 1, "g3d must keep attach role after generation changed");
+
+    b.type_(b"STILL_ALIVE\r");
+    b.expect_poll(b"STILL_ALIVE", 5);
+    b.type_(b"\x1c\x1c");
+    assert_eq!(b.wait_exit_event(5).code(), Some(0));
+}

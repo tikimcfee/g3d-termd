@@ -1388,3 +1388,41 @@ async fn upgrade_failed(srv: &Arc<Server>, asker: &Arc<ConnOut>, why: String) {
     );
     asker.frame(frame::encode_json(ty::EVENT, 0, &Event::UpgradeFailed { message: why }));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_client;
+
+    #[test]
+    fn sanitize_client_strips_controls_bidi_format_and_clips_on_char_boundary() {
+        assert_eq!(sanitize_client("example-client/1.0"), "example-client/1.0");
+        // C0, DEL, C1, line/paragraph separators, bidi overrides/isolates/marks, format chars.
+        let dirty = "a\x00b\tc\nd\re\x1bf\x7fg\u{80}h\u{9b}i\u{00ad}j\u{061c}k\u{200b}l\u{200e}m\u{200f}n\u{2028}o\u{2029}p\u{202a}q\u{202e}r\u{2066}s\u{2069}t\u{feff}u\u{e0001}v";
+        assert_eq!(sanitize_client(dirty), "abcdefghijklmnopqrstuv");
+
+        // 4-byte UTF-8 char straddling the 128-byte boundary (126 + 4 = 130 > 128 -> 126).
+        let mut s126 = "a".repeat(126);
+        s126.push('🦀');
+        s126.push('z');
+        let out126 = sanitize_client(&s126);
+        assert_eq!(out126.len(), 126);
+        assert_eq!(out126, "a".repeat(126));
+
+        // 4-byte UTF-8 char fitting cleanly at 128 bytes (124 + 4 = 128).
+        let mut s124 = "a".repeat(124);
+        s124.push('🦀');
+        s124.push('z');
+        let out124 = sanitize_client(&s124);
+        assert_eq!(out124.len(), 128);
+        assert!(out124.ends_with('🦀'));
+
+        // Stripped bidi/control bytes do not count toward the 128-byte budget.
+        let mut with_bidi = "\u{202e}\x1b[31m".to_string();
+        with_bidi.push_str(&"x".repeat(120));
+        with_bidi.push('\u{2066}');
+        with_bidi.push_str("tail");
+        let out = sanitize_client(&with_bidi);
+        assert_eq!(out.len(), 128);
+        assert_eq!(out, format!("[31m{}tail", "x".repeat(120)));
+    }
+}

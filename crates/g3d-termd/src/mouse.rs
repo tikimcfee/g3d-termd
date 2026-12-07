@@ -418,6 +418,33 @@ mod tests {
         assert!(rows >= 5, "the table has its rows ({rows})");
     }
 
+    /// Synthesized `mouse_grab` releases (`encode_release`) across every tracking mode and format
+    /// termd supports: X10 mode 9 (none), default, UTF-8 (1005), SGR (1006), urxvt (1015), and
+    /// SGR-pixels (1016).
+    #[test]
+    fn encode_release_matches_every_supported_mouse_encoding() {
+        let synth = |setup: &[u8], g: Geometry, btn: Button, col: f64, row: f64| -> Vec<u8> {
+            let mut t = Terminal::new(g.cols, g.rows).unwrap();
+            t.vt_write(setup);
+            let mut m = Mouse::new().unwrap();
+            m.encode_release(&t, g, btn, col, row).unwrap()
+        };
+        assert_eq!(synth(b"", G, Button::Left, 4.0, 5.0), b"");
+        assert_eq!(synth(b"\x1b[?9h", G, Button::Left, 4.0, 5.0), b"");
+        assert_eq!(synth(b"\x1b[?1000h", G, Button::Left, 4.0, 5.0), b"\x1b[M#%&");
+        assert_eq!(synth(b"\x1b[?1002h", G, Button::Right, 4.0, 5.0), b"\x1b[M#%&");
+        let wide = Geometry { cols: 300, rows: 300, ..G };
+        assert_eq!(synth(b"\x1b[?1000h", wide, Button::Left, 223.0, 0.0), b"");
+        assert_eq!(synth(b"\x1b[?1000h\x1b[?1005h", wide, Button::Left, 299.0, 0.0), "\x1b[M#\u{14c}!".as_bytes());
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Left, 4.0, 5.0), b"\x1b[<0;5;6m");
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Middle, 4.0, 5.0), b"\x1b[<1;5;6m");
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Right, 4.0, 5.0), b"\x1b[<2;5;6m");
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Eight, 4.0, 5.0), b"\x1b[<128;5;6m");
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Nine, 4.0, 5.0), b"\x1b[<129;5;6m");
+        assert_eq!(synth(b"\x1b[?1002h\x1b[?1015h", G, Button::Left, 4.0, 5.0), b"\x1b[35;5;6M");
+        assert_eq!(synth(b"\x1b[?1003h\x1b[?1016h", G, Button::Left, 3.5, 5.25), b"\x1b[<0;28;84m");
+    }
+
     /// A table cell as bytes: `ESC`/`CSI` spelled out, `·` a space, `—` nothing.
     fn doc_bytes(cell: &str) -> Vec<u8> {
         if cell == "—" {

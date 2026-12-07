@@ -3422,23 +3422,28 @@ fn protocol_1_9_sync_ordering_mode_none_errors_and_open_paste() {
     assert!(seq_after_second > seq_after_first);
     assert!(!contains(&raw_seen.output[out_start..], b"HELD"), "HELD must stay behind open paste");
 
-    // While W's paste is still open, C must NOT have received SyncReply yet (non-blocking check).
-    c.stream().set_nonblocking(true).unwrap();
-    let mut peek = [0u8; 1];
-    let early = std::io::Read::read(&mut c.stream(), &mut peek);
+    // While W's paste is still open, C must NOT have received SyncReply yet (`Ping` round-trips
+    // while `sync` stays held, and drains any `EVENT writer` frames into backlog).
+    let _: Empty = c.request(Op::Ping).unwrap();
+    let early_backlog = c.take_backlog();
     assert!(
-        matches!(early, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
-        "sync answered while held input was still behind another writer's open paste: {early:?}"
+        !early_backlog.iter().any(|f| {
+            f.ty == ty::REPLY && serde_json::from_slice::<ReplyHead>(&f.payload).is_ok_and(|h| h.req == sync_req)
+        }),
+        "sync answered while held input was still behind another writer's open paste: {early_backlog:?}"
     );
-    c.stream().set_nonblocking(false).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
 
     // W finishes the paste: held "HELD" flushes, then C's SyncReply arrives with seq >= seq_after_second.
     let _: WrittenReply = w
         .request(Op::Paste(Paste { handle: sw.handle, text: String::new(), allow_unsafe: None, more: Some(false) }))
         .unwrap();
-    let f = c.next_frame().unwrap();
-    assert_eq!(f.ty, ty::REPLY);
+    let f = loop {
+        let f = c.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            break f;
+        }
+        assert_eq!(f.ty, ty::EVENT, "unexpected non-event frame while waiting for SyncReply: {f:?}");
+    };
     let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
     assert!(head.ok && head.req == sync_req, "{head:?}");
     let sy: SyncReply = serde_json::from_slice(&f.payload).unwrap();
@@ -3592,16 +3597,36 @@ fn protocol_1_8_client_compatibility() {
     // 1.8 `take` with no cols/rows during active transient lease -> durable, clears lease.
     let take_json = format!(r#"{{"req":2,"op":"take","handle":{handle}}}"#);
     sock.write_all(&frame::encode(ty::REQUEST, 0, take_json.as_bytes())).unwrap();
+    let mut saw_1_9_evs = Vec::new();
     let tf = loop {
         let f = next_frame(&mut sock);
         if f.ty == ty::REPLY {
             break f;
+        }
+        if f.ty == ty::EVENT {
+            let ev: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            if let Some(name) = ev["ev"].as_str() {
+                saw_1_9_evs.push(name.to_owned());
+            }
         }
     };
     let tv: serde_json::Value = serde_json::from_slice(&tf.payload).unwrap();
     assert_eq!(tv["ok"], true);
     assert_eq!(tv["role"], "own");
     assert_eq!(tv["transient"], false);
+    assert!(saw_1_9_evs.iter().any(|e| e == "modes"), "1.8 client still receives modes: {saw_1_9_evs:?}");
+    // 1.8 `list` keeps all 1.8 fields while adding optional `owner`.
+    sock.write_all(&frame::encode(ty::REQUEST, 0, br#"{"req":3,"op":"list"}"#)).unwrap();
+    let lf = loop {
+        let f = next_frame(&mut sock);
+        if f.ty == ty::REPLY {
+            break f;
+        }
+    };
+    let lv: serde_json::Value = serde_json::from_slice(&lf.payload).unwrap();
+    assert_eq!(lv["ok"], true);
+    assert_eq!(lv["terminals"][0]["owner"]["client"], "legacy-1.8");
+    assert_eq!(lv["terminals"][0]["owner"]["transient"], false);
 
     // Dropping the 1.8 durable owner does NOT restore 120x40 (size stays 48x28).
     drop(sock);
@@ -3732,8 +3757,13 @@ fn sync_held_does_not_block_eof_restore_or_other_requests() {
     let _: WrittenReply = w
         .request(Op::Paste(Paste { handle: sw.handle, text: "END".into(), allow_unsafe: None, more: Some(false) }))
         .unwrap();
-    let f = c.next_frame().unwrap();
-    assert_eq!(f.ty, ty::REPLY);
+    let f = loop {
+        let f = c.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            break f;
+        }
+        assert_eq!(f.ty, ty::EVENT, "unexpected non-event frame while waiting for SyncReply: {f:?}");
+    };
     let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
     assert!(head.ok && head.req == c_sync_req, "{head:?}");
     let sy: SyncReply = serde_json::from_slice(&f.payload).unwrap();
@@ -4110,4 +4140,932 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
         }))
         .unwrap();
     assert_eq!((tk2.role, tk2.cols, tk2.rows, tk2.transient), (Role::Own, Some(50), Some(22), Some(true)));
+}
+
+// ============================================================================
+// Protocol 1.9 (t125): HELLO.client, EVENT owner, EVENT writer, mouse_grab
+// ============================================================================
+
+/// (1.9) `HELLO.client` is sanitized once on handshake (C0/C1, DEL, Unicode bidi/format and
+/// line/paragraph separators stripped, clipped to <=128 UTF-8 bytes on a char boundary), and the
+/// sanitized name propagates to `status`, `list`, `EVENT owner`, `EVENT writer`, and `owned`.
+#[test]
+fn hello_client_sanitized_bidi_controls_and_128_byte_boundary() {
+    let d = Daemon::start();
+
+    // 126 clean ASCII bytes + bidi/control noise + 4-byte char straddling byte 128 -> 126 bytes.
+    let mut dirty = format!("\u{202e}\x1b[31m{}\u{2066}\x00\x7f\u{80}\u{9b}\u{200b}\u{2028}\u{feff}", "a".repeat(120));
+    dirty.push('b'); // '[31m' (4) + 120 + 'b' (1) = 125; add 'c' -> 126, then '🦀' (4) -> 130 > 128!
+    dirty.push('c');
+    dirty.push('🦀');
+    dirty.push_str("dropped");
+    let want_126 = format!("[31m{}bc", "a".repeat(120));
+    assert_eq!(want_126.len(), 126);
+
+    let mut dirty_cli = Client::connect(&d.socket, &dirty).unwrap();
+    dirty_cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for feat in ["owner_meta", "writer_meta", "mouse_grab"] {
+        assert!(dirty_cli.welcome.features.iter().any(|f| f == feat), "missing feature {feat}");
+    }
+    create(&mut dirty_cli, "t", &["sh", "-c", "stty raw -echo; printf 'READY\\n'; exec cat"], 80, 24);
+
+    let mut obs = Client::connect(&d.socket, "observer").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _so = subscribe(&mut obs, "t", Role::Watch, None);
+    let mut obs_seen = Seen::default();
+    read_until(&mut obs, &mut obs_seen, 5, |s| contains(&s.bytes, b"READY"));
+
+    let sd: SubscribeReply = dirty_cli.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    dirty_cli.input(sd.handle, b"hi").unwrap();
+    let _: SyncReply = dirty_cli.request(Op::Sync(HandleOnly { handle: sd.handle })).unwrap();
+
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == want_126))
+            && s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == want_126))
+    });
+
+    // Check `list`, `status`, and `owned` refusal all carry the exact sanitized client name.
+    let list: ListReply = obs.request(Op::List).unwrap();
+    let ti = list.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!(ti.owner.as_ref().map(|o| o.client.as_str()), Some(want_126.as_str()));
+
+    let st = obs.request::<StatusReply>(Op::Status).unwrap().status;
+    let ts = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!(ts.owner.as_ref().map(|o| o.client.as_str()), Some(want_126.as_str()));
+    assert_eq!(ts.last_writer.as_ref().map(|w| w.client.as_str()), Some(want_126.as_str()));
+    assert!(ts.subscribers.iter().any(|s| s.client == want_126));
+
+    let mut challenger = Client::connect(&d.socket, "challenger").unwrap();
+    let mut take_iv = sub_1_9("t", Mode::None, Role::Own, None, None);
+    take_iv.if_vacant = Some(true);
+    let err = wire_err(challenger.request::<SubscribeReply>(Op::Subscribe(take_iv)).unwrap_err());
+    assert_eq!(err.code, code::OWNED);
+    assert_eq!(err.owner.as_ref().map(|o| o.client.as_str()), Some(want_126.as_str()));
+
+    // Exact 128-byte UTF-8 boundary with a 4-byte char at bytes 124..128 is kept whole.
+    let mut exact = format!("{}\u{202e}🦀extra", "x".repeat(124));
+    let want_128 = format!("{}🦀", "x".repeat(124));
+    assert_eq!(want_128.len(), 128);
+    let mut exact_cli = Client::connect(&d.socket, &exact).unwrap();
+    let _se: SubscribeReply = exact_cli.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    let list2: ListReply = obs.request(Op::List).unwrap();
+    assert_eq!(
+        list2.terminals.iter().find(|t| t.id == "t").unwrap().owner.as_ref().map(|o| o.client.as_str()),
+        Some(want_128.as_str())
+    );
+    exact.clear();
+}
+
+/// (1.9) `EVENT owner` is emitted on subscribe, on lag resync, and on every ownership transition
+/// strictly before `EVENT size` (durable take/subscribe, transient take, release, EOF restore and
+/// reinstatement, recall, upgrade cut, and durable unsubscribe), and surfaced in `list`/`status`.
+#[test]
+fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--upgrade-deadline",
+        "30",
+        "--lossy-queue",
+        "16384",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let mut obs = Client::connect(&d.socket, "observer").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs, "t", &["sleep", "100"], 100, 30);
+
+    // 1. Fresh subscribe on vacant terminal receives `Owner { owner: None }` and `Writer { writer: None }`.
+    let _so: SubscribeReply = obs.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    let mut obs_seen = Seen::default();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.contains(&Event::Owner { owner: None }) && s.events.contains(&Event::Writer { writer: None })
+    });
+    assert_eq!(obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner, None);
+    assert_eq!(obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0].owner, None);
+
+    // 2. Durable `subscribe(own)` with resize -> existing subscriber hears `Owner` strictly before `Size`.
+    obs_seen.events.clear();
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
+    let mut a_seen = Seen::default();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+    });
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let ow_pos = obs_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .unwrap();
+    let sz_pos = obs_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(ow_pos < sz_pos, "Owner must precede Size on subscribe(own): {:?}", obs_seen.events);
+
+    // Durable self re-take must NOT emit a duplicate `Owner` event.
+    obs_seen.events.clear();
+    let _: TakeReply =
+        a.request(Op::Take(Take { handle: sa.handle, cols: Some(120), rows: Some(35), ..Default::default() })).unwrap();
+    let _: Empty = obs.request(Op::Ping).unwrap();
+    assert!(
+        !obs.take_backlog().iter().any(|f| {
+            f.ty == ty::EVENT && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Owner { .. }))
+        }),
+        "same-owner durable re-take must not emit duplicate EVENT owner"
+    );
+
+    // 3. Transient `take` (B over A) -> A hears `Role(Attach) < Owner(B, transient: true) < Size(48x28)`.
+    let mut b = Client::connect(&d.socket, "phone-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    a_seen.events.clear();
+    let tk_b: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+        }))
+        .unwrap();
+    assert_eq!(tk_b.transient, Some(true));
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let o_pos = a_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b" && o.transient))
+        .unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on transient take: {:?}", a_seen.events);
+
+    // Transient -> durable self-upgrade emits `Owner { transient: false }`.
+    a_seen.events.clear();
+    let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, ..Default::default() })).unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b" && !o.transient))
+    });
+
+    // Durable `release` emits `Owner { owner: None }` and `list`/`status` show vacant.
+    a_seen.events.clear();
+    let _: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    assert_eq!(obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner, None);
+
+    // 4. Transient `release` (B2 over A) -> A hears `Role(Own) < Owner(A, false) < Size(120x35)`.
+    let _: TakeReply =
+        a.request(Op::Take(Take { handle: sa.handle, cols: Some(120), rows: Some(35), ..Default::default() })).unwrap();
+    let _: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+        }))
+        .unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    a_seen.events.clear();
+    let _: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let o_pos = a_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on transient release: {:?}", a_seen.events);
+
+    // 5. Transient EOF restore + same-generation `lease` recall.
+    let mut b2 = Client::connect(&d.socket, "phone-b2").unwrap();
+    let mut b2_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b2_req.transient = Some(true);
+    let sb2: SubscribeReply = b2.request(Op::Subscribe(b2_req)).unwrap();
+    let tok = sb2.lease.clone().unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    a_seen.events.clear();
+    drop(b2);
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let o_pos = a_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on EOF restore: {:?}", a_seen.events);
+
+    // Same-gen recall by b3 -> A hears `Role(Attach) < Owner(phone-b3, true) < Size(48x28)`.
+    let mut b3 = Client::connect(&d.socket, "phone-b3").unwrap();
+    b3.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut b3_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    b3_req.transient = Some(true);
+    b3_req.if_vacant = Some(true);
+    b3_req.lease = Some(tok);
+    a_seen.events.clear();
+    let _sb3: SubscribeReply = b3.request(Op::Subscribe(b3_req)).unwrap();
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let o_pos = a_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b3" && o.transient))
+        .unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on recall: {:?}", a_seen.events);
+
+    // 6. Upgrade cut (`TermOp::Cut`) while b3 holds transient lease -> both A and b3 hear `Role < Owner(wall-a) < Size(120x35)`.
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let entered = d.dir.join("own-cut-entered.fifo");
+    let release = d.dir.join("own-cut-release.fifo");
+    let state = d.dir.join("own-trial-done");
+    for p in [&entered, &release] {
+        assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+    let mut entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&entered).unwrap();
+    let release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
+    struct Guard(Option<std::fs::File>);
+    impl Guard {
+        fn go(&mut self) {
+            if let Some(mut f) = self.0.take() {
+                let _ = f.write_all(b"go\n");
+            }
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.go();
+        }
+    }
+    let mut guard = Guard(Some(release_fd));
+    let wrapper = d.dir.join("own-cut-gate.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+            state.display(),
+            state.display(),
+            bin(),
+            entered.display(),
+            release.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    a_seen.events.clear();
+    let mut b3_seen = Seen::default();
+    read_until(&mut b3, &mut b3_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b3"))
+    });
+    b3_seen.events.clear();
+
+    let _: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    let mut pfds = [rustix::event::PollFd::new(&entered_fd, rustix::event::PollFlags::IN)];
+    let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1);
+    let mut mark = [0u8; 4];
+    entered_fd.read_exact(&mut mark).unwrap();
+    assert_eq!(&mark, b"cut\n");
+
+    read_until(&mut a, &mut a_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let o_pos = a_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .unwrap();
+    let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (A): {:?}", a_seen.events);
+
+    read_until(&mut b3, &mut b3_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let r_pos = b3_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let o_pos = b3_seen
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .unwrap();
+    let s_pos = b3_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+    assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (B3): {:?}", b3_seen.events);
+
+    guard.go();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    // Durable `unsubscribe` (A leaves) -> observer hears `Owner { owner: None }`.
+    let _ = obs.take_backlog();
+    obs_seen.events.clear();
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+
+    // 7. Lag resync delivers current `Owner` and `Writer` in `send_state` after `Lagged` + `REPAINT`.
+    let mut flood_ctl = Client::connect(&d.socket, "flood-owner").unwrap();
+    flood_ctl.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let flood_fifo = d.dir.join("flood-go.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&flood_fifo).status().unwrap().success());
+    create(
+        &mut flood_ctl,
+        "flood",
+        &[
+            "sh",
+            "-c",
+            &format!("read -r _ < '{}'; seq 1 80000; printf 'DONE\\n'; exec sleep 100", flood_fifo.display()),
+        ],
+        80,
+        24,
+    );
+    let mut lagged_cli = Client::connect(&d.socket, "slow-viewer").unwrap();
+    lagged_cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _sl = subscribe(&mut lagged_cli, "flood", Role::Watch, Some(Flow::Lossy));
+    let sf_own: SubscribeReply =
+        flood_ctl.request(sub_req("flood", Mode::None, Role::Own, Some(Flow::Lossy), None)).unwrap();
+    flood_ctl.input(sf_own.handle, b"typed").unwrap();
+
+    // Unblock flood while `lagged_cli` stops reading; wait until status reports `lagging == true`
+    // and program finished writing (`DONE` in capture), then drain `lagged_cli`.
+    let mut sf = follow_status(&d);
+    std::fs::write(&flood_fifo, b"\n").unwrap();
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "flood" && t.subscribers.iter().any(|s| s.client == "slow-viewer" && (s.lagging || s.lags > 0))
+        })
+    });
+    let mut lag_seen = Seen::default();
+    read_until(&mut lagged_cli, &mut lag_seen, 15, |s| {
+        let Some(p) = s.events.iter().position(|e| matches!(e, Event::Lagged { .. })) else {
+            return false;
+        };
+        let after = &s.events[p + 1..];
+        after.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "flood-owner" && !o.transient))
+            && after.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "flood-owner"))
+    });
+}
+
+/// (1.9) `EVENT writer` and `status.last_writer`: edge-triggered on writer `conn` changes (no
+/// duplicate when the same connection writes again), sent in `send_state` on subscribe, excludes
+/// focus-only `\x1b[I`/`\x1b[O`, wheel (both mouse-tracking and alternate-scroll), mouse
+/// `Move`/`Release`, and daemon query replies, counts mixed focus+typing `INPUT`, and clears to
+/// `null` on `unsubscribe`, `Detach`, and terminal close (before `exit`/`closed`).
+#[test]
+fn event_writer_edges_exclusions_and_clears() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
+    let mut sf = follow_status(&d);
+
+    let mut obs = Client::connect(&d.socket, "observer").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(
+        &mut obs,
+        "t",
+        &["sh", "-c", "stty raw -echo; printf '\\033[?1002h\\033[?1006h\\033[?1004hREADY\\n'; exec cat"],
+        80,
+        24,
+    );
+    let _so = subscribe(&mut obs, "t", Role::Watch, None);
+    let mut obs_seen = Seen::default();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        contains(&s.bytes, b"READY") && s.events.contains(&Event::Writer { writer: None })
+    });
+    assert_eq!(obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0].last_writer, None);
+
+    let mut a = Client::connect(&d.socket, "writer-a").unwrap();
+    let mut b = Client::connect(&d.socket, "writer-b").unwrap();
+    for cli in [&mut a, &mut b] {
+        cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+
+    // 1. A writes via INPUT -> edge emits `Writer(writer-a)`.
+    obs_seen.events.clear();
+    a.input(sa.handle, b"hello").unwrap();
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa.handle })).unwrap();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-a"))
+    });
+    assert_eq!(
+        obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0]
+            .last_writer
+            .as_ref()
+            .map(|w| w.client.as_str()),
+        Some("writer-a")
+    );
+
+    // 2. Late subscriber receives current `Writer(writer-a)` in `send_state` on subscribe.
+    let mut late = Client::connect(&d.socket, "late-viewer").unwrap();
+    late.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _sl: SubscribeReply = late.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    let mut late_seen = Seen::default();
+    read_until(&mut late, &mut late_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-a"))
+    });
+    drop(late);
+
+    // 3. Same connection A writes again via INPUT, key, paste, and non-wheel mouse press -> NO extra `EVENT writer`.
+    obs_seen.events.clear();
+    a.input(sa.handle, b"again").unwrap();
+    let _: WrittenReply = a
+        .request(Op::Key(Key {
+            handle: sa.handle,
+            code: "KeyX".into(),
+            key: "x".into(),
+            text: "x".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    let _: WrittenReply = a
+        .request(Op::Paste(Paste { handle: sa.handle, text: "pasted".into(), allow_unsafe: None, more: None }))
+        .unwrap();
+    let _: WrittenReply = a
+        .request(Op::Mouse(Mouse {
+            handle: sa.handle,
+            action: MouseAction::Press,
+            button: MouseButton::Left,
+            col: 1.0,
+            row: 1.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: WrittenReply = a
+        .request(Op::Mouse(Mouse {
+            handle: sa.handle,
+            action: MouseAction::Release,
+            button: MouseButton::Left,
+            col: 1.0,
+            row: 1.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa.handle })).unwrap();
+
+    // 4. Exclusions from B: focus-only `\x1b[I`, `\x1b[O`, `\x1b[I\x1b[O`, wheel, mouse Move/Release,
+    // and daemon query reply (`\x1b[c` echoed by cat -> triggers DA1 reply from termd!) must NOT change writer.
+    b.input(sb.handle, b"\x1b[I").unwrap();
+    b.input(sb.handle, b"\x1b[O").unwrap();
+    b.input(sb.handle, b"\x1b[I\x1b[O").unwrap();
+    let _: WrittenReply = b
+        .request(Op::Mouse(Mouse {
+            handle: sb.handle,
+            action: MouseAction::Press,
+            button: MouseButton::WheelUp,
+            col: 2.0,
+            row: 2.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: WrittenReply = b
+        .request(Op::Mouse(Mouse {
+            handle: sb.handle,
+            action: MouseAction::Move,
+            button: MouseButton::None,
+            col: 3.0,
+            row: 3.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: WrittenReply = b
+        .request(Op::Mouse(Mouse {
+            handle: sb.handle,
+            action: MouseAction::Release,
+            button: MouseButton::Left,
+            col: 3.0,
+            row: 3.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+
+    // Trigger a daemon query reply (create a separate terminal that emits DA1 `\x1b[c` -> termd answers it).
+    create(
+        &mut obs,
+        "q",
+        &["sh", "-c", "stty raw -echo; printf '\\033[c'; head -c 5 >/dev/null; printf 'REPLIED\\n'; exec sleep 100"],
+        80,
+        24,
+    );
+    let _sq = subscribe(&mut obs, "q", Role::Watch, None);
+    let mut q_seen = Seen::default();
+    read_until(&mut obs, &mut q_seen, 5, |s| contains(&s.bytes, b"REPLIED"));
+    assert!(
+        !q_seen.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(_) })),
+        "daemon query reply must never set last_writer: {:?}",
+        q_seen.events
+    );
+    assert_eq!(
+        obs.request::<StatusReply>(Op::Status)
+            .unwrap()
+            .status
+            .terminals
+            .iter()
+            .find(|t| t.id == "q")
+            .unwrap()
+            .last_writer,
+        None
+    );
+
+    // Alternate-scroll wheel without mouse tracking must also NOT set last_writer.
+    let mut alt_c = Client::connect(&d.socket, "alt-wheel").unwrap();
+    create(&mut alt_c, "alt", &["sh", "-c", "stty raw -echo; printf '\\033[?1049hREADY\\n'; exec cat"], 80, 24);
+    let salt = subscribe(&mut alt_c, "alt", Role::Attach, None);
+    let mut alt_seen = Seen::default();
+    read_until(&mut alt_c, &mut alt_seen, 5, |s| contains(&s.bytes, b"READY"));
+    let wr: WrittenReply = alt_c
+        .request(Op::Mouse(Mouse {
+            handle: salt.handle,
+            action: MouseAction::Press,
+            button: MouseButton::WheelDown,
+            col: 0.0,
+            row: 0.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    assert_eq!(wr.written, 3); // `\x1b[B`
+    assert_eq!(
+        alt_c
+            .request::<StatusReply>(Op::Status)
+            .unwrap()
+            .status
+            .terminals
+            .iter()
+            .find(|t| t.id == "alt")
+            .unwrap()
+            .last_writer,
+        None
+    );
+
+    // Verify `t` is STILL owned/last-written by `writer-a` with ZERO extra `Writer` events so far.
+    assert_eq!(
+        obs.request::<StatusReply>(Op::Status)
+            .unwrap()
+            .status
+            .terminals
+            .iter()
+            .find(|t| t.id == "t")
+            .unwrap()
+            .last_writer
+            .as_ref()
+            .map(|w| w.client.as_str()),
+        Some("writer-a")
+    );
+    let obs_backlog = obs.take_backlog();
+    let extra_writers = obs_backlog
+        .iter()
+        .filter(|f| {
+            f.ty == ty::EVENT
+                && f.stream == _so.handle
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Writer { .. }))
+        })
+        .count();
+    assert_eq!(extra_writers, 0, "same writer / focus / wheel must emit zero EVENT writer: {obs_backlog:?}");
+
+    // 5. Mixed case: INPUT carrying a focus report PLUS typed text counts as writing!
+    b.input(sb.handle, b"\x1b[Ityped-after-focus").unwrap();
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    let mut t_seen = Seen::default();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-b"))
+    });
+
+    // 6. Switching via `key`, `paste`, and non-wheel `mouse` press each emit one edge.
+    t_seen.events.clear();
+    let _: WrittenReply = a
+        .request(Op::Key(Key {
+            handle: sa.handle,
+            code: "KeyK".into(),
+            key: "k".into(),
+            text: "k".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-a"))
+    });
+
+    t_seen.events.clear();
+    let _: WrittenReply = b
+        .request(Op::Paste(Paste { handle: sb.handle, text: "from-b".into(), allow_unsafe: None, more: None }))
+        .unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-b"))
+    });
+
+    t_seen.events.clear();
+    let _: WrittenReply = a
+        .request(Op::Mouse(Mouse {
+            handle: sa.handle,
+            action: MouseAction::Press,
+            button: MouseButton::Left,
+            col: 1.0,
+            row: 1.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-a"))
+    });
+
+    // 7. `Unsubscribe` clears `last_writer` and emits `Writer { writer: None }`.
+    t_seen.events.clear();
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| s.events.contains(&Event::Writer { writer: None }));
+    assert_eq!(
+        obs.request::<StatusReply>(Op::Status)
+            .unwrap()
+            .status
+            .terminals
+            .iter()
+            .find(|t| t.id == "t")
+            .unwrap()
+            .last_writer,
+        None
+    );
+
+    // 8. `Detach` (EOF) clears `last_writer` and emits `Writer { writer: None }`.
+    t_seen.events.clear();
+    b.input(sb.handle, b"b-before-drop").unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-b"))
+    });
+    t_seen.events.clear();
+    drop(b);
+    read_until(&mut obs, &mut t_seen, 5, |s| s.events.contains(&Event::Writer { writer: None }));
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "t" && t.last_writer.is_none()));
+
+    // 9. Terminal close clears `last_writer` and emits `Writer { writer: None }` before `Exit` and `Closed`.
+    let mut c = Client::connect(&d.socket, "writer-c").unwrap();
+    let sc: SubscribeReply = c.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    t_seen.events.clear();
+    c.input(sc.handle, b"bye").unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "writer-c"))
+    });
+    t_seen.events.clear();
+    let _: Empty = c.request(Op::Kill(Kill { id: "t".into(), signal: Some("KILL".into()) })).unwrap();
+    read_until(&mut obs, &mut t_seen, 5, |s| s.closed);
+    let w_pos = t_seen.events.iter().position(|e| *e == Event::Writer { writer: None }).expect("writer null on close");
+    let e_pos = t_seen.events.iter().position(|e| matches!(e, Event::Exit { .. })).unwrap();
+    let c_pos = t_seen.events.iter().position(|e| *e == Event::Closed).unwrap();
+    assert!(w_pos < e_pos && e_pos < c_pos, "Writer(None) < Exit < Closed: {:?}", t_seen.events);
+}
+
+/// Helper process for `mouse_grab_per_conn_last_cell_takeover_eof_sigkill_and_tracking_off`.
+#[test]
+fn sigkill_mouse_grab_helper() {
+    let Ok(sock) = std::env::var("G3D_TEST_MGRAB_SOCK") else { return };
+    use std::io::{Read, Write};
+    let mut c = Client::connect(std::path::Path::new(&sock), "sigkill-grabber").unwrap();
+    let s: SubscribeReply = c.request(sub_req("m", Mode::None, Role::Attach, None, None)).unwrap();
+    let _: WrittenReply = c
+        .request(Op::Mouse(Mouse {
+            handle: s.handle,
+            action: MouseAction::Press,
+            button: MouseButton::Left,
+            col: 2.0,
+            row: 3.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let _: WrittenReply = c
+        .request(Op::Mouse(Mouse {
+            handle: s.handle,
+            action: MouseAction::Move,
+            button: MouseButton::Left,
+            col: 7.0,
+            row: 4.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    println!("\nGRABBED");
+    std::io::stdout().flush().unwrap();
+    let mut b = [0u8; 1];
+    let _ = std::io::stdin().read(&mut b);
+}
+
+/// (1.9) Timerless `mouse_grab` and per-connection `last_cell`: independent motion dedup across
+/// connections, dropping other connections' Move/Release (`written: 0`) while passing wheel
+/// through, takeover by another connection's press (synthesizing old release first), synthesized
+/// release on EOF / `Unsubscribe` / `SIGKILL` across formats (SGR, default, urxvt, SGR-pixels),
+/// and dropping the grab cleanly without synthesis when mouse tracking turns off.
+#[test]
+fn mouse_grab_per_conn_last_cell_takeover_eof_sigkill_and_tracking_off() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let hexdump = |setup: &str| {
+        format!(
+            "stty raw -echo; printf '{setup}'; printf 'READY\\n'; \
+             while :; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); \
+             [ -z \"$b\" ] && exit 0; printf '[%s]' \"$b\"; done"
+        )
+    };
+    let hex = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(|b| format!("[{b:02x}]")).collect::<String>().into_bytes() };
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+
+    let d = Daemon::start();
+
+    // 1. Per-connection `last_cell` deduplication under any-event + SGR (1003 + 1006).
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs, "m", &["sh", "-c", &hexdump("\\033[?1003h\\033[?1006h")], 80, 24);
+    let _so = subscribe(&mut obs, "m", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut a = Client::connect(&d.socket, "ptr-a").unwrap();
+    let mut b = Client::connect(&d.socket, "ptr-b").unwrap();
+    let sa: SubscribeReply = a.request(sub_req("m", Mode::None, Role::Attach, None, None)).unwrap();
+    let sb: SubscribeReply = b.request(sub_req("m", Mode::None, Role::Attach, None, None)).unwrap();
+
+    let r1: WrittenReply = a.request(mop(sa.handle, MouseAction::Move, MouseButton::None, 5.1, 5.0)).unwrap();
+    assert!(r1.written > 0);
+    let r2: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::None, 10.1, 10.0)).unwrap();
+    assert!(r2.written > 0);
+    // A moves within cell (5, 5): A's own encoder `last_cell` was NOT clobbered by B's move!
+    let r3: WrittenReply = a.request(mop(sa.handle, MouseAction::Move, MouseButton::None, 5.9, 5.0)).unwrap();
+    assert_eq!(r3.written, 0, "B's move must not clobber A's per-connection last_cell");
+
+    // 2. While A holds grab, B's Move/Release are dropped (`written: 0`), B's wheel passes through,
+    // and B's non-wheel Press synthesizes A's release strictly before B's press.
+    let from = seen.output.len();
+    let _: WrittenReply = a.request(mop(sa.handle, MouseAction::Press, MouseButton::Left, 3.0, 5.0)).unwrap();
+    let _: WrittenReply = a.request(mop(sa.handle, MouseAction::Move, MouseButton::Left, 6.0, 7.0)).unwrap();
+
+    let bm: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::None, 1.0, 1.0)).unwrap();
+    assert_eq!(bm.written, 0, "B's move must be dropped during A's grab");
+    let bm2: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert_eq!(bm2.written, 0, "B's drag must be dropped during A's grab");
+    let br: WrittenReply = b.request(mop(sb.handle, MouseAction::Release, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert_eq!(br.written, 0, "B's release must be dropped during A's grab");
+    let bw: WrittenReply = b.request(mop(sb.handle, MouseAction::Press, MouseButton::WheelUp, 1.0, 1.0)).unwrap();
+    assert!(bw.written > 0, "B's wheel must pass through during A's grab");
+    let want_wheel = hex(b"\x1b[<64;2;2M");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[from..], &want_wheel));
+
+    // Takeover: B presses Right at (1, 2) -> A's release at (6, 7) strictly precedes B's press at (1, 2)!
+    let before_takeover = seen.output.len();
+    let bp: WrittenReply = b.request(mop(sb.handle, MouseAction::Press, MouseButton::Right, 1.0, 2.0)).unwrap();
+    assert_eq!(bp.written, b"\x1b[<2;2;3M".len() as u64);
+    let want_takeover = hex(b"\x1b[<0;7;8m\x1b[<2;2;3M");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_takeover..], &want_takeover));
+
+    // 3. EOF (`drop(b)`) after B drags to (8, 9) synthesizes release `\x1b[<2;9;10m`.
+    let _: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::Right, 8.0, 9.0)).unwrap();
+    let before_eof = seen.output.len();
+    drop(b);
+    let want_eof = hex(b"\x1b[<2;9;10m");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_eof..], &want_eof));
+
+    // 4. `Unsubscribe` while holding two buttons (`Left`, `Middle`) releases both at `last_pos`.
+    let _: WrittenReply = a.request(mop(sa.handle, MouseAction::Press, MouseButton::Left, 4.0, 5.0)).unwrap();
+    let _: WrittenReply = a.request(mop(sa.handle, MouseAction::Press, MouseButton::Middle, 4.0, 5.0)).unwrap();
+    let before_unsub = seen.output.len();
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    let want_unsub = hex(b"\x1b[<0;5;6m\x1b[<1;5;6m");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_unsub..], &want_unsub));
+
+    // 5. `SIGKILL` of a process holding a grab synthesizes release at its last dragged cell (7, 4).
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut child = KillOnDrop(
+        Command::new(exe)
+            .args(["--exact", "sigkill_mouse_grab_helper", "--nocapture", "--test-threads=1"])
+            .env("G3D_TEST_MGRAB_SOCK", &d.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut reader = BufReader::new(child.0.stdout.take().unwrap());
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "sigkill_mouse_grab_helper exited before GRABBED");
+        if line.contains("GRABBED") {
+            break;
+        }
+    }
+    let before_kill = seen.output.len();
+    child.0.kill().unwrap();
+    let _ = child.0.wait();
+    let want_kill = hex(b"\x1b[<0;8;5m");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_kill..], &want_kill));
+
+    // 6. Mouse tracking turning OFF drops grab without synthesizing; turning it back ON and
+    // disconnecting emits NO stale release.
+    let off_fifo = d.dir.join("toggle-off.fifo");
+    let on_fifo = d.dir.join("toggle-on.fifo");
+    for p in [&off_fifo, &on_fifo] {
+        assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+    let toggle_script = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY\\n'; \
+         read -r _ < '{off}'; printf '\\033[?1002l'; \
+         read -r _ < '{on}'; printf '\\033[?1002h'; \
+         exec cat",
+        off = off_fifo.display(),
+        on = on_fifo.display(),
+    );
+    let mut tog_obs = Client::connect(&d.socket, "tog-obs").unwrap();
+    tog_obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut tog_obs, "tog", &["sh", "-c", &toggle_script], 80, 24);
+    let _stog = subscribe(&mut tog_obs, "tog", Role::Watch, None);
+    let mut tog_seen = Seen::default();
+    read_until(&mut tog_obs, &mut tog_seen, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut holder = Client::connect(&d.socket, "tog-holder").unwrap();
+    let sh: SubscribeReply = holder.request(sub_req("tog", Mode::None, Role::Attach, None, None)).unwrap();
+    let _: WrittenReply = holder.request(mop(sh.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
+
+    // Disable mouse tracking -> wait for Modes { mouse: false } AFTER press.
+    let ev_before_off = tog_seen.events.len();
+    std::fs::write(&off_fifo, b"off\n").unwrap();
+    read_until(&mut tog_obs, &mut tog_seen, 10, |s| {
+        s.events[ev_before_off..].iter().any(|e| matches!(e, Event::Modes(m) if !m.mouse))
+    });
+    let ev_after_off = tog_seen.events.len();
+    // Re-enable mouse tracking -> wait for Modes { mouse: true }.
+    std::fs::write(&on_fifo, b"on\n").unwrap();
+    read_until(&mut tog_obs, &mut tog_seen, 10, |s| {
+        s.events[ev_after_off..].iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    // Drop `holder`, then have a fresh client type sentinel `CLEAN`: no release bytes may precede it!
+    let before_drop = tog_seen.output.len();
+    drop(holder);
+    let mut checker = Client::connect(&d.socket, "tog-check").unwrap();
+    let sc: SubscribeReply = checker.request(sub_req("tog", Mode::None, Role::Attach, None, None)).unwrap();
+    checker.input(sc.handle, b"CLEAN").unwrap();
+    read_until(&mut tog_obs, &mut tog_seen, 10, |s| contains(&s.output[before_drop..], b"CLEAN"));
+    assert!(
+        !contains(&tog_seen.output[before_drop..], b"\x1b[<0;3;3m"),
+        "tracking-off must clear grab without stale release: {:?}",
+        String::from_utf8_lossy(&tog_seen.output[before_drop..])
+    );
+
+    // 7. Synthesized release across default (1000), urxvt (1015), and SGR-pixels (1016) formats on EOF.
+    for (name, setup, col, row, want_bytes) in [
+        ("fmt-def", "\\033[?1000h", 3.0, 5.0, &b"\x1b[M#$&"[..]),
+        ("fmt-urxvt", "\\033[?1002h\\033[?1015h", 4.0, 5.0, &b"\x1b[35;5;6M"[..]),
+        ("fmt-px", "\\033[?1003h\\033[?1016h", 3.5, 5.25, &b"\x1b[<0;28;84m"[..]),
+    ] {
+        let mut o = Client::connect(&d.socket, "fmt-obs").unwrap();
+        o.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        create(&mut o, name, &["sh", "-c", &hexdump(setup)], 80, 24);
+        let _so = subscribe(&mut o, name, Role::Watch, None);
+        let mut s = Seen::default();
+        read_until(&mut o, &mut s, 10, |x| contains(&x.bytes, b"READY"));
+
+        let mut p = Client::connect(&d.socket, "fmt-ptr").unwrap();
+        let sp: SubscribeReply = p.request(sub_req(name, Mode::None, Role::Attach, None, None)).unwrap();
+        let wr: WrittenReply = p.request(mop(sp.handle, MouseAction::Press, MouseButton::Left, col, row)).unwrap();
+        assert!(wr.written > 0, "{name}");
+        let start = s.output.len();
+        drop(p);
+        let want = hex(want_bytes);
+        read_until(&mut o, &mut s, 10, |x| contains(&x.output[start..], &want));
+    }
 }

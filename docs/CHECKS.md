@@ -45,7 +45,11 @@ temporary directory.
   `subscribe` as `own` / `resize` / `release` / close / `upgrade`, chained transients, `too_large`
   restore failure and `restore_failed` in `status.errors`, advisory `viewport` in `status`, `sync`
   ordered behind `INPUT` errors, own stalled streaming paste and another writer's open streaming
-  paste, and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
+  paste without blocking the connection or EOF restore, sanitized `HELLO.client` (controls/bidi/
+  128-byte char boundary), `EVENT owner` on subscribe/resync/every transition strictly before `size`
+  and in `list`/`status`, edge-triggered `EVENT writer` + `status.last_writer` excluding focus-only
+  reports, wheel and daemon query replies, timerless `mouse_grab` with per-connection `last_cell`
+  and synthesized releases on EOF/`SIGKILL`/takeover/cut, and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an
   unwritable log), stop, a daemonized

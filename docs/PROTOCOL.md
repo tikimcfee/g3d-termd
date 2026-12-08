@@ -437,12 +437,14 @@ process across the terminal's tree (its program and everything it started; `daem
 via one process-group signal, plus per-PID signals only for strays in the tree outside that group —
 then (1.5) `SIGTERM` to whatever is left of the tree, and `SIGKILL` to what is still left after a
 grace (2 s by default). The PTY master stays open until the program exits, so shutdown output is
-still drained and captured without an extra kernel `SIGHUP` from master close (a program that
-ignores `HUP` and `TERM` and exits only on PTY EOF therefore waits for the `TERM` and `KILL`
-escalation). Its subscribers first get `exit` and `closed` events. `"signal": "TERM"` or `"KILL"`
-starts the close rule at that signal instead of `HUP` (`TERM` escalates directly to `KILL` without
-sending `TERM` again and delivers no `HUP`; `KILL` ends the whole tree at once). The status
-document's `closes` says what each step reached.
+still drained and captured without an extra kernel `SIGHUP` from master close; until `exited`, the
+terminal still accepts `INPUT`, `paste` and `resize`, a program that ignores `HUP` and `TERM` and
+exits only on PTY EOF waits for the `TERM` and `KILL` escalation, and a dying program blocked on
+writing behind a paused `Flow::Block` subscriber waits for `TERM` or `KILL` at `--kill-grace`. Its
+subscribers first get `exit` and `closed` events. `"signal": "TERM"` or `"KILL"` starts the close
+rule at that signal instead of `HUP` (`TERM` escalates directly to `KILL` without sending `TERM`
+again and delivers no `HUP`; `KILL` ends the whole tree at once). The status document's `closes`
+says what each step reached.
 
 ### `subscribe`
 

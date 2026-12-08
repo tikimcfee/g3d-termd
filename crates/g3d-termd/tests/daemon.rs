@@ -7099,6 +7099,9 @@ mod sigcount {
             }
             std::hint::spin_loop();
         }
+        let done = [TAG.load(Ordering::SeqCst), b'D'];
+        // SAFETY: 2-byte atomic write to pre-opened FIFO announcing spin loop completion.
+        unsafe { libc::write(efd, done.as_ptr().cast(), 2) };
         // SAFETY: 1-byte wake to worker thread on internal self-pipe.
         unsafe { libc::write(dfd, (&raw const exited_early).cast(), 1) };
     }
@@ -7464,11 +7467,10 @@ fn kill_hup_delivers_once_to_single_fg_process() {
         k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
     });
 
-    let mut hup_events = 0usize;
     loop {
         match &sigcount::read_event(&mut ev_fd) {
-            b"PH" => hup_events += 1,
-            b"PT" => break,
+            b"PH" | b"PT" => {}
+            b"PD" => break,
             other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
         }
     }
@@ -7477,8 +7479,8 @@ fn kill_hup_delivers_once_to_single_fg_process() {
 
     let res = sigcount::parse_result(&res_path);
     assert_eq!(res["pty_hup"], 0, "PTY should still be open: {res:?}");
-    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP (events={hup_events}): {res:?}");
-    assert_eq!(hup_events, 1, "expected 1 HUP event before TERM: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM from escalation: {res:?}");
 }
 
 #[test]
@@ -7538,12 +7540,12 @@ fn kill_hup_delivers_once_to_each_member_of_two_process_fg_group() {
         k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
     });
 
-    let (mut p_term, mut c_term) = (false, false);
-    while !(p_term && c_term) {
+    let (mut p_done, mut c_done) = (false, false);
+    while !(p_done && c_done) {
         match &sigcount::read_event(&mut ev_fd) {
-            b"PH" | b"CH" => {}
-            b"PT" => p_term = true,
-            b"CT" => c_term = true,
+            b"PH" | b"CH" | b"PT" | b"CT" => {}
+            b"PD" => p_done = true,
+            b"CD" => c_done = true,
             other => panic!("unexpected signal event {:?}", std::str::from_utf8(other)),
         }
     }
@@ -7556,6 +7558,8 @@ fn kill_hup_delivers_once_to_each_member_of_two_process_fg_group() {
     assert_eq!(p["pty_hup"], 0, "PTY should still be open: {p:?}");
     assert_eq!(p["hup"], 1, "parent in 2-proc fg must get exactly 1 HUP: p={p:?} c={ch:?}");
     assert_eq!(ch["hup"], 1, "child in 2-proc fg must get exactly 1 HUP: p={p:?} c={ch:?}");
+    assert_eq!(p["term"], 1, "parent must get 1 TERM from escalation: p={p:?} c={ch:?}");
+    assert_eq!(ch["term"], 1, "child must get 1 TERM from escalation: p={p:?} c={ch:?}");
 }
 
 #[test]
@@ -7614,12 +7618,12 @@ fn kill_hup_reaches_background_pgrp_once_alongside_fg() {
         k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
     });
 
-    let (mut p_term, mut b_term) = (false, false);
-    while !(p_term && b_term) {
+    let (mut p_done, mut b_done) = (false, false);
+    while !(p_done && b_done) {
         match &sigcount::read_event(&mut ev_fd) {
-            b"PH" | b"BH" => {}
-            b"PT" => p_term = true,
-            b"BT" => b_term = true,
+            b"PH" | b"BH" | b"PT" | b"BT" => {}
+            b"PD" => p_done = true,
+            b"BD" => b_done = true,
             other => panic!("unexpected signal event {:?}", std::str::from_utf8(other)),
         }
     }
@@ -7633,6 +7637,8 @@ fn kill_hup_reaches_background_pgrp_once_alongside_fg() {
     assert_eq!(p["pty_hup"], 0, "PTY should still be open: {p:?}");
     assert_eq!(p["hup"], 1, "fg process must get exactly 1 HUP: p={p:?} b={b:?}");
     assert_eq!(b["hup"], 1, "background pgrp process must get exactly 1 HUP: p={p:?} b={b:?}");
+    assert_eq!(p["term"], 1, "fg process must get 1 TERM from escalation: p={p:?} b={b:?}");
+    assert_eq!(b["term"], 1, "background process must get 1 TERM from escalation: p={p:?} b={b:?}");
 }
 
 #[test]
@@ -7755,18 +7761,14 @@ fn kill_hup_captures_output_printed_after_hup() {
         k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
     });
 
-    let mut hup_events = 0usize;
-    let mut saw_term = false;
     loop {
         match &sigcount::read_event(&mut ev_fd) {
-            b"PH" => hup_events += 1,
-            b"PT" => saw_term = true,
+            b"PH" | b"PT" => {}
             b"PP" => break,
             b"PE" => panic!("write to PTY after HUP failed (PTY master closed before program exited)"),
             other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
         }
     }
-    assert!(saw_term, "expected SIGTERM at 250 ms before post-HUP print");
 
     let mut seen = Seen::default();
     read_until(&mut obs, &mut seen, 10, |s| contains(&s.output, marker.as_bytes()));
@@ -7784,7 +7786,7 @@ fn kill_hup_captures_output_printed_after_hup() {
     assert_eq!(res["write_ok"], 1, "post-HUP stdout write must succeed: {res:?}");
     assert_eq!(res["pty_hup"], 0, "PTY master must stay open while program runs: {res:?}");
     assert_eq!(res["hup"], 1, "must receive exactly 1 HUP with no kernel master-close HUP: {res:?}");
-    assert_eq!(hup_events, 1, "expected 1 HUP event: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM at 250 ms escalation: {res:?}");
 }
 
 #[test]

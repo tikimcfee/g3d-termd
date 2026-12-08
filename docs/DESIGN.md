@@ -552,12 +552,15 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
   The scan: `/proc/*/stat` (one pass for every tree a status document asks about); macOS
   `proc_listallpids` + `getsid` + `proc_pidinfo(PROC_PIDTBSDINFO)` (zombies left out, by
   `pbi_status`).
-- The close rule (`Holder::close`, `advance_closings`): `kill`'s signal to every member (read before
-  any signal goes, so the report names what the first signal ended) and then to the PTY's
-  foreground group, the holder's copy of the PTY closed; `SIGTERM` to what is left at
-  `--kill-term-after-ms` (0); each followed by `SIGCONT`, so a stopped process acts on it
-  (systemd's kill sends `SIGCONT` after its `SIGTERM`, systemd.kill(5); the kernel's hangup after
-  its `SIGHUP`); `SIGKILL` at `--kill-grace` (`cgroup.kill` for a leaf). Done when the
+- The close rule (`Holder::close`, `advance_closings`): walk the tree first (so the report names
+  what the first signal ended), read `tcgetpgrp`, close the holder's copy of the PTY master, then
+  deliver `kill`'s signal once per process — one `kill(-fg)` to the PTY's foreground group plus
+  per-PID signals only for walked members not in `fg` both before and after `kill(-fg)` (skipping
+  `ESRCH`, falling back to per-PID on other `getpgid` errors); `SIGTERM` to what is left at
+  `--kill-term-after-ms` (0; skipped when the asked signal was already `SIGTERM`, which starts at
+  stage 1); each followed by `SIGCONT`, so a stopped process acts on it (systemd's kill sends
+  `SIGCONT` after its `SIGTERM`, systemd.kill(5); the kernel's hangup after its `SIGHUP`);
+  `SIGKILL` at `--kill-grace` (`cgroup.kill` for a leaf). Done when the
   tree is empty: a leaf's `cgroup.events` (inotify, `IN_MODIFY`) or, for a session, a reap or a
   step finding none; a session's `SIGKILL` step ends it. The report (`killed`) goes to the log
   (`terminal t1 closed: SIGHUP → 3918499 sleep, …; SIGTERM → …; SIGKILL → …`), to the status
@@ -1164,8 +1167,10 @@ spawn, the holder (single-threaded, so `fork` is safe):
   terminal; a brain that restarts in between still gets both.
 
 Signals go through the holder: `kill` is the [close rule](#process-trees) on the terminal's tree, run
-by the holder, which closes its copy of the PTY at once (the brain's close then hangs it up). Resize
-(`TIOCSWINSZ`) and I/O stay in the brain, on its own copy of the fd.
+by the holder, which closes its copy of the PTY at once; the brain keeps its own copy open until the
+program exits (`finish`), so the kernel hangup happens only at exit (or earlier if the brain itself
+dies or abandons the terminal mid-kill). Resize (`TIOCSWINSZ`) and I/O stay in the brain, on its own
+copy of the fd.
 
 ### Open files
 
@@ -1298,21 +1303,28 @@ all of it, and the status says what runs (PROTOCOL.md's `daemon.trees`, `termina
   hears; on macOS `proc_listallpids` and `getsid`. A process that leaves the session (`setsid`, a
   daemon's double fork) leaves the tree: the session is as far as a process can follow its
   descendants without cgroups, which is all tmux and screen kill on a close either.
-- **The close rule** (`kill`, a namespace's end): one delivery of the asked signal (`SIGHUP`, what a
-  closed tty sends) per process across the tree — one `kill(-fg)` to the PTY's foreground group
-  (covering fresh forks into `fg` and a group whose leader has already exited), then per-PID
-  signals only for walked tree members whose current `getpgid` is still alive and outside `fg`
-  (background jobs in other groups, `setsid` descendants in a cgroup); `SIGTERM` to what is left
-  after `--kill-term-after-ms` (0: at once, as systemd's `SendSIGHUP=yes` sends `SIGHUP` right
-  after its `SIGTERM`; skipped when the asked signal was already `SIGTERM`); each followed by
-  `SIGCONT`, so a stopped process acts on it (systemd.kill(5): `SIGTERM` "followed by `SIGCONT`";
-  the kernel's tty hangup does the same); `SIGKILL` to what is still left after `--kill-grace`
-  (2 s: a closed window is not a service, whose `TimeoutStopSec` is 90 s). The brain keeps its copy
-  of the PTY master open until the program exits (`finish`), draining shutdown output event-driven
-  so closing the master cannot inject an extra kernel `SIGHUP` during cleanup or on `kill --signal
-  TERM` (a program that ignores `HUP` and `TERM` and exits only on PTY EOF waits for the `TERM` and
-  `KILL` escalation). What each step reached is in the log and the status document, and a close that
-  needed `SIGKILL` is an error (`killed`).
+- **The close rule** (user `kill`; also used when a namespace ends): for a user `kill`, one delivery
+  of the asked signal (`SIGHUP`, what a closed tty sends) per process across the tree — one
+  `kill(-fg)` to the PTY's foreground group (covering fresh forks into `fg` and a group whose leader
+  has already exited), plus per-PID signals for walked tree members not in `fg` on both pre- and
+  post-`kill(-fg)` `getpgid` reads (skipping `ESRCH` only; any other `getpgid` error falls back to
+  per-PID, covering background jobs in other groups, `setsid` descendants in a cgroup, and group
+  changes in either direction); `SIGTERM` to what is left after `--kill-term-after-ms` (0: at once,
+  as systemd's `SendSIGHUP=yes` sends `SIGHUP` right after its `SIGTERM`; skipped when the asked
+  signal was already `SIGTERM`); each followed by `SIGCONT`, so a stopped process acts on it
+  (systemd.kill(5): `SIGTERM` "followed by `SIGCONT`"; the kernel's tty hangup does the same);
+  `SIGKILL` to what is still left after `--kill-grace` (2 s: a closed window is not a service, whose
+  `TimeoutStopSec` is 90 s). On a user `kill`, the brain keeps its copy of the PTY master open until
+  the program exits (`finish`), draining shutdown output event-driven so closing the master cannot
+  inject an extra kernel `SIGHUP` during cleanup or on `kill --signal TERM`: while open, a killed
+  terminal still accepts `INPUT`, `paste` and `resize` until `exited`, a program that ignores `HUP`
+  and `TERM` and exits only on PTY EOF waits for the `TERM` and `KILL` escalation, and with a paused
+  `Flow::Block` subscriber a dying program blocked writing its shutdown output waits for `TERM` or
+  `KILL` at `--kill-grace` instead of getting `EIO` at 100 ms. The kernel's hangup on last-master
+  close can still add a `SIGHUP` when the brain's copy closes before exit: on namespace end
+  (`Holder::end` kills the brain), on a brain crash or completed upgrade mid-kill, and on
+  `Owner::abandon` after an owner-thread panic. What each step reached is in the log and the status
+  document, and a close that needed `SIGKILL` is an error (`killed`).
 - **A program that exits on its own** leaves its `nohup` jobs running, as every terminal does
   (tmux, screen, Ghostty): they are the person's. termd lists them as **leftovers** until they end,
   and ends them with the namespace (the session's end, as logind's `KillUserProcesses=` ends a

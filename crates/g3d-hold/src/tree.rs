@@ -265,27 +265,53 @@ enum SignalTarget {
     Pgrp(i32),
 }
 
-/// Current process group of `pid`, or `None` if `pid` no longer exists.
-fn current_pgid(pid: i32) -> Option<i32> {
-    // SAFETY: getpgid(2) of a pid; returns -1 on ESRCH/error.
+/// Result of querying a process's process group (`getpgid(2)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pgid {
+    /// Live (or zombie) process in this process group.
+    Group(i32),
+    /// `ESRCH`: the process no longer exists.
+    Gone,
+    /// Any other error (`EPERM`, etc.): fall back to per-PID signalling.
+    Unknown,
+}
+
+fn pgid_from_errno(pg: i32, errno: Option<i32>) -> Pgid {
+    if pg > 0 {
+        return Pgid::Group(pg);
+    }
+    if errno == Some(libc::ESRCH) { Pgid::Gone } else { Pgid::Unknown }
+}
+
+/// Queries the current process group of `pid`. Only `ESRCH` means the process is gone; any other
+/// error returns `Pgid::Unknown` so the caller still falls back to per-PID signalling.
+fn current_pgid(pid: i32) -> Pgid {
+    // SAFETY: getpgid(2) of a pid; returns -1 and sets errno on error.
     let pg = unsafe { libc::getpgid(pid) };
-    (pg > 0).then_some(pg)
+    let errno = (pg <= 0).then(|| io::Error::last_os_error().raw_os_error()).flatten();
+    pgid_from_errno(pg, errno)
 }
 
 /// Delivers `sig` (followed by `SIGCONT` when `sig != SIGKILL`) to `fg` (if any) and to every
-/// walked process in `who` not covered by `fg`.
+/// walked process in `who` not guaranteed to be covered by `fg`.
 ///
-/// Prefer at-least-once over at-most-once: after signalling `-fg`, we re-read `pgid_of(p.pid)`
-/// for every walked process rather than filtering by a walk-time pgid. Skipping processes that
-/// are gone or whose current pgid equals `fg` avoids double-signalling fg members (including any
-/// that joined `fg` before `kill(-fg)`), while still signalling a process that left `fg` before
-/// `kill(-fg)`. The only remaining duplicate is a process that leaves `fg` in the brief gap after
-/// `kill(-fg)` and before `getpgid`.
+/// Prefer at-least-once in both directions: for every walked pid we read `pgid_of(p.pid)` both
+/// before and after `kill(-fg)`, and skip per-PID signalling only when `getpgid` reports `ESRCH`
+/// (`Pgid::Gone`) or when the pid's pgid equals `fg` on both reads. Thus:
+/// - a process in `fg` before and after `kill(-fg)` receives one signal (the group call only);
+/// - a process that left `fg` before `kill(-fg)` has `after != fg` and still gets one per-PID;
+/// - a process that joined `fg` after `kill(-fg)` (e.g. a pipeline member calling `setpgid` into
+///   `fg` after `kill(-fg)` ran) has `before != fg` and still gets one per-PID;
+/// - any `getpgid` error other than `ESRCH` (`Pgid::Unknown`) falls back to per-PID signalling.
+///
+/// Doubles occur only inside the brief race across `kill(-fg)`: a process that leaves `fg` after
+/// `kill(-fg)` and before the second `getpgid`, or joins `fg` after the first `getpgid` and before
+/// `kill(-fg)`.
 fn dispatch_signal(
     who: &[Proc],
     sig: i32,
     fg: Option<i32>,
-    mut pgid_of: impl FnMut(i32) -> Option<i32>,
+    mut pgid_of: impl FnMut(i32) -> Pgid,
     mut send: impl FnMut(SignalTarget, i32),
 ) {
     let mut deliver = |target: SignalTarget| {
@@ -295,13 +321,20 @@ fn dispatch_signal(
         }
     };
     if let Some(fg) = fg.filter(|&g| g > 0) {
+        let before: Vec<Pgid> = who.iter().map(|p| pgid_of(p.pid)).collect();
         deliver(SignalTarget::Pgrp(fg));
-        for p in who {
-            match pgid_of(p.pid) {
-                None => continue,
-                Some(pg) if pg == fg => continue,
-                Some(_) => deliver(SignalTarget::Pid(p.pid)),
+        for (p, pre) in who.iter().zip(before) {
+            if pre == Pgid::Gone {
+                continue;
             }
+            let post = pgid_of(p.pid);
+            if post == Pgid::Gone {
+                continue;
+            }
+            if pre == Pgid::Group(fg) && post == Pgid::Group(fg) {
+                continue;
+            }
+            deliver(SignalTarget::Pid(p.pid));
         }
     } else {
         for p in who {
@@ -561,7 +594,7 @@ mod tests {
         who: &[Proc],
         sig: i32,
         fg: Option<i32>,
-        pgid_of: impl FnMut(i32) -> Option<i32>,
+        pgid_of: impl FnMut(i32) -> Pgid,
     ) -> Vec<(SignalTarget, i32)> {
         let mut sent = Vec::new();
         dispatch_signal(who, sig, fg, pgid_of, |target, s| sent.push((target, s)));
@@ -571,14 +604,15 @@ mod tests {
     #[test]
     fn single_fg_leader_gets_group_signal_only() {
         let who = [proc(100, "sh")];
-        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| (pid == 100).then_some(100));
+        let sent =
+            run_dispatch(&who, libc::SIGHUP, Some(100), |pid| if pid == 100 { Pgid::Group(100) } else { Pgid::Gone });
         assert_eq!(sent, vec![(SignalTarget::Pgrp(100), libc::SIGHUP), (SignalTarget::Pgrp(100), libc::SIGCONT)]);
     }
 
     #[test]
     fn two_process_fg_group_gets_one_group_signal_only() {
         let who = [proc(100, "sh"), proc(101, "worker")];
-        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |_| Some(100));
+        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |_| Pgid::Group(100));
         assert_eq!(sent, vec![(SignalTarget::Pgrp(100), libc::SIGHUP), (SignalTarget::Pgrp(100), libc::SIGCONT)]);
     }
 
@@ -586,10 +620,10 @@ mod tests {
     fn strays_outside_fg_get_per_pid_signals_without_doubling_fg() {
         let who = [proc(100, "sh"), proc(101, "fg-job"), proc(200, "bg-job"), proc(300, "setsid-job")];
         let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| match pid {
-            100 | 101 => Some(100),
-            200 => Some(200),
-            300 => Some(300),
-            _ => None,
+            100 | 101 => Pgid::Group(100),
+            200 => Pgid::Group(200),
+            300 => Pgid::Group(300),
+            _ => Pgid::Gone,
         });
         assert_eq!(
             sent,
@@ -608,20 +642,26 @@ mod tests {
     fn exited_fg_leader_signals_group_and_skips_surviving_member() {
         // Leader pid 100 already exited and is absent from `who`; member 101 remains in pgrp 100.
         let who = [proc(101, "member")];
-        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| (pid == 101).then_some(100));
+        let sent =
+            run_dispatch(&who, libc::SIGHUP, Some(100), |pid| if pid == 101 { Pgid::Group(100) } else { Pgid::Gone });
         assert_eq!(sent, vec![(SignalTarget::Pgrp(100), libc::SIGHUP), (SignalTarget::Pgrp(100), libc::SIGCONT)]);
     }
 
     #[test]
-    fn process_leaving_fg_before_group_signal_still_gets_per_pid_signal() {
-        // Process 101 was in `who` and moved to its own pgrp 101 before kill(-100): re-reading
-        // getpgid catches it instead of missing it.
+    fn process_leaving_fg_across_group_signal_gets_per_pid_signal() {
+        // Process 101 was in fg 100 on the pre-read and moved to pgrp 101 by the post-read:
+        // because `post != fg`, it still gets a per-PID signal instead of being missed.
         let who = [proc(100, "sh"), proc(101, "moved")];
+        let mut calls_101 = 0;
         let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| match pid {
-            100 => Some(100),
-            101 => Some(101),
-            _ => None,
+            100 => Pgid::Group(100),
+            101 => {
+                calls_101 += 1;
+                if calls_101 == 1 { Pgid::Group(100) } else { Pgid::Group(101) }
+            }
+            _ => Pgid::Gone,
         });
+        assert_eq!(calls_101, 2);
         assert_eq!(
             sent,
             vec![
@@ -634,14 +674,84 @@ mod tests {
     }
 
     #[test]
-    fn process_joining_fg_before_group_signal_or_exiting_is_skipped() {
-        // 101 joined fg 100 before kill(-100) (covered by group signal); 200 already exited (None).
-        let who = [proc(100, "sh"), proc(101, "joined"), proc(200, "gone")];
-        let sent = run_dispatch(&who, libc::SIGTERM, Some(100), |pid| match pid {
-            100 | 101 => Some(100),
-            _ => None,
+    fn process_joining_fg_after_group_signal_still_gets_per_pid_signal() {
+        // Pipeline member 101 starts in shell pgrp 50 before kill(-100) and calls setpgid into fg
+        // 100 after kill(-100): because `pre != fg`, it is NOT skipped and still gets signalled.
+        let who = [proc(100, "a"), proc(101, "b")];
+        let mut calls_101 = 0;
+        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| match pid {
+            100 => Pgid::Group(100),
+            101 => {
+                calls_101 += 1;
+                if calls_101 == 1 { Pgid::Group(50) } else { Pgid::Group(100) }
+            }
+            _ => Pgid::Gone,
         });
+        assert_eq!(calls_101, 2);
+        assert_eq!(
+            sent,
+            vec![
+                (SignalTarget::Pgrp(100), libc::SIGHUP),
+                (SignalTarget::Pgrp(100), libc::SIGCONT),
+                (SignalTarget::Pid(101), libc::SIGHUP),
+                (SignalTarget::Pid(101), libc::SIGCONT),
+            ]
+        );
+    }
+
+    #[test]
+    fn exited_process_on_either_getpgid_read_is_skipped() {
+        // 200 is already ESRCH before kill(-100); 201 exits before the post-read.
+        let who = [proc(100, "sh"), proc(200, "gone-before"), proc(201, "gone-after")];
+        let mut calls_201 = 0;
+        let sent = run_dispatch(&who, libc::SIGTERM, Some(100), |pid| match pid {
+            100 => Pgid::Group(100),
+            200 => Pgid::Gone,
+            201 => {
+                calls_201 += 1;
+                if calls_201 == 1 { Pgid::Group(201) } else { Pgid::Gone }
+            }
+            _ => Pgid::Gone,
+        });
+        assert_eq!(calls_201, 2);
         assert_eq!(sent, vec![(SignalTarget::Pgrp(100), libc::SIGTERM), (SignalTarget::Pgrp(100), libc::SIGCONT)]);
+    }
+
+    #[test]
+    fn non_esrch_getpgid_error_falls_back_to_per_pid_signal() {
+        assert_eq!(pgid_from_errno(42, None), Pgid::Group(42));
+        assert_eq!(pgid_from_errno(-1, Some(libc::ESRCH)), Pgid::Gone);
+        assert_eq!(pgid_from_errno(-1, Some(libc::EPERM)), Pgid::Unknown);
+        assert_eq!(pgid_from_errno(-1, Some(libc::EINVAL)), Pgid::Unknown);
+
+        // 200 fails getpgid with Unknown on the pre-read; 201 fails with Unknown on the post-read.
+        // Neither is ESRCH, so both still receive per-PID signals.
+        let who = [proc(100, "sh"), proc(200, "eperm-pre"), proc(201, "eperm-post")];
+        let mut calls_200 = 0;
+        let mut calls_201 = 0;
+        let sent = run_dispatch(&who, libc::SIGHUP, Some(100), |pid| match pid {
+            100 => Pgid::Group(100),
+            200 => {
+                calls_200 += 1;
+                if calls_200 == 1 { Pgid::Unknown } else { Pgid::Group(100) }
+            }
+            201 => {
+                calls_201 += 1;
+                if calls_201 == 1 { Pgid::Group(100) } else { Pgid::Unknown }
+            }
+            _ => Pgid::Gone,
+        });
+        assert_eq!(
+            sent,
+            vec![
+                (SignalTarget::Pgrp(100), libc::SIGHUP),
+                (SignalTarget::Pgrp(100), libc::SIGCONT),
+                (SignalTarget::Pid(200), libc::SIGHUP),
+                (SignalTarget::Pid(200), libc::SIGCONT),
+                (SignalTarget::Pid(201), libc::SIGHUP),
+                (SignalTarget::Pid(201), libc::SIGCONT),
+            ]
+        );
     }
 
     #[test]
@@ -661,7 +771,7 @@ mod tests {
     #[test]
     fn sigkill_omits_sigcont_for_both_fg_and_strays() {
         let who = [proc(100, "sh"), proc(200, "bg")];
-        let sent = run_dispatch(&who, libc::SIGKILL, Some(100), Some);
+        let sent = run_dispatch(&who, libc::SIGKILL, Some(100), Pgid::Group);
         assert_eq!(sent, vec![(SignalTarget::Pgrp(100), libc::SIGKILL), (SignalTarget::Pid(200), libc::SIGKILL)]);
     }
 

@@ -3,6 +3,9 @@
 //! of the queue is counted, so an owner thread can drop a lagging lossy subscriber's
 //! frames or pause its PTY for a blocking owner (PROTOCOL.md, "Flow control").
 
+use g3d_wire::frame::{self, ty};
+use g3d_wire::msg::{ReplyErr, ReplyOk, WireError};
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
@@ -400,4 +403,20 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingWriter<
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+/// Encodes and queues a successful `REPLY` frame on `out`.
+///
+/// Owner threads must not call this directly; use `Owner::reply_ok_published` so `stats.slow`
+/// (`subs`, `flow`) is published before the reply reaches the socket.
+pub fn reply_ok<T: Serialize>(out: &ConnOut, req: u64, body: &T) {
+    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyOk { req, ok: true, body }));
+}
+
+/// Encodes and queues an error `REPLY` frame on `out`.
+///
+/// Owner threads must not call this directly; use `Owner::reply_err_published` so any partial
+/// state change is published before the reply reaches the socket.
+pub fn reply_err(out: &ConnOut, req: u64, code: &str, message: impl Into<String>) {
+    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::new(code, message) }));
 }

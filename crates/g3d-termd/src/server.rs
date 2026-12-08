@@ -5,8 +5,8 @@
 use crate::env;
 use crate::fds;
 use crate::hold::{self, Hold, Told};
-use crate::out::ConnOut;
-use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef, reply_err, reply_ok};
+use crate::out::{ConnOut, reply_err, reply_ok};
+use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef};
 use crate::status::{self, Hub};
 use g3d_wire::frame::{self, Frame, FrameDecoder, FrameError, ty};
 use g3d_wire::msg::*;

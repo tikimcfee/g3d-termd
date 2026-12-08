@@ -436,7 +436,9 @@ daemon announces `proto` `[1, 8]` (1.2 adds [keys and paste](#keys-and-paste-pro
   output time, queued input, the snapshot store's two blob sizes (read from the restored blobs'
   `fstat` at a brain start) and the `seq` the newest is at (`saved_seq`: where a crash now would
   bring the terminal back to), the `pwd`, the flow (`live`/`blocked`/`paused`), how it was restored,
-  and every subscription's role, mode, flow and view offset after each command. Queue depth, lag
+  and every subscription's role, mode, flow, viewport and view offset, plus `last_writer` and paste
+  state, before every reply (and after non-replying commands) so an off-owner `status` immediately
+  following a reply sees the new state without a barrier. Queue depth, lag
   and the resync count (`SubShared.lags`) are atomics the tick reads live. History rows and
   `memory_usage` (primary + alternate resident and compressed bytes) are sampled on the owner's own
   loop once a second; that loop wakes at least every 500 ms anyway, so no owner thread is woken for

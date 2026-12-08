@@ -8,8 +8,8 @@
 //! one order. Each terminal's own changes come from its owner thread (created before it serves,
 //! exited and closed as it finishes), so a `created` comes before anything else about it.
 
-use crate::out::{ConnOut, Kind, SubShared};
-use crate::owner::{ConnId, TermRef, reply_ok};
+use crate::out::{ConnOut, Kind, SubShared, reply_ok};
+use crate::owner::{ConnId, TermRef};
 use g3d_wire::frame::{self, ty};
 use g3d_wire::msg::*;
 use std::collections::{BTreeMap, HashMap};

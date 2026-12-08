@@ -7,7 +7,7 @@ use crate::feed::Feed;
 use crate::hold::{Exit, Held, Hold, Marks};
 use crate::keys::{self, Keyboard};
 use crate::mouse::{self, Mouse};
-use crate::out::{self, ConnOut, Kind, SubShared, Wake};
+use crate::out::{ConnOut, Kind, SubShared, Wake, lossy_max};
 use crate::repaint;
 use crate::spawn;
 use crate::status::{self, Errors, SubStat, TermStats};
@@ -317,19 +317,6 @@ pub enum TermOp {
     },
     /// The upgrade failed: read again.
     Resume,
-}
-
-pub fn reply_ok<T: Serialize>(out: &ConnOut, req: u64, body: &T) {
-    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyOk { req, ok: true, body }));
-}
-
-pub fn reply_err(out: &ConnOut, req: u64, code: &str, message: impl Into<String>) {
-    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::new(code, message) }));
-}
-
-fn reply_owned(out: &ConnOut, req: u64, id: &str, owner: OwnerInfo) {
-    let msg = format!("terminal {id:?} is owned by connection {} ({})", owner.conn, owner.client);
-    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::owned(msg, owner) }));
 }
 
 /// A 128-bit random lowercase hex token for transient leases, without consuming a file descriptor.
@@ -1442,6 +1429,90 @@ impl Owner {
         self.tref.stats.slow.lock().unwrap().subs = subs;
     }
 
+    /// Publishes `subs` and `flow` into `stats.slow` and then queues an `ok` reply.
+    ///
+    /// Every live `Owner` op replies through this (or `reply_err_published` /
+    /// `reply_owned_published`) so an off-owner `Op::Status` right after the reply never observes
+    /// stale subscription or flow state.
+    fn reply_ok_published<T: Serialize>(&mut self, out: &ConnOut, req: u64, body: &T) {
+        self.publish_subs();
+        self.publish_flow();
+        crate::out::reply_ok(out, req, body);
+    }
+
+    /// Publishes `subs` and `flow` into `stats.slow` and then queues an error reply (covering
+    /// error paths after a partial state change, such as `INPUT_FULL` / `UNSAFE_PASTE` after
+    /// snapping a scrolled-back view to live, or `TOO_LARGE` after pre-resize `read_once` pauses a
+    /// blocking owner).
+    fn reply_err_published(&mut self, out: &ConnOut, req: u64, code: &str, message: impl Into<String>) {
+        self.publish_subs();
+        self.publish_flow();
+        crate::out::reply_err(out, req, code, message);
+    }
+
+    /// Publishes `subs` and `flow` into `stats.slow` and then queues an `owned` error reply.
+    fn reply_owned_published(&mut self, out: &ConnOut, req: u64, owner: OwnerInfo) {
+        self.publish_subs();
+        self.publish_flow();
+        let msg = format!("terminal {:?} is owned by connection {} ({})", self.tref.id, owner.conn, owner.client);
+        out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::owned(msg, owner) }));
+    }
+
+    /// Measures an `ok` reply against `DEFAULT_MAX_FRAME` before sending (`Capture`), publishing
+    /// `subs` and `flow` ahead of either reply.
+    fn reply_checked_published<B: Serialize>(
+        &mut self,
+        out: &ConnOut,
+        req: u64,
+        body: &B,
+        rows: u64,
+        what: impl Fn() -> String,
+    ) -> bool {
+        let reply = ReplyOk { req, ok: true, body };
+        let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
+        if len > max {
+            let msg = format!(
+                "{rows} rows are {len} B as a reply ({}), over max_frame ({max} B); ask for fewer rows",
+                what()
+            );
+            self.reply_err_published(out, req, code::TOO_LARGE, msg);
+            return false;
+        }
+        self.publish_subs();
+        self.publish_flow();
+        out.frame(frame::encode_json(ty::REPLY, 0, &reply));
+        true
+    }
+
+    /// Test hook (armed only under `test-hooks` + `G3D_TERMD_TEST_HOOKS=1`): when
+    /// `G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE` exists, signals
+    /// `G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE` and blocks reading one byte (or EOF) from the
+    /// hold FIFO right before the trailing `publish_subs()` in `Owner::handle`.
+    #[cfg(feature = "test-hooks")]
+    fn test_hold_before_publish_subs(&self) {
+        if !self.reg.cfg.test_hooks {
+            return;
+        }
+        let Ok(hold_path) = std::env::var("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE") else {
+            return;
+        };
+        if !std::path::Path::new(&hold_path).exists() {
+            return;
+        }
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(ep) = std::env::var("G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE")
+            && std::path::Path::new(&ep).exists()
+            && let Ok(mut f) = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&ep)
+        {
+            let _ = f.write_all(b"h\n");
+        }
+        if let Ok(mut f) = std::fs::File::open(&hold_path) {
+            let mut b = [0u8; 1];
+            let _ = f.read(&mut b);
+        }
+    }
+
     /// One read from the PTY. `Some(true)` = got bytes, `Some(false)` = nothing ready,
     /// `None` = EOF (every slave closed).
     fn read_once(&mut self, buf: &mut [u8]) -> Option<bool> {
@@ -1628,7 +1699,7 @@ impl Owner {
         }
         let len = head.len() + body.as_ref().map_or(0, |b| b.len());
         let queued = s.shared.queued.load(SeqCst);
-        if s.flow == Flow::Lossy && !keep && queued > 0 && queued + len > out::lossy_max() {
+        if s.flow == Flow::Lossy && !keep && queued > 0 && queued + len > lossy_max() {
             let stop = s.out.drop_sub_frames(&s.shared);
             s.lag = Some(stop.unwrap_or(s.sent_end));
             s.shared.lagging.store(true, SeqCst);
@@ -1668,7 +1739,7 @@ impl Owner {
                 format!(
                     "a lossy subscriber (connection {}) fell {} behind; {dropped} B skipped, then resynced",
                     self.subs[i].conn,
-                    status_size(out::lossy_max() as u64)
+                    status_size(lossy_max() as u64)
                 ),
             );
             self.event_to(i, true, &Event::Lagged { dropped, seq: self.seq });
@@ -1751,16 +1822,26 @@ impl Owner {
     }
 
     /// (1.9, feature `writer_meta`) Records subscription `i` as the most recent interactive writer,
-    /// emitting edge-triggered `EVENT writer` only when the writer's `conn` changes.
-    fn note_writer(&mut self, i: usize) {
+    /// publishing `stats.slow.last_writer` immediately and returning `Some(w)` if `EVENT writer`
+    /// should be emitted (allowing replying ops to publish before replying and emit `EVENT writer`
+    /// after the reply).
+    fn record_writer(&mut self, i: usize) -> Option<WriterInfo> {
         let conn = self.subs[i].conn;
         if self.last_writer.as_ref().is_some_and(|w| w.conn == conn) {
-            return;
+            return None;
         }
         let w = WriterInfo { conn, client: self.subs[i].client.clone() };
         self.last_writer = Some(w.clone());
         self.tref.stats.slow.lock().unwrap().last_writer = Some(w.clone());
-        self.event_all(false, &Event::Writer { writer: Some(w) });
+        Some(w)
+    }
+
+    /// (1.9, feature `writer_meta`) Records subscription `i` as the most recent interactive writer,
+    /// emitting edge-triggered `EVENT writer` only when the writer's `conn` changes.
+    fn note_writer(&mut self, i: usize) {
+        if let Some(w) = self.record_writer(i) {
+            self.event_all(false, &Event::Writer { writer: Some(w) });
+        }
     }
 
     /// Clears `last_writer` if it belonged to `conn` (on `unsubscribe` or `Detach`) and emits
@@ -1989,13 +2070,26 @@ impl Owner {
         Ok(Some(Resized { cols, rows, pulled_scrollback }))
     }
 
+    /// Clears every scrolled-back view and returns which subscriptions had one, so `Take` and
+    /// `Release` can publish the reset `view: 0` before replying while still queuing `EVENT size`
+    /// and live repaints after the reply and `EVENT owner`.
+    fn clear_views(&mut self) -> Vec<bool> {
+        self.subs.iter_mut().map(|s| s.view.take().is_some()).collect()
+    }
+
     /// Tells every subscriber of a resize `set_size` made: the `size` event at its `seq`, then a
     /// live repaint for a subscriber that was scrolled back and, when the resize pulled scrollback
     /// onto the screen, for every raw one.
     fn announce_size(&mut self, r: Resized) {
+        let cleared = self.clear_views();
+        self.announce_size_cleared(r, &cleared);
+    }
+
+    fn announce_size_cleared(&mut self, r: Resized, cleared: &[bool]) {
         self.event_all(false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
         for i in 0..self.subs.len() {
-            if self.subs[i].view.take().is_some() || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
+            let had_view = cleared.get(i).copied().unwrap_or(false) || self.subs[i].view.take().is_some();
+            if had_view || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
                 self.push_live_repaint(i, 0);
             }
         }
@@ -2005,7 +2099,12 @@ impl Owner {
         let Cmd { conn, out, req, op, mut done } = cmd;
         let ok = self.handle_op(conn, &out, req, op, &mut done);
         if !self.done {
+            #[cfg(feature = "test-hooks")]
+            if req != 0 {
+                self.test_hold_before_publish_subs();
+            }
             self.publish_subs();
+            self.publish_flow();
         }
         if let Some(d) = done {
             let _ = d.send(ok);
@@ -2024,54 +2123,79 @@ impl Owner {
         match op {
             TermOp::Subscribe { sub: s, client } => {
                 if self.sub_index(conn).is_some() {
-                    reply_err(out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", self.tref.id));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::ALREADY_SUBSCRIBED,
+                        format!("already subscribed to {}", self.tref.id),
+                    );
                     return false;
                 }
                 if s.mode == Mode::Cells {
-                    reply_err(out, req, code::UNSUPPORTED, "mode \"cells\" is not in this daemon (feature `cells`)");
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::UNSUPPORTED,
+                        "mode \"cells\" is not in this daemon (feature `cells`)",
+                    );
                     return false;
                 }
                 let flow = s.flow.unwrap_or(if s.role == Role::Own { Flow::Block } else { Flow::Lossy });
                 if flow == Flow::Block && s.role != Role::Own {
-                    reply_err(out, req, code::BAD_REQUEST, "only role \"own\" may ask for flow \"block\"");
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::BAD_REQUEST,
+                        "only role \"own\" may ask for flow \"block\"",
+                    );
                     return false;
                 }
                 let if_vacant = s.if_vacant == Some(true);
                 let transient = s.transient == Some(true);
                 if s.role != Role::Own && (if_vacant || transient || s.lease.is_some()) {
-                    reply_err(out, req, code::BAD_REQUEST, "if_vacant, transient and lease require role \"own\"");
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::BAD_REQUEST,
+                        "if_vacant, transient and lease require role \"own\"",
+                    );
                     return false;
                 }
                 if !transient && s.lease.is_some() {
-                    reply_err(out, req, code::BAD_REQUEST, "lease requires transient: true");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "lease requires transient: true");
                     return false;
                 }
                 if let Some(vp) = s.viewport
                     && !valid_size(vp.cols, vp.rows)
                 {
-                    reply_err(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
                     return false;
                 }
                 let size = match (s.cols, s.rows) {
                     (Some(c), Some(r)) if s.role == Role::Own => {
                         if !valid_size(c, r) {
-                            reply_err(out, req, code::BAD_REQUEST, "cols and rows must be 1 to 4096");
+                            self.reply_err_published(out, req, code::BAD_REQUEST, "cols and rows must be 1 to 4096");
                             return false;
                         }
                         Some((c, r))
                     }
                     (None, None) => None,
                     (Some(_), Some(_)) => {
-                        reply_err(out, req, code::NOT_OWNER, "only role \"own\" sets the size at subscribe");
+                        self.reply_err_published(
+                            out,
+                            req,
+                            code::NOT_OWNER,
+                            "only role \"own\" sets the size at subscribe",
+                        );
                         return false;
                     }
                     _ => {
-                        reply_err(out, req, code::BAD_REQUEST, "give both cols and rows, or neither");
+                        self.reply_err_published(out, req, code::BAD_REQUEST, "give both cols and rows, or neither");
                         return false;
                     }
                 };
                 if self.cut && transient {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; transient subscribe after it");
+                    self.reply_err_published(out, req, code::BUSY, "termd is upgrading; transient subscribe after it");
                     return false;
                 }
                 let generation = self.reg.hold.welcome.generation;
@@ -2083,7 +2207,8 @@ impl Owner {
                     && let Some(oi) = cur_owner
                     && !(is_recall && self.recall_allows_owner(self.subs[oi].conn))
                 {
-                    reply_owned(out, req, &self.tref.id, self.owner_info(oi));
+                    let info = self.owner_info(oi);
+                    self.reply_owned_published(out, req, info);
                     return false;
                 }
                 let old_size = self.cols_rows();
@@ -2092,7 +2217,7 @@ impl Owner {
                 let resized = match size.map(|(c, r)| self.set_size(c, r, None)).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
-                        reply_err(out, req, code::TOO_LARGE, e);
+                        self.reply_err_published(out, req, code::TOO_LARGE, e);
                         return false;
                     }
                 };
@@ -2157,7 +2282,7 @@ impl Owner {
                 } else {
                     (None, None, None)
                 };
-                reply_ok(
+                self.reply_ok_published(
                     out,
                     req,
                     &SubscribeReply {
@@ -2198,11 +2323,16 @@ impl Owner {
                             );
                         }
                     }
-                    reply_ok(out, req, &Empty {});
+                    self.reply_ok_published(out, req, &Empty {});
                     true
                 }
                 None => {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     false
                 }
             },
@@ -2231,40 +2361,50 @@ impl Owner {
             }
             TermOp::Take(tk) => {
                 let Some(i) = self.sub_index(conn) else {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 };
                 if self.subs[i].role == Role::Watch {
-                    reply_err(out, req, code::READ_ONLY, "a watch subscription can't take the terminal");
+                    self.reply_err_published(out, req, code::READ_ONLY, "a watch subscription can't take the terminal");
                     return false;
                 }
                 let if_vacant = tk.if_vacant == Some(true);
                 let transient = tk.transient == Some(true);
                 let recall_only = tk.recall == Some(true);
                 if !transient && tk.lease.is_some() {
-                    reply_err(out, req, code::BAD_REQUEST, "lease requires transient: true");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "lease requires transient: true");
                     return false;
                 }
                 if recall_only && (!transient || tk.lease.is_none()) {
-                    reply_err(out, req, code::BAD_REQUEST, "recall requires transient: true and lease");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "recall requires transient: true and lease");
                     return false;
                 }
                 let size = match (tk.cols, tk.rows) {
                     (Some(c), Some(r)) if valid_size(c, r) => Some((c, r)),
                     (None, None) => None,
                     _ => {
-                        reply_err(out, req, code::BAD_REQUEST, "cols and rows must both be 1 to 4096, or both absent");
+                        self.reply_err_published(
+                            out,
+                            req,
+                            code::BAD_REQUEST,
+                            "cols and rows must both be 1 to 4096, or both absent",
+                        );
                         return false;
                     }
                 };
                 if self.cut && transient {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; transient take after it");
+                    self.reply_err_published(out, req, code::BUSY, "termd is upgrading; transient take after it");
                     return false;
                 }
                 let already_owner = self.subs[i].role == Role::Own;
                 let already_transient = self.lease.as_ref().is_some_and(|l| l.owner == conn);
                 if already_owner && !already_transient && transient {
-                    reply_err(out, req, code::BAD_REQUEST, "already durable owner; release first");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "already durable owner; release first");
                     return false;
                 }
                 let generation = self.reg.hold.welcome.generation;
@@ -2272,7 +2412,12 @@ impl Owner {
                 // Check recall-only BEFORE `if_vacant` and `set_size` so a non-matching recall
                 // always refuses `no_lease` without touching PTY size, ownership, or events.
                 if recall_only && !is_recall {
-                    reply_err(out, req, code::NO_LEASE, format!("no matching lease to recall on {}", self.tref.id));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NO_LEASE,
+                        format!("no matching lease to recall on {}", self.tref.id),
+                    );
                     return false;
                 }
                 let other_owner =
@@ -2283,7 +2428,8 @@ impl Owner {
                     && let Some(oi) = other_owner
                     && !(is_recall && self.recall_allows_owner(self.subs[oi].conn))
                 {
-                    reply_owned(out, req, &self.tref.id, self.owner_info(oi));
+                    let info = self.owner_info(oi);
+                    self.reply_owned_published(out, req, info);
                     return false;
                 }
                 let before_owner = self.current_owner();
@@ -2292,7 +2438,7 @@ impl Owner {
                 let resized = match size.map(|(c, r)| self.set_size(c, r, Some(i))).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
-                        reply_err(out, req, code::TOO_LARGE, e);
+                        self.reply_err_published(out, req, code::TOO_LARGE, e);
                         return false;
                     }
                 };
@@ -2331,7 +2477,8 @@ impl Owner {
                     Some(l) => (true, Some(l.token.clone())),
                     None => (false, None),
                 };
-                reply_ok(
+                let cleared_views = resized.as_ref().map(|_| self.clear_views());
+                self.reply_ok_published(
                     out,
                     req,
                     &TakeReply {
@@ -2350,28 +2497,33 @@ impl Owner {
                         &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
                     );
                 }
-                if let Some(r) = resized {
-                    self.announce_size(r);
+                if let (Some(r), Some(cleared)) = (resized, cleared_views) {
+                    self.announce_size_cleared(r, &cleared);
                 }
                 true
             }
             TermOp::Release { restore } => {
                 let Some(i) = self.sub_index(conn) else {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 };
                 if self.subs[i].role != Role::Own {
-                    reply_err(out, req, code::NOT_OWNER, "only the owner can release ownership");
+                    self.reply_err_published(out, req, code::NOT_OWNER, "only the owner can release ownership");
                     return false;
                 }
                 if let Some(sz) = restore
                     && !valid_size(sz.cols, sz.rows)
                 {
-                    reply_err(out, req, code::BAD_REQUEST, "restore cols and rows must be 1 to 4096");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "restore cols and rows must be 1 to 4096");
                     return false;
                 }
                 if self.cut {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; release after it");
+                    self.reply_err_published(out, req, code::BUSY, "termd is upgrading; release after it");
                     return false;
                 }
                 let is_transient = self.lease.as_ref().is_some_and(|l| l.owner == conn);
@@ -2387,7 +2539,7 @@ impl Owner {
                 let resized = match target_size.map(|(c, r)| self.set_size(c, r, prior_idx)).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
-                        reply_err(out, req, code::TOO_LARGE, e);
+                        self.reply_err_published(out, req, code::TOO_LARGE, e);
                         return false;
                     }
                 };
@@ -2406,32 +2558,47 @@ impl Owner {
                 self.update_counts();
                 self.owner_seq += 1;
                 let after_owner = self.current_owner();
-                reply_ok(out, req, &ReleaseReply { role: Role::Attach, cols, rows, owner_seq: Some(self.owner_seq) });
+                let cleared_views = resized.as_ref().map(|_| self.clear_views());
+                self.reply_ok_published(
+                    out,
+                    req,
+                    &ReleaseReply { role: Role::Attach, cols, rows, owner_seq: Some(self.owner_seq) },
+                );
                 self.event_all(
                     false,
                     &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
                 );
-                if let Some(r) = resized {
-                    self.announce_size(r);
+                if let (Some(r), Some(cleared)) = (resized, cleared_views) {
+                    self.announce_size_cleared(r, &cleared);
                 }
                 true
             }
             TermOp::Viewport { cols, rows } => {
                 let Some(i) = self.sub_index(conn) else {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 };
                 if !valid_size(cols, rows) {
-                    reply_err(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
                     return false;
                 }
                 self.subs[i].viewport = Some(Size { cols, rows });
-                reply_ok(out, req, &Empty {});
+                self.reply_ok_published(out, req, &Empty {});
                 true
             }
             TermOp::Sync => {
                 if self.sub_index(conn).is_none() {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 }
                 if let Some(p) = self.pasting.as_mut() {
@@ -2439,7 +2606,12 @@ impl Owner {
                     let queue_in_waiting = !queue_in_held && p.conn == conn && p.waiting.is_some();
                     if queue_in_held || queue_in_waiting {
                         if p.pending_syncs_for(conn) >= MAX_PENDING_SYNCS_PER_CONN {
-                            reply_err(out, req, code::BUSY, "too many pending sync requests on this terminal");
+                            self.reply_err_published(
+                                out,
+                                req,
+                                code::BUSY,
+                                "too many pending sync requests on this terminal",
+                            );
                             return false;
                         }
                         let pending = PendingSync { conn, out: out.clone(), req };
@@ -2451,24 +2623,30 @@ impl Owner {
                         return true;
                     }
                 }
-                reply_ok(out, req, &SyncReply { seq: self.seq });
+                let seq = self.seq;
+                self.reply_ok_published(out, req, &SyncReply { seq });
                 true
             }
             TermOp::Resize { cols, rows } => {
                 let Some(i) = self.sub_index(conn) else {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 };
                 if self.subs[i].role != Role::Own {
-                    reply_err(out, req, code::NOT_OWNER, "only the owner resizes; use take");
+                    self.reply_err_published(out, req, code::NOT_OWNER, "only the owner resizes; use take");
                     return false;
                 }
                 if !valid_size(cols, rows) {
-                    reply_err(out, req, code::BAD_REQUEST, "cols and rows must be 1 to 4096");
+                    self.reply_err_published(out, req, code::BAD_REQUEST, "cols and rows must be 1 to 4096");
                     return false;
                 }
                 if self.cut {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; resize after it");
+                    self.reply_err_published(out, req, code::BUSY, "termd is upgrading; resize after it");
                     return false;
                 }
                 match self.set_size(cols, rows, Some(i)) {
@@ -2479,25 +2657,30 @@ impl Owner {
                         if let Some(r) = resized {
                             self.announce_size(r);
                         }
-                        reply_ok(out, req, &Empty {});
+                        self.reply_ok_published(out, req, &Empty {});
                         true
                     }
                     Err(e) => {
-                        reply_err(out, req, code::TOO_LARGE, e);
+                        self.reply_err_published(out, req, code::TOO_LARGE, e);
                         false
                     }
                 }
             }
             TermOp::Repaint { history_rows } => {
                 let Some(i) = self.sub_index(conn) else {
-                    reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
                     return false;
                 };
                 if self.subs[i].mode != Mode::Raw {
-                    reply_err(out, req, code::UNSUPPORTED, "repaint needs mode \"raw\"");
+                    self.reply_err_published(out, req, code::UNSUPPORTED, "repaint needs mode \"raw\"");
                     return false;
                 }
-                reply_ok(out, req, &Empty {});
+                self.reply_ok_published(out, req, &Empty {});
                 if let Some(top) = self.view_top(i) {
                     self.push_view_repaint(i, top);
                 } else {
@@ -2512,23 +2695,9 @@ impl Owner {
                 // payload, and the text grows in it (an ESC is six bytes, a quote two), so a
                 // styled capture under the limit as text can be over it as a frame, which a
                 // client must refuse by closing the connection.
-                fn send<B: Serialize>(out: &ConnOut, req: u64, body: &B, rows: u64, what: impl Fn() -> String) -> bool {
-                    let reply = ReplyOk { req, ok: true, body };
-                    let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
-                    if len > max {
-                        let msg = format!(
-                            "{rows} rows are {len} B as a reply ({}), over max_frame ({max} B); ask for fewer rows",
-                            what()
-                        );
-                        reply_err(out, req, code::TOO_LARGE, msg);
-                        return false;
-                    }
-                    out.frame(frame::encode_json(ty::REPLY, 0, &reply));
-                    true
-                }
                 if c.format == Some(CaptureFormat::Grid) {
                     match repaint::capture_grid(&self.term, history_rows, unwrap, frame::DEFAULT_MAX_FRAME) {
-                        Ok(g) => send(out, req, &g, g.rows, || {
+                        Ok(g) => self.reply_checked_published(out, req, &g, g.rows, || {
                             format!("{} runs", g.grid.iter().map(|r| r.runs.len()).sum::<usize>())
                         }),
                         Err(repaint::GridError::TooLarge { asked, read, bytes, max }) => {
@@ -2536,12 +2705,12 @@ impl Owner {
                                 "{asked} rows are over max_frame ({max} B) as a reply: the first {read} were {bytes} B \
                                  already; ask for fewer rows"
                             );
-                            reply_err(out, req, code::TOO_LARGE, msg);
+                            self.reply_err_published(out, req, code::TOO_LARGE, msg);
                             false
                         }
                         Err(repaint::GridError::Engine(e)) => {
                             crate::log(&format!("terminal {}: a grid capture failed reading {e}", self.tref.id));
-                            reply_err(out, req, code::ENGINE_FAILED, format!("reading {e}"));
+                            self.reply_err_published(out, req, code::ENGINE_FAILED, format!("reading {e}"));
                             false
                         }
                     }
@@ -2549,7 +2718,7 @@ impl Owner {
                     let vt = c.format == Some(CaptureFormat::Vt);
                     let (text, rows) = repaint::capture(&self.term, vt, history_rows, unwrap);
                     let body = CaptureReply { text, rows };
-                    send(out, req, &body, rows, || format!("{} B of text", body.text.len()))
+                    self.reply_checked_published(out, req, &body, rows, || format!("{} B of text", body.text.len()))
                 }
             }
             TermOp::Input(bytes) => {
@@ -2591,7 +2760,7 @@ impl Owner {
                 let i = match self.writer(conn, "key") {
                     Ok(i) => i,
                     Err((code, msg)) => {
-                        reply_err(out, req, code, msg);
+                        self.reply_err_published(out, req, code, msg);
                         return false;
                     }
                 };
@@ -2599,7 +2768,7 @@ impl Owner {
                     match Keyboard::new() {
                         Ok(k) => self.keyboard = Some(k),
                         Err(e) => {
-                            reply_err(out, req, code::UNSUPPORTED, e);
+                            self.reply_err_published(out, req, code::UNSUPPORTED, e);
                             return false;
                         }
                     }
@@ -2608,21 +2777,34 @@ impl Owner {
                 let bytes = match kb.encode(&self.term, &spec) {
                     Ok(b) => b,
                     Err(e) => {
-                        reply_err(out, req, code::BAD_REQUEST, e);
+                        self.reply_err_published(out, req, code::BAD_REQUEST, e);
                         return false;
                     }
                 };
-                let ok = self.written(out, req, i, &bytes);
-                if ok && !bytes.is_empty() {
-                    self.note_writer(i);
+                if bytes.is_empty() {
+                    self.reply_ok_published(out, req, &WrittenReply { written: 0 });
+                    return true;
                 }
-                ok
+                match self.write_input(i, &bytes) {
+                    Ok(()) => {
+                        let writer_ev = self.record_writer(i);
+                        self.reply_ok_published(out, req, &WrittenReply { written: bytes.len() as u64 });
+                        if let Some(w) = writer_ev {
+                            self.event_all(false, &Event::Writer { writer: Some(w) });
+                        }
+                        true
+                    }
+                    Err((code, msg)) => {
+                        self.reply_err_published(out, req, code, msg);
+                        false
+                    }
+                }
             }
             TermOp::Mouse(spec) => self.handle_mouse(conn, out, req, &spec),
             TermOp::Paste { text, allow_unsafe, more } => self.paste(conn, out, req, &text, allow_unsafe, !more, done),
             TermOp::Kill { signal, reply } => {
                 if self.cut && reply {
-                    reply_err(out, req, code::BUSY, "termd is upgrading; kill after it");
+                    self.reply_err_published(out, req, code::BUSY, "termd is upgrading; kill after it");
                     return false;
                 }
                 if reply {
@@ -2686,23 +2868,33 @@ impl Owner {
         let i = match self.writer(conn, "paste") {
             Ok(i) => i,
             Err((code, msg)) => {
-                reply_err(out, req, code, msg);
+                self.reply_err_published(out, req, code, msg);
                 return false;
             }
         };
         if let Some(k) = self.paste_over.iter().position(|(c, ..)| *c == conn) {
             let (_, code, why) = if last { self.paste_over.remove(k) } else { self.paste_over[k].clone() };
-            reply_err(out, req, code, why);
+            self.reply_err_published(out, req, code, why);
             return false;
         }
         if self.cut {
-            reply_err(out, req, code::BUSY, format!("termd is upgrading; the paste into {} is dropped", self.tref.id));
+            self.reply_err_published(
+                out,
+                req,
+                code::BUSY,
+                format!("termd is upgrading; the paste into {} is dropped", self.tref.id),
+            );
             return false;
         }
         if let Some(p) = &self.pasting
             && p.conn != conn
         {
-            reply_err(out, req, code::BUSY, format!("another writer's paste into {} is streaming", self.tref.id));
+            self.reply_err_published(
+                out,
+                req,
+                code::BUSY,
+                format!("another writer's paste into {} is streaming", self.tref.id),
+            );
             return false;
         }
         if self.pasting.is_none() {
@@ -2722,21 +2914,26 @@ impl Owner {
                 held_bytes: 0,
             });
         }
-        let p = self.pasting.as_mut().expect("begun above");
-        p.idle = None;
-        match p.stream.chunk(text, last) {
+        let chunk_res = {
+            let p = self.pasting.as_mut().expect("begun above");
+            p.idle = None;
+            p.stream.chunk(text, last)
+        };
+        match chunk_res {
             Ok(bytes) => {
                 self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
-                p.waiting = Some(Waiting { bytes, last, out: out.clone(), req, done: done.take(), syncs: Vec::new() });
+                let writer_ev = if !text.is_empty() { self.record_writer(i) } else { None };
+                self.pasting.as_mut().expect("begun above").waiting =
+                    Some(Waiting { bytes, last, out: out.clone(), req, done: done.take(), syncs: Vec::new() });
                 self.pump_paste();
                 self.publish_input();
-                if !text.is_empty() {
-                    self.note_writer(i);
+                if let Some(w) = writer_ev {
+                    self.event_all(false, &Event::Writer { writer: Some(w) });
                 }
                 true
             }
             Err(r) => {
-                let written = p.stream.written;
+                let written = self.pasting.as_ref().expect("begun above").stream.written;
                 let why = format!(
                     "paste refused: {}{}; allow_unsafe pastes it",
                     r.why,
@@ -2756,7 +2953,7 @@ impl Owner {
                     ));
                 }
                 self.flush_input();
-                reply_err(out, req, code::UNSAFE_PASTE, why);
+                self.reply_err_published(out, req, code::UNSAFE_PASTE, why);
                 false
             }
         }
@@ -2772,16 +2969,22 @@ impl Owner {
             return;
         }
         let w = p.waiting.take().expect("checked above");
+        let written = w.bytes.len() as u64;
         self.input.extend_from_slice(&w.bytes);
-        reply_ok(&w.out, w.req, &WrittenReply { written: w.bytes.len() as u64 });
-        if w.last {
-            self.release_paste_with(w.syncs);
+        // Update `self.pasting` and flush/publish input stats before replying so an off-owner
+        // `status` right after `WrittenReply` sees the post-chunk paste/queue state, while still
+        // preserving exact PTY byte order and queuing `WrittenReply` ahead of every `SyncReply`.
+        let syncs = if w.last {
+            self.finish_paste_state(w.syncs)
         } else {
             p.idle = Some((Instant::now(), status::ms_now()));
             self.flush_input();
-            for s in w.syncs {
-                reply_ok(&s.out, s.req, &SyncReply { seq: self.seq });
-            }
+            w.syncs
+        };
+        self.reply_ok_published(&w.out, w.req, &WrittenReply { written });
+        let seq = self.seq;
+        for s in syncs {
+            self.reply_ok_published(&s.out, s.req, &SyncReply { seq });
         }
         if let Some(d) = w.done {
             let _ = d.send(true);
@@ -2821,8 +3024,10 @@ impl Owner {
         self.release_paste_with(Vec::new());
     }
 
-    fn release_paste_with(&mut self, waiting_syncs: Vec<PendingSync>) {
-        let Some(mut p) = self.pasting.take() else { return };
+    /// Ends `self.pasting`, appends its closing bracket and any held input in arrival order,
+    /// flushes and publishes input stats, and returns the queued `sync` barriers in order.
+    fn finish_paste_state(&mut self, waiting_syncs: Vec<PendingSync>) -> Vec<PendingSync> {
+        let Some(mut p) = self.pasting.take() else { return waiting_syncs };
         let close = p.stream.close();
         self.input.extend_from_slice(&close);
         let mut syncs = waiting_syncs;
@@ -2833,26 +3038,37 @@ impl Owner {
             }
         }
         self.flush_input();
+        syncs
+    }
+
+    fn release_paste_with(&mut self, waiting_syncs: Vec<PendingSync>) {
+        let syncs = self.finish_paste_state(waiting_syncs);
+        let seq = self.seq;
         for s in syncs {
-            reply_ok(&s.out, s.req, &SyncReply { seq: self.seq });
+            self.reply_ok_published(&s.out, s.req, &SyncReply { seq });
         }
     }
 
     /// Removes any pending `sync` in `p.held` for a subscriber that is leaving (`reply`: send
     /// `not_subscribed` on `unsubscribe`; drop silently on connection `Detach`).
     fn drop_held_syncs_of(&mut self, conn: ConnId, reply: bool) {
-        let Some(p) = self.pasting.as_mut() else { return };
-        let mut idx = 0;
-        while idx < p.held.len() {
-            if matches!(&p.held[idx], HeldItem::Sync(s) if s.conn == conn) {
-                if let Some(HeldItem::Sync(s)) = p.held.remove(idx)
-                    && reply
-                {
-                    reply_err(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
+        let mut dropped = Vec::new();
+        if let Some(p) = self.pasting.as_mut() {
+            let mut idx = 0;
+            while idx < p.held.len() {
+                if matches!(&p.held[idx], HeldItem::Sync(s) if s.conn == conn) {
+                    if let Some(HeldItem::Sync(s)) = p.held.remove(idx)
+                        && reply
+                    {
+                        dropped.push(s);
+                    }
+                } else {
+                    idx += 1;
                 }
-            } else {
-                idx += 1;
             }
+        }
+        for s in dropped {
+            self.reply_err_published(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
         }
     }
 
@@ -2867,10 +3083,10 @@ impl Owner {
             return;
         }
         if let Some(w) = self.pasting.as_mut().and_then(|p| p.waiting.take()) {
-            reply_err(&w.out, w.req, code::BAD_REQUEST, format!("the paste ended: {why}"));
+            self.reply_err_published(&w.out, w.req, code::BAD_REQUEST, format!("the paste ended: {why}"));
             if reply_syncs {
                 for s in w.syncs {
-                    reply_err(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
+                    self.reply_err_published(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
                 }
             }
             if let Some(d) = w.done {
@@ -2887,19 +3103,18 @@ impl Owner {
     /// held behind it, ride the handoff); input is at most once, so its later chunks are refused
     /// with `busy` until its last.
     fn cut_paste(&mut self) {
-        let Some(p) = self.pasting.as_mut() else { return };
+        let Some(conn) = self.pasting.as_ref().map(|p| p.conn) else { return };
         let why = format!("termd upgraded during the paste into {}; the rest of it is dropped", self.tref.id);
         let mut more = true;
         let mut waiting_syncs = Vec::new();
-        if let Some(w) = p.waiting.take() {
+        if let Some(w) = self.pasting.as_mut().and_then(|p| p.waiting.take()) {
             more = !w.last;
-            reply_err(&w.out, w.req, code::BUSY, why.clone());
+            self.reply_err_published(&w.out, w.req, code::BUSY, why.clone());
             waiting_syncs = w.syncs;
             if let Some(d) = w.done {
                 let _ = d.send(false);
             }
         }
-        let conn = p.conn;
         if more {
             self.paste_over.push((conn, code::BUSY, why));
         }
@@ -2914,7 +3129,7 @@ impl Owner {
         let i = match self.writer(conn, "mouse") {
             Ok(i) => i,
             Err((code, msg)) => {
-                reply_err(out, req, code, msg);
+                self.reply_err_published(out, req, code, msg);
                 return false;
             }
         };
@@ -2928,7 +3143,7 @@ impl Owner {
         if let Some(pos) = self.cut_released.iter().position(|cr| cr.conn == conn) {
             match spec.action {
                 Action::Motion if spec.button.is_some_and(|b| self.cut_released[pos].buttons.contains(&b)) => {
-                    reply_ok(out, req, &WrittenReply { written: 0 });
+                    self.reply_ok_published(out, req, &WrittenReply { written: 0 });
                     return true;
                 }
                 Action::Release if spec.button.is_some_and(|b| self.cut_released[pos].buttons.contains(&b)) => {
@@ -2937,7 +3152,7 @@ impl Owner {
                     if self.cut_released[pos].buttons.is_empty() {
                         self.cut_released.remove(pos);
                     }
-                    reply_ok(out, req, &WrittenReply { written: 0 });
+                    self.reply_ok_published(out, req, &WrittenReply { written: 0 });
                     return true;
                 }
                 _ => {}
@@ -2952,7 +3167,7 @@ impl Owner {
             && !is_wheel
             && !non_wheel_press
         {
-            reply_ok(out, req, &WrittenReply { written: 0 });
+            self.reply_ok_published(out, req, &WrittenReply { written: 0 });
             return true;
         }
 
@@ -2960,7 +3175,7 @@ impl Owner {
             match Mouse::new() {
                 Ok(m) => self.subs[i].mouse = Some(m),
                 Err(e) => {
-                    reply_err(out, req, code::UNSUPPORTED, e);
+                    self.reply_err_published(out, req, code::UNSUPPORTED, e);
                     return false;
                 }
             }
@@ -2971,7 +3186,7 @@ impl Owner {
         let bytes = match self.subs[i].mouse.as_mut().expect("made above").encode(&self.term, geom, spec) {
             Ok(b) => b,
             Err(e) => {
-                reply_err(out, req, code::BAD_REQUEST, e);
+                self.reply_err_published(out, req, code::BAD_REQUEST, e);
                 return false;
             }
         };
@@ -2985,7 +3200,7 @@ impl Owner {
             && self.mouse_grab.as_ref().is_some_and(|g| g.conn != conn);
         if taking_over {
             if self.cut {
-                reply_err(
+                self.reply_err_published(
                     out,
                     req,
                     code::BUSY,
@@ -3005,7 +3220,7 @@ impl Owner {
                     synth.len() + bytes.len()
                 );
                 self.reg.errors.record(code::INPUT_FULL, Some(&self.tref.id), msg.clone());
-                reply_err(out, req, code::INPUT_FULL, msg);
+                self.reply_err_published(out, req, code::INPUT_FULL, msg);
                 return false;
             }
             self.push_grab_bytes(old_conn, &synth);
@@ -3019,11 +3234,16 @@ impl Owner {
             && spec.button.is_some_and(|btn| {
                 self.mouse_grab.as_ref().is_some_and(|g| g.conn == conn && g.held_buttons.contains(&btn))
             });
-        if !self.written_with_limit(out, req, i, &bytes, held_grab_release) {
+        if !bytes.is_empty()
+            && let Err((code, msg)) = self.write_input_inner(i, &bytes, held_grab_release)
+        {
+            self.reply_err_published(out, req, code, msg);
             return false;
         }
 
-        // Update grab state and `last_writer` only after the write succeeded.
+        // Update grab state and `last_writer` only after the write succeeded, publishing
+        // `last_writer` before replying and emitting `EVENT writer` after the reply.
+        let mut writer_ev = None;
         if non_wheel_press && tracking && !bytes.is_empty() {
             let btn = spec.button.expect("checked");
             // Per-button: pressing `btn` clears only `btn` from `cut_released`, preserving any
@@ -3045,7 +3265,7 @@ impl Owner {
                     self.mouse_grab = Some(MouseGrab { conn, held_buttons: vec![btn], last_pos: (spec.col, spec.row) });
                 }
             }
-            self.note_writer(i);
+            writer_ev = self.record_writer(i);
         } else if let Some(g) = self.mouse_grab.as_mut()
             && g.conn == conn
         {
@@ -3063,6 +3283,10 @@ impl Owner {
                 }
                 _ => {}
             }
+        }
+        self.reply_ok_published(out, req, &WrittenReply { written: bytes.len() as u64 });
+        if let Some(w) = writer_ev {
+            self.event_all(false, &Event::Writer { writer: Some(w) });
         }
         true
     }
@@ -3235,28 +3459,6 @@ impl Owner {
         Ok(())
     }
 
-    /// Writes a `key`'s, `paste`'s or `mouse`'s bytes and answers with how many.
-    fn written(&mut self, out: &ConnOut, req: u64, i: usize, bytes: &[u8]) -> bool {
-        self.written_with_limit(out, req, i, bytes, false)
-    }
-
-    fn written_with_limit(&mut self, out: &ConnOut, req: u64, i: usize, bytes: &[u8], allow_over_max: bool) -> bool {
-        if bytes.is_empty() {
-            reply_ok(out, req, &WrittenReply { written: 0 });
-            return true;
-        }
-        match self.write_input_inner(i, bytes, allow_over_max) {
-            Ok(()) => {
-                reply_ok(out, req, &WrittenReply { written: bytes.len() as u64 });
-                true
-            }
-            Err((code, msg)) => {
-                reply_err(out, req, code, msg);
-                false
-            }
-        }
-    }
-
     /// The screen row a subscription's view starts at, if it is scrolled back.
     fn view_top(&self, i: usize) -> Option<u32> {
         let v = self.subs[i].view.as_ref()?;
@@ -3285,15 +3487,20 @@ impl Owner {
 
     fn view(&mut self, conn: ConnId, out: &Arc<ConnOut>, req: u64, delta: Option<i64>, live: bool) -> bool {
         let Some(i) = self.sub_index(conn) else {
-            reply_err(out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {}", self.tref.handle));
+            self.reply_err_published(
+                out,
+                req,
+                code::NOT_SUBSCRIBED,
+                format!("not subscribed to handle {}", self.tref.handle),
+            );
             return false;
         };
         if self.subs[i].mode != Mode::Raw {
-            reply_err(out, req, code::UNSUPPORTED, "view needs mode \"raw\"");
+            self.reply_err_published(out, req, code::UNSUPPORTED, "view needs mode \"raw\"");
             return false;
         }
         if self.modes.alt {
-            reply_err(
+            self.reply_err_published(
                 out,
                 req,
                 code::ALT_SCREEN,
@@ -3306,22 +3513,34 @@ impl Owner {
         let max = total.saturating_sub(rows);
         let cur = self.view_top(i).map_or(0, |top| max - top.min(max));
         let want = if live { 0 } else { (i64::from(cur) + delta.unwrap_or(0)).clamp(0, i64::from(max)) as u32 };
-        reply_ok(out, req, &ViewReply { offset: u64::from(want), max: u64::from(max) });
-        if want == cur && (want != 0 || self.subs[i].view.is_none()) {
-            return true;
+        enum Repaint {
+            None,
+            Live,
+            View(u32),
         }
-        if want == 0 {
+        let repaint = if want == cur && (want != 0 || self.subs[i].view.is_none()) {
+            Repaint::None
+        } else if want == 0 {
             self.subs[i].view = None;
-            self.push_live_repaint(i, 0);
+            Repaint::Live
         } else {
             let top = max - want;
             match self.term.track_grid_ref(Point::Screen(Coordinate { x: 0, y: top })) {
                 Ok(anchor) => {
                     self.subs[i].view = Some(ViewState { anchor });
-                    self.push_view_repaint(i, top);
+                    Repaint::View(top)
                 }
-                Err(e) => crate::log(&format!("terminal {}: view anchor at row {top}: {e}", self.tref.id)),
+                Err(e) => {
+                    crate::log(&format!("terminal {}: view anchor at row {top}: {e}", self.tref.id));
+                    Repaint::None
+                }
             }
+        };
+        self.reply_ok_published(out, req, &ViewReply { offset: u64::from(want), max: u64::from(max) });
+        match repaint {
+            Repaint::None => {}
+            Repaint::Live => self.push_live_repaint(i, 0),
+            Repaint::View(top) => self.push_view_repaint(i, top),
         }
         true
     }
@@ -3393,14 +3612,14 @@ impl Owner {
         }
         if let Some(p) = self.pasting.take() {
             if let Some(w) = p.waiting {
-                reply_err(
+                crate::out::reply_err(
                     &w.out,
                     w.req,
                     code::NO_TERMINAL,
                     format!("terminal {} ended during the paste", self.tref.id),
                 );
                 for s in w.syncs {
-                    reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                    crate::out::reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
                 }
                 if let Some(d) = w.done {
                     let _ = d.send(false);
@@ -3408,7 +3627,7 @@ impl Owner {
             }
             for item in p.held {
                 if let HeldItem::Sync(s) = item {
-                    reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                    crate::out::reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
                 }
             }
         }
@@ -3424,7 +3643,7 @@ impl Owner {
         // and lists finds it gone, and a `create` reusing its id is announced after its `closed`.
         self.reg.feed.closed(&self.tref, || self.reg.remove(&self.tref));
         for (out, req) in self.kill_replies.drain(..) {
-            reply_ok(&out, req, &Empty {});
+            crate::out::reply_ok(&out, req, &Empty {});
         }
         for d in self.pending_done.drain(..) {
             let _ = d.send(true);
@@ -3447,7 +3666,7 @@ impl Owner {
                 | TermOp::Cut { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
-            reply_err(&cmd.out, cmd.req, code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id));
+            crate::out::reply_err(&cmd.out, cmd.req, code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id));
         }
         if let Some(d) = cmd.done {
             let _ = d.send(matches!(cmd.op, TermOp::Kill { .. }));

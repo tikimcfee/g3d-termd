@@ -146,7 +146,11 @@ temporary directory.
   (six bursts of fifty lines, every document differing from the one before it in more than the
   sampled numbers); `saved_seq` staying at the screen the
   holder keeps while a test hook leaves the holder no descriptor for a newer one, an `unsaved`
-  error naming the terminal, and a crash then losing exactly `seq − saved_seq`);
+  error naming the terminal, and a crash then losing exactly `seq − saved_seq`; subscription state,
+  `flow`, `last_writer`, and paste state published ahead of replies across subscribe, viewport,
+  take, release, view, resize, key, mouse, paste, unsafe-paste error, and unsubscribe while a test
+  hook parks the owner before the trailing publish, with reply-before-event/repaint wire order
+  kept for view, take, key, and release);
   the set of terminals followed (`tests/terminals_follow.rs`, and PROTOCOL.md's examples parsed
   field for field in `g3d-wire`: the set is `list`'s, then `created` with the entry, before the
   creator's own `create` reply, and nothing for a failed create; `exited` (code, signal) then

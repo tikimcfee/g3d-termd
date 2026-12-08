@@ -187,6 +187,7 @@ mod tests {
                 if_vacant: Some(true),
                 transient: Some(true),
                 lease: Some("0123456789abcdef".into()),
+                recall: Some(true),
             }),
             Op::Release(Release { handle: 3, restore: None }),
             Op::Release(Release { handle: 3, restore: Some(Size { cols: 120, rows: 40 }) }),

@@ -11,9 +11,9 @@ pub const PROTO: [u32; 2] = [1, 9];
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
-/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`, `viewport`,
-/// `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9).
-pub const DAEMON_FEATURES: [&str; 21] = [
+/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`,
+/// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9).
+pub const DAEMON_FEATURES: [&str; 22] = [
     "raw",
     "view",
     "capture",
@@ -30,6 +30,7 @@ pub const DAEMON_FEATURES: [&str; 21] = [
     "take_if_vacant",
     "release",
     "transient_take",
+    "lease_recall",
     "viewport",
     "sync",
     "owner_meta",
@@ -162,6 +163,9 @@ pub mod code {
     /// (1.9, feature `take_if_vacant`) `subscribe` (as `own`) or `take` with `if_vacant: true`
     /// while another connection owns the terminal; `error.owner` names it and the size did not change.
     pub const OWNED: &str = "owned";
+    /// (1.9, feature `lease_recall`) `take` with `recall: true` when no matching same-generation
+    /// `last_lease` exists; size, ownership, and events are untouched.
+    pub const NO_LEASE: &str = "no_lease";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";
@@ -1012,6 +1016,11 @@ pub struct Take {
     /// (1.9, feature `transient_take`) Same-generation recall token from a prior transient lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<String>,
+    /// (1.9, feature `lease_recall`) Re-grant only if `lease` matches the saved same-generation
+    /// `last_lease`; otherwise refuse with `no_lease` without resizing or changing ownership.
+    /// Requires `transient: true` and `lease`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall: Option<bool>,
 }
 
 /// (1.9, feature `release`) Give up ownership in place, demoting to `attach` (`lossy`).

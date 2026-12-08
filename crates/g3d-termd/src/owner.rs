@@ -2217,8 +2217,13 @@ impl Owner {
                 }
                 let if_vacant = tk.if_vacant == Some(true);
                 let transient = tk.transient == Some(true);
+                let recall_only = tk.recall == Some(true);
                 if !transient && tk.lease.is_some() {
                     reply_err(out, req, code::BAD_REQUEST, "lease requires transient: true");
+                    return false;
+                }
+                if recall_only && (!transient || tk.lease.is_none()) {
+                    reply_err(out, req, code::BAD_REQUEST, "recall requires transient: true and lease");
                     return false;
                 }
                 let size = match (tk.cols, tk.rows) {
@@ -2241,6 +2246,12 @@ impl Owner {
                 }
                 let generation = self.reg.hold.welcome.generation;
                 let is_recall = !already_owner && transient && self.matches_last_lease(tk.lease.as_deref());
+                // Check recall-only BEFORE `if_vacant` and `set_size` so a non-matching recall
+                // always refuses `no_lease` without touching PTY size, ownership, or events.
+                if recall_only && !is_recall {
+                    reply_err(out, req, code::NO_LEASE, format!("no matching lease to recall on {}", self.tref.id));
+                    return false;
+                }
                 let other_owner =
                     self.subs.iter().enumerate().find(|&(j, s)| j != i && s.role == Role::Own).map(|(j, _)| j);
                 // Check `if_vacant` BEFORE `set_size` so a refused take never touches the PTY size.

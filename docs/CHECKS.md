@@ -41,7 +41,9 @@ temporary directory.
   measured from where the wedged terminal stood; protocol 1.9 `if_vacant` checked pre-resize
   returning `owned` + `error.owner`, timerless transient leases with immediate `release` /
   `unsubscribe` / `SIGKILL`-EOF / `upgrade`-cut restore and `prior_owner` `want_flow`
-  reinstatement, same-generation `last_lease` recall and invalidation by explicit `take` /
+  reinstatement, same-generation `last_lease` recall (including recall-only `lease_recall`
+  `take { transient: true, lease, recall: true }` returning `no_lease` without touching size/owner/
+  events on mismatch, invalidation, release, or generation change) and invalidation by explicit `take` /
   `subscribe` as `own` / `resize` / `release` / close / `upgrade`, chained transients, `too_large`
   restore failure and `restore_failed` in `status.errors`, advisory `viewport` in `status`, `sync`
   ordered behind `INPUT` errors, own stalled streaming paste and another writer's open streaming

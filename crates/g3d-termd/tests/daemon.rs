@@ -2536,7 +2536,7 @@ fn protocol_1_9_if_vacant_checks_before_resize_and_reports_owner() {
     let mut a = Client::connect(&d.socket, "wall-durable/1.0").unwrap();
     a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     assert_eq!(a.welcome.proto, PROTO);
-    for feat in ["take_if_vacant", "release", "transient_take", "viewport", "sync"] {
+    for feat in ["take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync"] {
         assert!(a.welcome.features.iter().any(|f| f == feat), "missing feature {feat}: {:?}", a.welcome.features);
     }
 
@@ -2756,6 +2756,7 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
             if_vacant: Some(true),
             transient: Some(true),
             lease: Some(token),
+            recall: None,
         }))
         .unwrap_err(),
     );
@@ -2897,6 +2898,7 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
             if_vacant: Some(true),
             transient: Some(true),
             lease: Some(token.clone()),
+            recall: None,
         }))
         .unwrap();
     assert_eq!(tk.lease.as_deref(), Some(token.as_str()));
@@ -2931,6 +2933,7 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
                 if_vacant: Some(true),
                 transient: Some(true),
                 lease: Some(token),
+                recall: None,
             }))
             .unwrap_err(),
     );
@@ -3827,6 +3830,7 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
             if_vacant: None,
             transient: None,
             lease: None,
+            recall: None,
         }))
         .unwrap();
     let mut b2 = Client::connect(&d.socket, "lessee-b2").unwrap();
@@ -3876,6 +3880,7 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
             if_vacant: None,
             transient: None,
             lease: None,
+            recall: None,
         }))
         .unwrap();
     let mut b4 = Client::connect(&d.socket, "lessee-b4").unwrap();
@@ -4085,6 +4090,7 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
             if_vacant: None,
             transient: Some(true),
             lease: None,
+            recall: None,
         }))
         .unwrap_err()
         .code(),
@@ -4103,6 +4109,7 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
             if_vacant: None,
             transient: None,
             lease: None,
+            recall: None,
         }))
         .unwrap();
     assert_eq!((tk.role, tk.cols, tk.rows, tk.transient), (Role::Own, Some(90), Some(25), Some(false)));
@@ -4141,6 +4148,7 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
             if_vacant: None,
             transient: Some(true),
             lease: None,
+            recall: None,
         }))
         .unwrap();
     assert_eq!((tk2.role, tk2.cols, tk2.rows, tk2.transient), (Role::Own, Some(50), Some(22), Some(true)));
@@ -4298,6 +4306,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
             if_vacant: None,
             transient: Some(true),
             lease: None,
+            recall: None,
         }))
         .unwrap();
     assert_eq!(tk_b.transient, Some(true));
@@ -4337,6 +4346,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
             if_vacant: None,
             transient: Some(true),
             lease: None,
+            recall: None,
         }))
         .unwrap();
     read_until(&mut a, &mut a_seen, 5, |s| {
@@ -5591,4 +5601,315 @@ fn protocol_1_9_cut_released_is_per_button() {
     assert!(contains(slice, &hex(b"\x1b[<1;5;5m")), "Middle release must reach program");
     assert!(!contains(slice, &hex(b"\x1b[<0;5;5m")), "Left must not be released a second time");
     assert!(!contains(slice, &hex(b"\x1b[<2;5;5m")), "Right must not be released a second time");
+}
+
+/// (1.9, feature `lease_recall`) Recall-only `take { transient: true, lease: L, recall: true }`:
+/// - `recall: true` without `transient: true` or without `lease` returns `bad_request`;
+/// - matching `last_lease` in the same generation re-grants (passing `if_vacant: true` after
+///   automatic EOF reinstatement) and preserves `pre_lease_size`, `prior_owner`, and token;
+/// - non-matching token, invalidated by another viewer's take, after `release`, and after a
+///   generation change (both owned and vacant) all refuse with `no_lease` and touch nothing: no
+///   resize, no owner change, no `role`/`owner`/`size` events;
+/// - without `recall`, a stale `lease` still falls back to a fresh transient lease.
+#[test]
+fn protocol_1_9_take_recall_only_and_no_lease() {
+    let d = Daemon::start();
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let instance = obs.welcome.instance.clone().expect("instance");
+    assert!(obs.welcome.features.iter().any(|f| f == "lease_recall"), "{:?}", obs.welcome.features);
+
+    create(&mut obs, "t", &["sleep", "100"], 120, 35);
+    let _so: SubscribeReply = obs.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    let mut obs_seen = Seen::default();
+    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+
+    // Assert no Role / Owner / Size events were emitted on `obs` (ordered via Ping barrier).
+    let assert_no_events = |obs: &mut Client, what: &str| {
+        let _: Empty = obs.request(Op::Ping).unwrap();
+        let evs: Vec<Event> = obs
+            .take_backlog()
+            .into_iter()
+            .filter(|f| f.ty == ty::EVENT)
+            .filter_map(|f| serde_json::from_slice::<Event>(&f.payload).ok())
+            .filter(|e| matches!(e, Event::Role { .. } | Event::Owner { .. } | Event::Size { .. }))
+            .collect();
+        assert!(evs.is_empty(), "{what}: unexpected events emitted: {evs:?}");
+    };
+    let owner_client = |c: &mut Client| -> Option<(String, bool)> {
+        c.request::<ListReply>(Op::List)
+            .unwrap()
+            .terminals
+            .into_iter()
+            .find(|t| t.id == "t")
+            .unwrap()
+            .owner
+            .map(|o| (o.client, o.transient))
+    };
+
+    // Wall A owns durably at 120x35.
+    let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _sw: SubscribeReply = wall.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a"))
+    });
+
+    // 1. Validation: `recall: true` without `transient` or without `lease` -> `bad_request`.
+    let mut b = Client::connect(&d.socket, "mux-b").unwrap();
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    assert_eq!(
+        b.request::<TakeReply>(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            recall: Some(true),
+            ..Default::default()
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BAD_REQUEST)
+    );
+    assert_eq!(
+        b.request::<TakeReply>(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            recall: Some(true),
+            ..Default::default()
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BAD_REQUEST)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (120, 35));
+    assert_eq!(owner_client(&mut obs), Some(("wall-a".into(), false)));
+    assert_no_events(&mut obs, "bad_request recall validation");
+
+    // 2. B takes transient 48x28 (`tok1`), then drops (EOF -> Wall A automatically reinstated at
+    //    120x35, `last_lease` saved).
+    let tk1: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let tok1 = tk1.lease.expect("transient lease token");
+    assert_eq!(term_size(&mut obs, "t"), (48, 28));
+    obs_seen.events.clear();
+    drop(b);
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    assert_eq!(owner_client(&mut obs), Some(("wall-a".into(), false)));
+
+    // 3. Mismatch (wrong token): refuses `no_lease`, touches nothing, and leaves `last_lease`
+    //    intact for the real token.
+    let mut b2 = Client::connect(&d.socket, "mux-b2").unwrap();
+    let sb2: SubscribeReply = b2.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let _ = obs.take_backlog();
+    assert_eq!(
+        b2.request::<TakeReply>(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(50),
+            rows: Some(25),
+            if_vacant: Some(true),
+            transient: Some(true),
+            lease: Some("00000000000000000000000000000000".into()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (120, 35));
+    assert_eq!(owner_client(&mut obs), Some(("wall-a".into(), false)));
+    assert_no_events(&mut obs, "wrong-token recall mismatch");
+
+    // 4. Match: same-generation `recall: true` with `tok1` and `if_vacant: true` passes automatic
+    //    reinstatement, re-grants `tok1`, resizes to 48x28, and preserves `pre_lease_size`/prior.
+    let rec: TakeReply = b2
+        .request(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(48),
+            rows: Some(28),
+            if_vacant: Some(true),
+            transient: Some(true),
+            lease: Some(tok1.clone()),
+            recall: Some(true),
+        }))
+        .unwrap();
+    assert_eq!(rec.lease.as_deref(), Some(tok1.as_str()));
+    assert_eq!((rec.cols, rec.rows, rec.transient), (Some(48), Some(28), Some(true)));
+    obs_seen.events.clear();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
+    });
+
+    // 5. After explicit `release`: `last_lease` is cleared, so `recall: true` with `tok1` refuses
+    //    `no_lease` without resizing or emitting events (pre_lease_size 120x35 + wall-a preserved!).
+    let rel: ReleaseReply = b2.request(Op::Release(Release { handle: sb2.handle, restore: None })).unwrap();
+    assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 120, 35));
+    obs_seen.events.clear();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let _ = obs.take_backlog();
+    assert_eq!(
+        b2.request::<TakeReply>(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(48),
+            rows: Some(28),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok1.clone()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (120, 35));
+    assert_eq!(owner_client(&mut obs), Some(("wall-a".into(), false)));
+    assert_no_events(&mut obs, "recall after explicit release");
+
+    // 6. Invalidated by another viewer's explicit `take`: B2 takes transiently (`tok2`) and drops,
+    //    then viewer C explicitly takes durably at 90x30 -> B3's `recall: true` with `tok2`
+    //    refuses `no_lease` (even without `if_vacant`) and touches nothing!
+    let tk2: TakeReply = b2
+        .request(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(55),
+            rows: Some(26),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    let tok2 = tk2.lease.expect("tok2");
+    obs_seen.events.clear();
+    drop(b2);
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+
+    let mut c = Client::connect(&d.socket, "viewer-c").unwrap();
+    let sc: SubscribeReply = c.request(sub_req("t", Mode::None, Role::Own, None, Some((90, 30)))).unwrap();
+    obs_seen.events.clear();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 90, rows: 30, .. }))
+    });
+    let _ = obs.take_backlog();
+
+    let mut b3 = Client::connect(&d.socket, "mux-b3").unwrap();
+    let sb3: SubscribeReply = b3.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    assert_eq!(
+        b3.request::<TakeReply>(Op::Take(Take {
+            handle: sb3.handle,
+            cols: Some(55),
+            rows: Some(26),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok2.clone()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (90, 30));
+    assert_eq!(owner_client(&mut obs), Some(("viewer-c".into(), false)));
+    assert_no_events(&mut obs, "recall invalidated by viewer-c take");
+
+    // Without `recall: true`, a stale lease STILL falls back to a fresh transient lease (new token).
+    let fresh: TakeReply = b3
+        .request(Op::Take(Take {
+            handle: sb3.handle,
+            cols: Some(52),
+            rows: Some(24),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok2.clone()),
+            recall: None,
+        }))
+        .unwrap();
+    let tok3 = fresh.lease.expect("fresh token");
+    assert_ne!(tok3, tok2, "without recall: true, stale lease must fall back to a fresh transient lease");
+    assert_eq!(term_size(&mut obs, "t"), (52, 24));
+
+    // 7. Generation changed (`Op::Upgrade`, gen 1 -> 2): `recall: true` with `tok3` refuses
+    //    `no_lease` both when owned and when vacant, touching nothing.
+    let upg: UpgradeReply = obs.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match obs.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart, got {e}"),
+        }
+    }
+    drop(obs);
+    drop(wall);
+    drop(c);
+    drop(b3);
+
+    let mut obs2 = d.reconnect(&instance);
+    obs2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(obs2.welcome.generation, Some(2));
+    assert_eq!(term_size(&mut obs2, "t"), (90, 30));
+    let _so2: SubscribeReply = obs2.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    let mut obs2_seen = Seen::default();
+    read_until(&mut obs2, &mut obs2_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+
+    // 7a. Generation changed while vacant: STILL refuses `no_lease` (never takes afresh!).
+    let mut b4 = Client::connect(&d.socket, "mux-b4").unwrap();
+    let sb4: SubscribeReply = b4.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let _ = obs2.take_backlog();
+    assert_eq!(
+        b4.request::<TakeReply>(Op::Take(Take {
+            handle: sb4.handle,
+            cols: Some(52),
+            rows: Some(24),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok3.clone()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs2, "t"), (90, 30));
+    assert_eq!(owner_client(&mut obs2), None);
+    assert_no_events(&mut obs2, "recall after generation change (vacant)");
+
+    // 7b. Generation changed while another viewer owns: refuses `no_lease` and touches nothing.
+    let mut c2 = Client::connect(&d.socket, "viewer-c2").unwrap();
+    let _sc2: SubscribeReply = c2.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    obs2_seen.events.clear();
+    read_until(&mut obs2, &mut obs2_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "viewer-c2"))
+    });
+    let _ = obs2.take_backlog();
+    assert_eq!(
+        b4.request::<TakeReply>(Op::Take(Take {
+            handle: sb4.handle,
+            cols: Some(52),
+            rows: Some(24),
+            if_vacant: Some(true),
+            transient: Some(true),
+            lease: Some(tok3),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs2, "t"), (90, 30));
+    assert_eq!(owner_client(&mut obs2), Some(("viewer-c2".into(), false)));
+    assert_no_events(&mut obs2, "recall after generation change (owned)");
+    let _ = sc;
 }

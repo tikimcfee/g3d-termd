@@ -27,7 +27,8 @@ in 1.8: the set of terminals followed as events (`terminals_follow`, `terminals_
 `terminal`, `terminals_lagged` and `namespace` events, the feature `terminals_follow`). What is
 marked **(1.9)** is new in 1.9: vacant-only ownership checks (`if_vacant` on `subscribe` and
 `take`, the `owned` code, feature `take_if_vacant`), timerless transient leases (`transient` and
-`lease` on `subscribe` and `take`, feature `transient_take`), releasing ownership in place
+`lease` on `subscribe` and `take`, feature `transient_take`; recall-only `recall` on `take`,
+code `no_lease`, feature `lease_recall`), releasing ownership in place
 (`release`, feature `release`), advisory subscriber viewports (`viewport`, feature `viewport`),
 input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live owner metadata and
 `owner` events (`owner_meta`), edge-triggered `writer` events and `last_writer` (`writer_meta`), and
@@ -203,7 +204,7 @@ The daemon replies `WELCOME`:
 {"proto": [1, 9], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -218,8 +219,8 @@ The daemon replies `WELCOME`:
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
-  `release`, `transient_take`, `viewport`, `sync`, `owner_meta`, `writer_meta`, `mouse_grab`
-  (1.9), `cells` (packed cells, reserved).
+  `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
+  `mouse_grab` (1.9), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -276,6 +277,7 @@ Error codes, the same for every op:
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
 | `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
 | `owned` | (1.9, feature `take_if_vacant`) `subscribe` (as `own`) or `take` with `if_vacant: true` while another connection owns the terminal; `error.owner` names the current owner (`{"conn", "client", "transient"}`) and the PTY size is untouched |
+| `no_lease` | (1.9, feature `lease_recall`) `take` with `recall: true` when no matching same-generation `last_lease` exists; size, ownership, and events are untouched |
 
 ### `create`
 
@@ -508,6 +510,7 @@ Makes this connection's `attach` subscription the owner (a `watch` subscription 
 | `if_vacant` | `false` | (1.9, feature `take_if_vacant`) checked **before** resizing: if another connection owns the terminal, refuse with `owned` and `error.owner` (`{"conn", "client", "transient"}`) without touching the PTY size. Passes if this connection already owns the terminal, if ownership is vacant, or if `lease` recalls a matching same-generation `last_lease` when only automatic EOF reinstatement happened since |
 | `transient` | `false` | (1.9, feature `transient_take`) take a timerless transient lease instead of durable ownership. A transient take by the current durable owner is `bad_request` |
 | `lease` | none | (1.9, feature `transient_take`) requires `transient: true`; a recall token from an earlier transient lease in this `WELCOME.generation` |
+| `recall` | `false` | (1.9, feature `lease_recall`) requires `transient: true` and `lease` (`bad_request` otherwise). Re-grant only if `lease` matches the saved same-generation `last_lease` (same rules as ordinary recall, including passing `if_vacant: true` after an automatic EOF reinstatement); otherwise refuse with `no_lease` without resizing, changing ownership, or emitting events |
 
 Reply:
 
@@ -548,8 +551,11 @@ or a transient lease (`transient: true`), with zero timers:
   `pre_lease_size`, `prior_owner` and `lease` token, passing `if_vacant: true` even if
   `prior_owner` was automatically reinstated on EOF. `last_lease` is invalidated immediately by any
   explicit durable or non-recall `take` / `subscribe` as `own`, any explicit `resize`, any
-  `release`, terminal close, or brain `generation` change. A stale or non-matching `lease` does not
-  recall (`owned` under `if_vacant: true` if owned; otherwise a fresh transient lease).
+  `release`, terminal close, or brain `generation` change. Without `recall: true`, a stale or
+  non-matching `lease` does not recall (`owned` under `if_vacant: true` if owned; otherwise a fresh
+  transient lease). With `recall: true` (feature `lease_recall`), a stale or non-matching `lease`
+  always refuses with `no_lease` and touches nothing (no resize, no owner change, no events), so an
+  automatic reconnect recall never takes afresh after another viewer took or resized the terminal.
 - **Brain `upgrade`:** at the upgrade cut (`generation` `G` → `G+1`), termd restores
   `pre_lease_size` before handing the terminal over and drops all lease state.
 
@@ -1758,7 +1764,9 @@ writes, and send keystrokes as `INPUT`.
   `rows`, `transient`, `generation` and `lease`, restoring `pre_lease_size` and reinstating
   `prior_owner` immediately on `release`, `unsubscribe`, EOF or upgrade cut, with same-generation
   `last_lease` recall invalidated by explicit `take`/`subscribe` as `own`/`resize`/`release`/close/
-  generation bump, `restore_failed` in status `errors`, feature `transient_take`); `release` to
+  generation bump, `restore_failed` in status `errors`, feature `transient_take`, plus recall-only
+  `take {transient: true, lease, recall: true}` refusing `no_lease` without touching size/owner/
+  events, feature `lease_recall`); `release` to
   demote an owner in place to `attach` (`lossy`) with optional `restore` (feature `release`);
   advisory per-subscriber `viewport` shown in `status` without resizing (feature `viewport`);
   `sync` (`{handle}` → `{ok, seq}`), ordered strictly behind earlier input and open streaming

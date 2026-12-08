@@ -2206,9 +2206,11 @@ Protocol **1.9** builds on this rule with zero timers:
   immediately (0 ms) and leave an inert `last_lease` recall record for the same `generation`
   (invalidated by any explicit `take`, `subscribe` as `own`, `resize`, `release`, terminal close,
   or brain `upgrade`, where the cut restores `pre_lease_size` before encoding the unchanged
-  `G3DBLOB1` handoff blob). Promoting or reinstating a blocking owner (`make_owner` /
-  `reinstate_owner`) calls `maybe_pause()` immediately so an outbound queue already past
-  `block_high` pauses PTY reads at once.
+  `G3DBLOB1` handoff blob). Recall-only `take { transient: true, lease, recall: true }`
+  (`lease_recall`) re-grants only when `lease` matches `last_lease` in the current generation and
+  otherwise refuses `no_lease` without touching size, owner, or events. Promoting or reinstating a
+  blocking owner (`make_owner` / `reinstate_owner`) calls `maybe_pause()` immediately so an outbound
+  queue already past `block_high` pauses PTY reads at once.
 - **`release`**: demotes any owner in place to `attach` (`lossy`), keeping the size for a durable
   owner unless `restore` is given.
 - **`viewport`**: advisory per-subscriber `(cols, rows)` surfaced in `status`; never resizes.

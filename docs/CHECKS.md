@@ -168,7 +168,8 @@ temporary directory.
   `--take --restore` clean detach `release` waiting for its reply and `SIGKILL` immediate EOF
   restore of size and prior owner, `--take --if-vacant` exit 4 with owner info vs taking when
   vacant, `--restore`/`--if-vacant` argument errors and 1.8 daemon fallbacks, same-generation
-  reconnect `lease` recall and generation-change lease-ended notice;
+  reconnect `lease` recall, generation-change lease-ended notice, and planned + failed `g3d
+  upgrade` under `--take --restore` staying attached without exiting 3;
   both riding an upgrade, a holder's upgrade and a brain crash; `g3d
   upgrade --holder` failing at once, saying so, when the namespace ends in its commit), `g3d new` sending its
   environment as the base (a stale `DISPLAY` and `FOO` arrive, `REX_SESSION` doesn't; `-e`;

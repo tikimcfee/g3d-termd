@@ -859,6 +859,17 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     Ok(Event::Closed) => {
                         leave(&format!("[{name} exited]"), 0);
                     }
+                    Ok(Event::Role { role: Role::Attach, reason }) if reason.as_deref() == Some("upgrade") => {
+                        let mut st = lease_state.lock().unwrap();
+                        let was_own = st.role == Role::Own;
+                        st.role = Role::Attach;
+                        st.transient = None;
+                        st.fallback_size = None;
+                        drop(st);
+                        if was_own {
+                            eprintln!("g3d: {name}: transient lease ended (termd upgrading)");
+                        }
+                    }
                     Ok(Event::Role { role: Role::Attach, .. })
                         if lease_state.lock().unwrap().role == Role::Own
                             && pending_detach.lock().unwrap().is_none() =>

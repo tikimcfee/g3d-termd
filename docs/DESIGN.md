@@ -2274,9 +2274,11 @@ can't draw (`cells`, not built).
   as `g3d status --follow` does: on `ERROR restart` or a dropped
   connection, reconnect (`start::reconnect` in the `g3d` crate, the one implementation), check the
   instance, `subscribe` again by id with the same role (`--take` takes the size again; a transient
-  lease recalls with its stored `lease` token when `WELCOME.generation` is unchanged, or reattaches
-  as `attach` without resizing and reports on stderr that the transient lease ended when the
-  generation changed), and let the
+  lease recalls with its stored `lease` token when `WELCOME.generation` is unchanged, or keeps
+  `attach` without resizing and reports on stderr that the transient lease ended when the
+  generation changed or when termd demotes it at an upgrade cut via `EVENT role { role: "attach",
+  reason: "upgrade" }` — staying attached across both planned upgrades and failed upgrades instead
+  of exiting `3`), and let the
   `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` (on the live connection
   or during reconnect), the namespace is leaving on purpose, so `attach` and `watch` exit `0` at
   once with one exiting message and no further reconnect (`g3d status --follow` does the same).

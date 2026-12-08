@@ -2082,3 +2082,175 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
     b.type_(b"\x1c\x1c");
     assert_eq!(b.wait_exit_event(5).code(), Some(0));
 }
+
+/// Planned and failed `g3d upgrade` under `g3d attach --take --restore`:
+/// - On a failed upgrade (`Cut` + `Resume`), `EVENT role { role: "attach", reason: "upgrade" }`
+///   leaves the lessee attached as `attach` (does NOT exit `3`), prints the lease-ended notice,
+///   restores the prior size/owner, and keeps the session interactive.
+/// - On a planned `g3d upgrade` (generation 1 -> 2), the lessee does NOT exit `3` at cut, prints
+///   the lease-ended notice, rides `ERROR restart` onto generation 2 as `attach` at the restored
+///   size, and keeps going interactively.
+#[test]
+fn attach_take_restore_planned_and_failed_upgrade() {
+    use g3d_wire::frame::ty;
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub_wall: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    // 1. Failed upgrade (`Cut` runs, then holder check exits 1 -> `Resume` + `UpgradeFailed`).
+    let mut a = Outer::spawn_with(
+        &d.socket,
+        &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
+        48,
+        28,
+        |cmd, _| scrub_attach_env(cmd),
+    );
+    a.expect_poll(b"READY", 5);
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    let termd_bin = PathBuf::from(env!("CARGO_BIN_EXE_g3d")).with_file_name("g3d-termd");
+    let state = d.dir.join("fail-upg.state");
+    let wrapper = d.dir.join("fail-upg.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nexit 1\n",
+            state.display(),
+            state.display(),
+            termd_bin.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut asker = Client::connect(&d.socket, "asker").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    // Wall A regains ownership at 120x35; lessee stays attached as `attach` and is told.
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+    a.expect_poll(b"transient lease ended", 5);
+    assert!(a.child.try_wait().unwrap().is_none(), "failed upgrade must not exit g3d attach --take --restore");
+    let l = list(&d.socket);
+    assert_eq!((l[0].cols, l[0].rows), (120, 35));
+    assert_eq!((l[0].subscribers.own, l[0].subscribers.attach), (1, 1));
+    a.type_(b"AFTER_FAIL\r");
+    a.expect_poll(b"AFTER_FAIL", 5);
+    a.type_(b"\x1c\x1c");
+    assert_eq!(a.wait_exit_event(5).code(), Some(0));
+    drop(asker);
+
+    // 2. Planned `g3d upgrade` (generation 1 -> 2): lessee does not exit 3, prints lease-ended
+    //    notice, rides `ERROR restart` onto generation 2 as `attach` at the restored 120x35 size,
+    //    and keeps going interactively.
+    let mut b = Outer::spawn_with(
+        &d.socket,
+        &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
+        48,
+        28,
+        |cmd, _| scrub_attach_env(cmd),
+    );
+    b.expect_poll(b"READY", 5);
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
+    wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+    // Drop `wall` only AFTER starting `g3d upgrade`? No: keep `wall` open through the cut so
+    // `prior_owner` is present, then drop it once `g3d upgrade` returns (old brain closed wall).
+    let mut upg_cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut upg_cmd);
+    let upg_out = upg_cmd.arg("--socket").arg(&d.socket).arg("upgrade").output().unwrap();
+    assert!(
+        upg_out.status.success(),
+        "g3d upgrade failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&upg_out.stdout),
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    drop(wall);
+
+    b.expect_poll(b"transient lease ended", 10);
+    // Wait event-driven on generation 2's `status_follow` for `b` to finish re-subscribing as
+    // `attach`, then wait for generation 2's `REPAINT` (`READY`) after the notice so `b` has
+    // swapped its writer stream before we type into it (zero sleeps, zero race).
+    let mut check = Client::connect(&d.socket, "check-gen2").unwrap();
+    check.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(check.welcome.generation, Some(2));
+    let _: StatusFollowReply = check.request(Op::StatusFollow(StatusFollow { interval_ms: Some(10) })).unwrap();
+    loop {
+        let f = check.next_frame().unwrap();
+        if f.ty == ty::EVENT
+            && f.stream == 0
+            && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+            && doc.terminals.iter().any(|t| t.id == "t" && t.subscribers.iter().any(|s| s.role == Role::Attach))
+        {
+            break;
+        }
+    }
+    drop(check);
+    // Wait until a second `READY` (from gen 2's `REPAINT`) appears after `transient lease ended`.
+    let notice_end =
+        b.seen.windows(b"transient lease ended".len()).position(|w| w == b"transient lease ended").unwrap()
+            + b"transient lease ended".len();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !b.seen[notice_end..].windows(b"READY".len()).any(|w| w == b"READY") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never saw gen 2 REPAINT after lease-ended notice");
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd { fd: b.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: valid single pollfd owned here.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc > 0 {
+            b.pump();
+        }
+    }
+
+    b.type_(b"ON_GEN_2\r");
+    b.expect_poll(b"ON_GEN_2", 10);
+    assert!(b.child.try_wait().unwrap().is_none(), "planned upgrade must not exit g3d attach --take --restore");
+
+    let l2 = list(&d.socket);
+    assert_eq!((l2[0].cols, l2[0].rows), (120, 35), "pre-lease size must stay restored on generation 2");
+    assert_eq!((l2[0].subscribers.own, l2[0].subscribers.attach), (0, 1), "lessee must stay attach on generation 2");
+
+    b.type_(b"\x1c\x1c");
+    assert_eq!(b.wait_exit_event(5).code(), Some(0));
+}

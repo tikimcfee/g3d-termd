@@ -4039,11 +4039,17 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
     }
     let mut entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&entered).unwrap();
     let release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
-    struct ReleaseGuard(Option<std::fs::File>);
+    // Keep `fd` open until Drop so `go\n` stays buffered in the FIFO if the wrapper is preempted
+    // between writing `entered` and opening `release` for reading.
+    struct ReleaseGuard {
+        fd: std::fs::File,
+        sent: bool,
+    }
     impl ReleaseGuard {
         fn release(&mut self) {
-            if let Some(mut f) = self.0.take() {
-                let _ = f.write_all(b"go\n");
+            if !self.sent {
+                self.sent = true;
+                let _ = self.fd.write_all(b"go\n");
             }
         }
     }
@@ -4052,7 +4058,7 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
             self.release();
         }
     }
-    let mut guard = ReleaseGuard(Some(release_fd));
+    let mut guard = ReleaseGuard { fd: release_fd, sent: false };
 
     let wrapper = d.dir.join("cut-gate.sh");
     let script = format!(
@@ -4432,11 +4438,17 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     }
     let mut entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&entered).unwrap();
     let release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
-    struct Guard(Option<std::fs::File>);
+    // Keep `fd` open until Drop so `go\n` stays buffered in the FIFO if the wrapper is preempted
+    // between writing `entered` and opening `release` for reading.
+    struct Guard {
+        fd: std::fs::File,
+        sent: bool,
+    }
     impl Guard {
         fn go(&mut self) {
-            if let Some(mut f) = self.0.take() {
-                let _ = f.write_all(b"go\n");
+            if !self.sent {
+                self.sent = true;
+                let _ = self.fd.write_all(b"go\n");
             }
         }
     }
@@ -4445,7 +4457,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
             self.go();
         }
     }
-    let mut guard = Guard(Some(release_fd));
+    let mut guard = Guard { fd: release_fd, sent: false };
     let wrapper = d.dir.join("own-cut-gate.sh");
     std::fs::write(
         &wrapper,

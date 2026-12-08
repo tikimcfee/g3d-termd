@@ -4485,7 +4485,13 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
+        .position(|e| {
+            matches!(
+                e,
+                Event::Owner { owner: Some(o), owner_seq: Some(_), reason: Some(r) }
+                    if o.client == "wall-a" && !o.transient && r == "upgrade"
+            )
+        })
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (A): {:?}", a_seen.events);
@@ -4501,7 +4507,13 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = b3_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
+        .position(|e| {
+            matches!(
+                e,
+                Event::Owner { owner: Some(o), owner_seq: Some(_), reason: Some(r) }
+                    if o.client == "wall-a" && !o.transient && r == "upgrade"
+            )
+        })
         .unwrap();
     let s_pos = b3_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (B3): {:?}", b3_seen.events);
@@ -4567,10 +4579,13 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
             return false;
         };
         let after = &s.events[p + 1..];
-        after
-            .iter()
-            .any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "flood-owner" && !o.transient))
-            && after.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "flood-owner"))
+        after.iter().any(|e| {
+            matches!(
+                e,
+                Event::Owner { owner: Some(o), owner_seq, reason: None }
+                    if o.client == "flood-owner" && !o.transient && *owner_seq == sf_own.owner_seq
+            )
+        }) && after.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "flood-owner"))
     });
 }
 
@@ -5965,4 +5980,640 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     assert_eq!(owner_client(&mut obs2), Some(("viewer-c2".into(), false)));
     assert_no_events(&mut obs2, "recall after generation change (owned)");
     let _ = sc;
+}
+
+/// (1.9) `WELCOME.conn`, per-terminal monotonic `owner_seq`, and cut `reason: "upgrade"`:
+/// - `WELCOME.conn` equals `OwnerInfo.conn` and `WriterInfo.conn` for the same connection.
+/// - `owner_seq` starts at 1 per brain (independently per terminal) and strictly increments by 1
+///   on every observable ownership transition: `subscribe own`, `take` (vacant, takeover, recall,
+///   transient->durable), `release`, durable `unsubscribe`/`Detach`, transient EOF/unsubscribe
+///   restore (both vacant and `prior_owner` reinstatement), and upgrade cut (carrying
+///   `reason: "upgrade"`, absent on all other transitions).
+/// - Does NOT increment on `send_state` (`subscribe` as `watch`/`attach`), self re-take (durable
+///   or transient), `resize`, non-owner leave, refused `take`, or a cut with no active lease.
+/// - `SubscribeReply.owner_seq`, `TakeReply.owner_seq`, and `ReleaseReply.owner_seq` equal the
+///   matching `EVENT owner.owner_seq`.
+/// - After `g3d upgrade`, both `WELCOME.conn` and `owner_seq` restart at 1 in generation 2.
+#[test]
+fn welcome_conn_and_owner_seq_across_transitions_cut_and_upgrade() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--upgrade-deadline",
+        "30",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let mut sf = follow_status(&d);
+
+    let mut obs = Client::connect(&d.socket, "observer").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let obs_conn = obs.welcome.conn.expect("WELCOME.conn");
+    assert!(obs_conn >= 1);
+    let instance = obs.welcome.instance.clone().expect("instance");
+    assert_eq!(obs.welcome.generation, Some(1));
+
+    let t = create(&mut obs, "t", &["sh", "-c", "printf READY; exec cat"], 100, 30);
+    let so: SubscribeReply = obs.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(so.owner_seq, Some(1), "owner_seq starts at 1; watch subscribe does not increment");
+
+    let drain_owner_events = |c: &mut Client, handle: u32| -> Vec<(Option<OwnerInfo>, Option<u64>, Option<String>)> {
+        let _: SyncReply = c.request(Op::Sync(HandleOnly { handle })).unwrap();
+        c.take_backlog()
+            .into_iter()
+            .filter(|f| f.ty == ty::EVENT && f.stream == handle)
+            .filter_map(|f| serde_json::from_slice::<Event>(&f.payload).ok())
+            .filter_map(|e| match e {
+                Event::Owner { owner, owner_seq, reason } => Some((owner, owner_seq, reason)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Initial `send_state` on watch subscribe reports vacant at owner_seq 1, reason None.
+    let evs = drain_owner_events(&mut obs, t.handle);
+    assert_eq!(evs, vec![(None, Some(1), None)]);
+
+    // `attach` subscribe does not increment owner_seq; `send_state` also reports 1.
+    let mut b = Client::connect(&d.socket, "peer-b").unwrap();
+    b.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let b_conn = b.welcome.conn.expect("b WELCOME.conn");
+    assert_ne!(b_conn, obs_conn);
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    assert_eq!(sb.owner_seq, Some(1));
+    assert_eq!(drain_owner_events(&mut b, t.handle), vec![(None, Some(1), None)]);
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty(), "attach subscribe emits no EVENT owner to others");
+
+    // 1. `subscribe own` increments 1 -> 2; `WELCOME.conn` matches `OwnerInfo.conn` & `WriterInfo.conn`.
+    let mut a = Client::connect(&d.socket, "wall-a").unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let a_conn = a.welcome.conn.expect("a WELCOME.conn");
+    assert_ne!(a_conn, obs_conn);
+    assert_ne!(a_conn, b_conn);
+    let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
+    assert_eq!(sa.owner_seq, Some(2));
+    let want_a = OwnerInfo { conn: a_conn, client: "wall-a".into(), transient: false };
+    assert_eq!(drain_owner_events(&mut a, t.handle), vec![(Some(want_a.clone()), Some(2), None)]);
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_a.clone()), Some(2), None)]);
+    let _ = drain_owner_events(&mut b, t.handle);
+
+    let list_owner = obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner.clone();
+    assert_eq!(list_owner, Some(want_a.clone()));
+    let st_owner = obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0].owner.clone();
+    assert_eq!(st_owner, Some(want_a.clone()));
+
+    // `WELCOME.conn` matches `WriterInfo.conn` for both `a` and `b`.
+    let mut obs_seen = Seen::default();
+    a.input(sa.handle, b"hi").unwrap();
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa.handle })).unwrap();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events
+            .iter()
+            .any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.conn == a_conn && w.client == "wall-a"))
+    });
+    let st_writer = obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0].last_writer.clone();
+    assert_eq!(st_writer, Some(WriterInfo { conn: a_conn, client: "wall-a".into() }));
+
+    obs_seen.events.clear();
+    b.input(sb.handle, b"yo").unwrap();
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events
+            .iter()
+            .any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.conn == b_conn && w.client == "peer-b"))
+    });
+    let _ = drain_owner_events(&mut obs, t.handle);
+
+    // 2. `resize`, durable self re-take (with and without resize), `send_state` on new watch, and
+    //    refused `if_vacant` take do NOT increment `owner_seq` (stays 2) and emit no `EVENT owner`.
+    let _: Empty = a.request(Op::Resize(Resize { handle: sa.handle, cols: 122, rows: 36 })).unwrap();
+    let tk_noop: TakeReply = a.request(Op::Take(Take { handle: sa.handle, ..Default::default() })).unwrap();
+    assert_eq!(tk_noop.owner_seq, Some(2));
+    let tk_noop_sz: TakeReply =
+        a.request(Op::Take(Take { handle: sa.handle, cols: Some(120), rows: Some(35), ..Default::default() })).unwrap();
+    assert_eq!(tk_noop_sz.owner_seq, Some(2));
+    let err = wire_err(
+        b.request::<TakeReply>(Op::Take(Take { handle: sb.handle, if_vacant: Some(true), ..Default::default() }))
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, code::OWNED);
+    assert_eq!(err.owner, Some(want_a.clone()));
+    assert!(
+        drain_owner_events(&mut obs, t.handle).is_empty(),
+        "resize / self re-take / refused take must not emit owner"
+    );
+
+    let mut w2 = Client::connect(&d.socket, "watch-2").unwrap();
+    w2.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let sw2: SubscribeReply = w2.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(sw2.owner_seq, Some(2));
+    assert_eq!(drain_owner_events(&mut w2, t.handle), vec![(Some(want_a.clone()), Some(2), None)]);
+    let _: Empty = w2.request(Op::Unsubscribe(HandleOnly { handle: sw2.handle })).unwrap();
+    drop(w2);
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty());
+
+    // 3. Transient `take` (b over a) increments 2 -> 3; reply `owner_seq` == `EVENT owner.owner_seq`.
+    let _ = drain_owner_events(&mut b, t.handle);
+    let tk_b: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_b.owner_seq, Some(3));
+    let want_b_tr = OwnerInfo { conn: b_conn, client: "peer-b".into(), transient: true };
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_b_tr.clone()), Some(3), None)]);
+    assert_eq!(drain_owner_events(&mut b, t.handle), vec![(Some(want_b_tr.clone()), Some(3), None)]);
+
+    // Transient self re-take and resize do NOT increment (stays 3).
+    let tk_b_self: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb.handle,
+            cols: Some(50),
+            rows: Some(29),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_b_self.owner_seq, Some(3));
+    let _: Empty = b.request(Op::Resize(Resize { handle: sb.handle, cols: 52, rows: 30 })).unwrap();
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty());
+
+    // 4. Transient -> durable self-promotion is an observable owner change (`transient: true -> false`), 3 -> 4.
+    let tk_promo: TakeReply = b.request(Op::Take(Take { handle: sb.handle, ..Default::default() })).unwrap();
+    assert_eq!(tk_promo.owner_seq, Some(4));
+    let want_b_dur = OwnerInfo { conn: b_conn, client: "peer-b".into(), transient: false };
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_b_dur.clone()), Some(4), None)]);
+    assert_eq!(drain_owner_events(&mut b, t.handle), vec![(Some(want_b_dur), Some(4), None)]);
+
+    // 5. Durable `release` increments 4 -> 5; `ReleaseReply.owner_seq` == `EVENT owner.owner_seq`.
+    let rel_b: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
+    assert_eq!(rel_b.owner_seq, Some(5));
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(None, Some(5), None)]);
+    assert_eq!(drain_owner_events(&mut b, t.handle), vec![(None, Some(5), None)]);
+
+    // 6. Durable `take` from vacant increments 5 -> 6.
+    let tk_a: TakeReply =
+        a.request(Op::Take(Take { handle: sa.handle, cols: Some(120), rows: Some(35), ..Default::default() })).unwrap();
+    assert_eq!(tk_a.owner_seq, Some(6));
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_a.clone()), Some(6), None)]);
+
+    // 7. Durable `unsubscribe` of owner increments 6 -> 7; non-owner `unsubscribe` does NOT increment.
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(None, Some(7), None)]);
+
+    let _: Empty = b.request(Op::Unsubscribe(HandleOnly { handle: sb.handle })).unwrap();
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty(), "non-owner unsubscribe must not increment");
+    let sb2: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    assert_eq!(sb2.owner_seq, Some(7));
+    let _ = drain_owner_events(&mut b, t.handle);
+
+    // 8. Durable `Detach` (EOF) of owner increments 7 -> 8 -> 9; non-owner `Detach` does NOT increment.
+    let mut d_own = Client::connect(&d.socket, "durable-eof").unwrap();
+    d_own.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let d_own_conn = d_own.welcome.conn.expect("d_own conn");
+    let sd_own: SubscribeReply = d_own.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    assert_eq!(sd_own.owner_seq, Some(8));
+    let want_d = OwnerInfo { conn: d_own_conn, client: "durable-eof".into(), transient: false };
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_d), Some(8), None)]);
+
+    obs_seen.events.clear();
+    drop(d_own);
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, owner_seq: Some(9), reason: None }))
+    });
+    let owner_evs: Vec<_> = obs_seen.events.iter().filter(|e| matches!(e, Event::Owner { .. })).collect();
+    assert_eq!(owner_evs, vec![&Event::Owner { owner: None, owner_seq: Some(9), reason: None }]);
+
+    let mut d_att = Client::connect(&d.socket, "attach-eof").unwrap();
+    d_att.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let sd_att: SubscribeReply = d_att.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    assert_eq!(sd_att.owner_seq, Some(9));
+    drop(d_att);
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|ti| ti.id == "t" && ti.subscribers.iter().all(|s| s.client != "attach-eof"))
+    });
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty(), "non-owner Detach must not increment");
+
+    // 9. Transient EOF restore to vacant (no prior owner) increments 9 -> 10 -> 11.
+    let mut t_vac = Client::connect(&d.socket, "tr-vac").unwrap();
+    t_vac.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut tv_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    tv_req.transient = Some(true);
+    let stv: SubscribeReply = t_vac.request(Op::Subscribe(tv_req)).unwrap();
+    assert_eq!(stv.owner_seq, Some(10));
+    let _ = drain_owner_events(&mut obs, t.handle);
+    obs_seen.events.clear();
+    drop(t_vac);
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, owner_seq: Some(11), reason: None }))
+    });
+
+    // 10. Transient EOF restore WITH `prior_owner` reinstatement increments 11 -> 12 -> 13 -> 14.
+    let sa2: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
+    assert_eq!(sa2.owner_seq, Some(12));
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_a.clone()), Some(12), None)]);
+
+    let mut t_eof = Client::connect(&d.socket, "tr-eof").unwrap();
+    t_eof.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut te_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    te_req.transient = Some(true);
+    let ste: SubscribeReply = t_eof.request(Op::Subscribe(te_req)).unwrap();
+    assert_eq!(ste.owner_seq, Some(13));
+    let tok = ste.lease.expect("transient lease token");
+    let _ = drain_owner_events(&mut obs, t.handle);
+
+    obs_seen.events.clear();
+    drop(t_eof);
+    read_until(&mut obs, &mut obs_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+    });
+    let owner_evs: Vec<_> = obs_seen.events.iter().filter(|e| matches!(e, Event::Owner { .. })).collect();
+    assert_eq!(
+        owner_evs,
+        vec![&Event::Owner { owner: Some(want_a.clone()), owner_seq: Some(14), reason: None }],
+        "transient EOF reinstating prior_owner must increment once"
+    );
+
+    // 11. Recall (`subscribe`) + transient `unsubscribe` reinstating `prior_owner` increments 14 -> 15 -> 16.
+    let mut t_unsub = Client::connect(&d.socket, "tr-unsub").unwrap();
+    t_unsub.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut tu_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    tu_req.transient = Some(true);
+    tu_req.if_vacant = Some(true);
+    tu_req.lease = Some(tok);
+    let stu: SubscribeReply = t_unsub.request(Op::Subscribe(tu_req)).unwrap();
+    assert_eq!(stu.owner_seq, Some(15));
+    let _ = drain_owner_events(&mut obs, t.handle);
+
+    let _: Empty = t_unsub.request(Op::Unsubscribe(HandleOnly { handle: stu.handle })).unwrap();
+    drop(t_unsub);
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_a.clone()), Some(16), None)]);
+
+    // 12. Transient `release` reinstating `prior_owner` increments 16 -> 17 -> 18, matching reply & event.
+    let tk_b2: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_b2.owner_seq, Some(17));
+    let _ = drain_owner_events(&mut obs, t.handle);
+    let _ = drain_owner_events(&mut b, t.handle);
+
+    let rel_b2: ReleaseReply = b.request(Op::Release(Release { handle: sb2.handle, restore: None })).unwrap();
+    assert_eq!(rel_b2.owner_seq, Some(18));
+    assert_eq!(drain_owner_events(&mut obs, t.handle), vec![(Some(want_a.clone()), Some(18), None)]);
+    assert_eq!(drain_owner_events(&mut b, t.handle), vec![(Some(want_a.clone()), Some(18), None)]);
+
+    // 13. `owner_seq` is per-terminal: a second terminal `"t2"` starts at 1 and doesn't affect `"t"`.
+    let t2 = create(&mut obs, "t2", &["sleep", "100"], 80, 24);
+    let so_t2: SubscribeReply = obs.request(sub_req("t2", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(so_t2.owner_seq, Some(1));
+    assert_eq!(drain_owner_events(&mut obs, t2.handle), vec![(None, Some(1), None)]);
+    let sb_t2: SubscribeReply = b.request(sub_req("t2", Mode::None, Role::Own, None, None)).unwrap();
+    assert_eq!(sb_t2.owner_seq, Some(2));
+    assert_eq!(
+        drain_owner_events(&mut obs, t2.handle),
+        vec![(Some(OwnerInfo { conn: b_conn, client: "peer-b".into(), transient: false }), Some(2), None)]
+    );
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty());
+
+    // 14. Upgrade cut (`TermOp::Cut`) with active transient lease increments 18 -> 19 -> 20 ONCE and
+    //     sets `reason: Some("upgrade")`. A second cut with NO active lease emits nothing & stays 20.
+    let tk_cut: TakeReply = b
+        .request(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(48),
+            rows: Some(28),
+            transient: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(tk_cut.owner_seq, Some(19));
+    let _ = drain_owner_events(&mut obs, t.handle);
+    let _ = drain_owner_events(&mut b, t.handle);
+
+    struct ReleaseGuard {
+        fd: std::fs::File,
+        sent: bool,
+    }
+    impl ReleaseGuard {
+        fn go(&mut self) {
+            if !self.sent {
+                self.sent = true;
+                let _ = self.fd.write_all(b"go\n");
+            }
+        }
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.go();
+        }
+    }
+
+    let run_failed_cut = |d: &Daemon, tag: &str| -> (Client, std::fs::File, ReleaseGuard) {
+        let mut asker = Client::connect(&d.socket, &format!("upgrader-{tag}")).unwrap();
+        asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let entered = d.dir.join(format!("seq-cut-entered-{tag}.fifo"));
+        let release = d.dir.join(format!("seq-cut-release-{tag}.fifo"));
+        let state = d.dir.join(format!("seq-cut-trial-{tag}"));
+        for p in [&entered, &release] {
+            assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+        }
+        let mut entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&entered).unwrap();
+        let release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
+        let guard = ReleaseGuard { fd: release_fd, sent: false };
+        let wrapper = d.dir.join(format!("seq-cut-gate-{tag}.sh"));
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+                state.display(),
+                state.display(),
+                bin(),
+                entered.display(),
+                release.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _: UpgradeReply = asker
+            .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+            .unwrap();
+        let mut pfds = [rustix::event::PollFd::new(&entered_fd, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+        assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1);
+        let mut mark = [0u8; 4];
+        entered_fd.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"cut\n");
+        (asker, entered_fd, guard)
+    };
+    let finish_failed_cut = |mut asker: Client, mut guard: ReleaseGuard| {
+        guard.go();
+        loop {
+            let f = asker.next_frame().unwrap();
+            if f.stream == 0
+                && f.ty == ty::EVENT
+                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+            {
+                break;
+            }
+        }
+    };
+
+    {
+        let (asker, _entered_fd, release_fd) = run_failed_cut(&d, "reinst");
+        let mut b_seen = Seen::default();
+        obs_seen.events.clear();
+        read_until(&mut obs, &mut obs_seen, 5, |s| {
+            s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+        });
+        let obs_owner_evs: Vec<_> = obs_seen.events.iter().filter(|e| matches!(e, Event::Owner { .. })).collect();
+        assert_eq!(
+            obs_owner_evs,
+            vec![&Event::Owner { owner: Some(want_a.clone()), owner_seq: Some(20), reason: Some("upgrade".into()) }],
+            "cut must increment owner_seq exactly once and set reason: upgrade"
+        );
+        read_until(&mut b, &mut b_seen, 5, |s| {
+            s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+        });
+        let r_pos = b_seen
+            .events
+            .iter()
+            .position(|e| *e == Event::Role { role: Role::Attach, reason: Some("upgrade".into()) })
+            .unwrap();
+        let o_pos = b_seen
+            .events
+            .iter()
+            .position(|e| {
+                *e == Event::Owner { owner: Some(want_a.clone()), owner_seq: Some(20), reason: Some("upgrade".into()) }
+            })
+            .unwrap();
+        let s_pos = b_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
+        assert!(r_pos < o_pos && o_pos < s_pos);
+        finish_failed_cut(asker, release_fd);
+    }
+
+    // Cut with NO active lease (only durable owner `a`) does NOT increment `owner_seq`.
+    let _ = drain_owner_events(&mut obs, t.handle);
+    {
+        let (asker, _entered_fd, release_fd) = run_failed_cut(&d, "nolease");
+        finish_failed_cut(asker, release_fd);
+    }
+    assert!(drain_owner_events(&mut obs, t.handle).is_empty(), "cut without transient lease must not emit owner");
+    let mut chk = Client::connect(&d.socket, "chk").unwrap();
+    let max_gen1_conn = chk.welcome.conn.expect("chk conn");
+    assert!(max_gen1_conn > 5, "expected many conns in gen 1, got {max_gen1_conn}");
+    let schk: SubscribeReply = chk.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(schk.owner_seq, Some(20));
+
+    // 15. Real `g3d upgrade` (generation 1 -> 2): `WELCOME.conn` and `owner_seq` restart at 1.
+    let upg: UpgradeReply = obs.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match obs.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart, got {e}"),
+        }
+    }
+    drop(obs);
+    drop(a);
+    drop(b);
+    drop(chk);
+    drop(sf);
+
+    let mut after = d.reconnect(&instance);
+    assert_eq!(after.welcome.generation, Some(2));
+    let after_conn = after.welcome.conn.expect("gen 2 WELCOME.conn");
+    assert_eq!(after_conn, 1, "WELCOME.conn restarts at 1 in the new brain (was {max_gen1_conn} in gen 1)");
+    let sa_after: SubscribeReply = after.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(sa_after.owner_seq, Some(1), "owner_seq restarts at 1 in the new brain");
+    assert_eq!(drain_owner_events(&mut after, t.handle), vec![(None, Some(1), None)]);
+
+    // 16. Upgrade cut with NO `prior_owner` (vacant restore) increments 1 -> 2 -> 3 with `reason: "upgrade"`.
+    let mut after_tr = Client::connect(&d.socket, "gen2-tr").unwrap();
+    after_tr.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    assert_eq!(after_tr.welcome.conn, Some(2));
+    let mut tr_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
+    tr_req.transient = Some(true);
+    let str_rep: SubscribeReply = after_tr.request(Op::Subscribe(tr_req)).unwrap();
+    assert_eq!(str_rep.owner_seq, Some(2));
+    let _ = drain_owner_events(&mut after, t.handle);
+    {
+        let (asker, _entered_fd, release_fd) = run_failed_cut(&d, "vacant");
+        let mut after_seen = Seen::default();
+        read_until(&mut after, &mut after_seen, 5, |s| {
+            s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
+        });
+        let owner_evs: Vec<_> = after_seen.events.iter().filter(|e| matches!(e, Event::Owner { .. })).collect();
+        assert_eq!(
+            owner_evs,
+            vec![&Event::Owner { owner: None, owner_seq: Some(3), reason: Some("upgrade".into()) }],
+            "vacant cut must increment owner_seq once and set reason: upgrade"
+        );
+        finish_failed_cut(asker, release_fd);
+    }
+    let _ = so_t2;
+}
+
+/// (1.9) Backward compatibility for `WELCOME.conn`, `owner_seq`, and `EVENT owner.reason`:
+/// - Old 1.8 / pre-change JSON payloads omitting the new optional fields decode cleanly into
+///   `g3d_wire` types with `None` and re-encode without them.
+/// - A 1.8 client (`HELLO.proto = [1, 8]`) whose reply/event structs know nothing about `conn`,
+///   `owner_seq`, or `reason` interoperates cleanly with the live 1.9 daemon.
+#[test]
+fn protocol_1_9_old_shape_decoding_and_1_8_client_compat() {
+    use serde::Deserialize;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    // 1. New `g3d_wire` types decode old-shape payloads omitting `conn`, `owner_seq`, `reason`.
+    let w: Welcome =
+        serde_json::from_str(r#"{"proto":[1,8],"daemon":"d","engine":"e","features":["raw"],"max_frame":1024}"#)
+            .unwrap();
+    assert_eq!(w.conn, None);
+    assert!(!serde_json::to_string(&w).unwrap().contains("conn"));
+
+    let sr: SubscribeReply = serde_json::from_str(r#"{"handle":7,"role":"own","seq":3,"cols":80,"rows":24}"#).unwrap();
+    assert_eq!(sr.owner_seq, None);
+    assert!(!serde_json::to_string(&sr).unwrap().contains("owner_seq"));
+
+    let tr: TakeReply = serde_json::from_str(r#"{"role":"own"}"#).unwrap();
+    assert_eq!(tr.owner_seq, None);
+    assert!(!serde_json::to_string(&tr).unwrap().contains("owner_seq"));
+
+    let rr: ReleaseReply = serde_json::from_str(r#"{"role":"attach","cols":80,"rows":24}"#).unwrap();
+    assert_eq!(rr.owner_seq, None);
+    assert!(!serde_json::to_string(&rr).unwrap().contains("owner_seq"));
+
+    let ev_null: Event = serde_json::from_str(r#"{"ev":"owner","owner":null}"#).unwrap();
+    assert_eq!(ev_null, Event::Owner { owner: None, owner_seq: None, reason: None });
+    assert_eq!(serde_json::to_string(&ev_null).unwrap(), r#"{"ev":"owner","owner":null}"#);
+
+    let ev_owned: Event =
+        serde_json::from_str(r#"{"ev":"owner","owner":{"conn":4,"client":"old","transient":false}}"#).unwrap();
+    assert_eq!(
+        ev_owned,
+        Event::Owner {
+            owner: Some(OwnerInfo { conn: 4, client: "old".into(), transient: false }),
+            owner_seq: None,
+            reason: None,
+        }
+    );
+    let re = serde_json::to_string(&ev_owned).unwrap();
+    assert!(!re.contains("owner_seq") && !re.contains("reason"), "unexpected fields: {re}");
+
+    // 2. Old-shape client structs (ignoring unknown fields) interoperate with the live 1.9 daemon.
+    #[derive(Deserialize)]
+    struct OldWelcome {
+        proto: [u32; 2],
+        max_frame: u64,
+    }
+    #[derive(Deserialize)]
+    struct OldSubReply {
+        handle: u32,
+        role: Role,
+        cols: u16,
+        rows: u16,
+    }
+    #[derive(Deserialize)]
+    struct OldTakeReply {
+        role: Role,
+    }
+    #[derive(Deserialize)]
+    struct OldReleaseReply {
+        role: Role,
+        cols: u16,
+        rows: u16,
+    }
+    #[derive(Deserialize)]
+    struct OldOwnerEv {
+        ev: String,
+        owner: Option<OwnerInfo>,
+    }
+
+    let d = Daemon::start();
+    let mut ctl = d.client();
+    create(&mut ctl, "t", &["sleep", "100"], 80, 24);
+
+    let mut s = UnixStream::connect(&d.socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut dec = FrameDecoder::default();
+    let mut buf = [0u8; 4096];
+    let mut next = |s: &mut UnixStream| -> Frame {
+        loop {
+            if let Some(f) = dec.next_frame().unwrap() {
+                return f;
+            }
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF");
+            dec.feed(&buf[..n]);
+        }
+    };
+
+    s.write_all(&frame::encode_json(ty::HELLO, 0, &Hello { proto: [1, 8], client: "old-1.8".into() })).unwrap();
+    let wf = next(&mut s);
+    assert_eq!(wf.ty, ty::WELCOME);
+    let ow: OldWelcome = serde_json::from_slice(&wf.payload).unwrap();
+    assert_eq!(ow.proto, [1, 9]);
+    assert!(ow.max_frame > 0);
+    // Live WELCOME actually carries `conn`.
+    let nw: Welcome = serde_json::from_slice(&wf.payload).unwrap();
+    assert!(nw.conn.is_some());
+
+    let sub = Request { req: 1, op: sub_req("t", Mode::None, Role::Attach, None, None) };
+    s.write_all(&frame::encode_json(ty::REQUEST, 0, &sub)).unwrap();
+    let rf = next(&mut s);
+    assert_eq!(rf.ty, ty::REPLY);
+    let osr: OldSubReply = serde_json::from_slice(&rf.payload).unwrap();
+    assert_eq!((osr.role, osr.cols, osr.rows), (Role::Attach, 80, 24));
+
+    // Read until initial `EVENT owner` arrives and decode with old shape.
+    loop {
+        let f = next(&mut s);
+        if f.ty == ty::EVENT && f.stream == osr.handle {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            if v["ev"] == "owner" {
+                let oe: OldOwnerEv = serde_json::from_slice(&f.payload).unwrap();
+                assert_eq!(oe.ev, "owner");
+                assert_eq!(oe.owner, None);
+                break;
+            }
+        }
+    }
+
+    let tk = Request { req: 2, op: Op::Take(Take { handle: osr.handle, ..Default::default() }) };
+    s.write_all(&frame::encode_json(ty::REQUEST, 0, &tk)).unwrap();
+    loop {
+        let f = next(&mut s);
+        if f.ty == ty::REPLY {
+            let otr: OldTakeReply = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(otr.role, Role::Own);
+            break;
+        }
+    }
+
+    let rel = Request { req: 3, op: Op::Release(Release { handle: osr.handle, restore: None }) };
+    s.write_all(&frame::encode_json(ty::REQUEST, 0, &rel)).unwrap();
+    loop {
+        let f = next(&mut s);
+        if f.ty == ty::REPLY {
+            let orr: OldReleaseReply = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!((orr.role, orr.cols, orr.rows), (Role::Attach, 80, 24));
+            break;
+        }
+    }
 }

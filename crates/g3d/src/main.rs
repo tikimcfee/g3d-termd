@@ -24,7 +24,7 @@ use rustix::termios::{self, OptionalActions, Termios};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -553,8 +553,11 @@ const EXIT_OWNED: i32 = 4;
 /// What the tty held before attach, put back exactly once on the way out.
 static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
 /// Notices queued while in raw mode (e.g. a transient lease ending on upgrade or generation
-/// change), printed cleanly on stderr after leaving raw mode in [`leave`].
+/// change), printed cleanly on stderr after leaving raw mode in [`leave`] or on panic.
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Serializes [`leave`] so concurrent exit paths (e.g. a reply arriving alongside a second detach
+/// chord or signal) never call `std::process::exit` before tty restoration and stderr output finish.
+static LEAVING: Mutex<()> = Mutex::new(());
 /// Leaves the viewer's terminal as a shell expects it: any unfinished escape sequence aborted,
 /// synchronized output off, main screen, modes off, cleared.
 const RESET: &[u8] =
@@ -562,21 +565,43 @@ const RESET: &[u8] =
 \x1b[?1004l\x1b[?2004l\x1b[=0;1u\x1b[0m\x1b[H\x1b[2J";
 
 fn queue_notice(msg: String) {
-    NOTICES.lock().unwrap().push(msg);
+    NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
 }
 
-fn leave(msg: &str, code: i32) -> ! {
+/// Restores the saved tty attributes (if raw mode was entered) and prints queued notices on stderr.
+/// Idempotent: each of `SAVED` and `NOTICES` is taken once. Never panics on poisoned mutexes or
+/// closed stdio (e.g. `SIGHUP` or broken stdout pipe).
+fn restore_tty_and_notices() {
     let mut out = std::io::stdout().lock();
-    if let Some(t) = SAVED.lock().unwrap().take() {
+    if let Some(t) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = out.write_all(RESET);
         let _ = out.flush();
         let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &t);
     }
     drop(out);
-    for n in std::mem::take(&mut *NOTICES.lock().unwrap()) {
-        eprintln!("{n}");
+    let mut err = std::io::stderr().lock();
+    for n in std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = writeln!(err, "{n}");
     }
-    eprintln!("{msg}");
+    let _ = err.flush();
+}
+
+/// Installs a panic hook while attached that restores raw mode and prints queued notices before
+/// chaining to the default panic hook.
+fn install_attach_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_tty_and_notices();
+        prev(info);
+    }));
+}
+
+fn leave(msg: &str, code: i32) -> ! {
+    let _guard = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+    restore_tty_and_notices();
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{msg}");
+    let _ = err.flush();
     std::process::exit(code);
 }
 
@@ -599,7 +624,7 @@ struct TransientLease {
     token: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetachKind {
     /// 1.9 transient lease `release`: EOF on the connection already restores size and prior owner.
     TransientRelease,
@@ -608,6 +633,7 @@ enum DetachKind {
     FallbackResize(u16, u16),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DetachOutcome {
     Clean,
     RestoreFailed(String),
@@ -621,18 +647,52 @@ struct PendingDetach {
 }
 
 /// Shared connection, ownership, lease, and clean-detach state across the output, input, and
-/// `SIGWINCH` threads. Lock order when both locks are taken: `state` before `writer`.
+/// signal threads. Lock order when both locks are taken: `state` before `writer`.
 struct AttachState {
     conn_id: u64,
     handle: u32,
     connected: bool,
+    output_dead: bool,
     role: Role,
     /// Active 1.9 transient lease, when `--take --restore` was granted one by the daemon.
     transient: Option<TransientLease>,
     /// 1.8 `--take --restore` fallback: pre-take `(cols, rows)` to resize back to on clean detach.
     fallback_size: Option<(u16, u16)>,
-    /// Clean-detach request awaiting its `REPLY` or connection EOF/error on `conn_id` (no timers).
+    /// True once clean detach has begun: stops further `SIGWINCH` resizes and stdin `INPUT`.
+    detaching: bool,
+    /// Clean-detach request awaiting its `REPLY`, connection EOF/error, output-thread exit, or a
+    /// second detach chord / stdin EOF (no timers).
     pending_detach: Option<PendingDetach>,
+}
+
+/// Drop guard held by the output thread so that however it exits (normal return or panic), any
+/// in-flight `pending_detach` is taken and awakened immediately rather than hanging `rx.recv()`.
+struct OutputExitGuard<'a>(&'a Mutex<AttachState>);
+
+impl Drop for OutputExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.output_dead = true;
+        st.connected = false;
+        if let Some(p) = st.pending_detach.take() {
+            let outcome = match p.kind {
+                DetachKind::TransientRelease => DetachOutcome::Clean,
+                DetachKind::FallbackResize(cols, rows) => DetachOutcome::RestoreFailed(format!(
+                    "detached, but could not restore {cols}x{rows} (output thread ended)"
+                )),
+            };
+            let _ = p.tx.send(outcome);
+        }
+    }
+}
+
+enum DetachStart {
+    /// No reply wait needed (no lease, already disconnected, `SIGHUP`, or write error).
+    Done { msg: String, code: i32 },
+    /// Request written on `conn_id`; wait on `rx` for reply, EOF, or output-thread exit.
+    Wait { kind: DetachKind, rx: mpsc::Receiver<DetachOutcome> },
+    /// Another detach trigger already started waiting; a second chord or stdin EOF aborts the wait.
+    AlreadyDetaching(Option<DetachKind>),
 }
 
 fn has_feature(c: &Client, feat: &str) -> bool {
@@ -674,99 +734,159 @@ fn subscribe(
     }))
 }
 
-/// Sends `release` (1.9 transient lease) or fallback `resize` (1.8 `--take --restore`) on clean
-/// detach and waits strictly on events — the matching `REPLY`, or EOF/error on the connection it
-/// went out on (no timers). If a 1.8 fallback resize cannot be confirmed (disconnected, write
-/// error, EOF before reply, or daemon refusal), reports the failure and exits `1`.
-fn clean_detach(id: &str, writer: &Mutex<(u64, UnixStream)>, state: &Mutex<AttachState>) -> ! {
-    loop {
-        let setup = {
-            let mut st = state.lock().unwrap();
-            let kind = if st.role == Role::Own && st.transient.is_some() {
-                Some(DetachKind::TransientRelease)
-            } else if st.role == Role::Own
-                && let Some((cols, rows)) = st.fallback_size
-            {
-                Some(DetachKind::FallbackResize(cols, rows))
-            } else {
-                None
-            };
-            let Some(kind) = kind else {
-                drop(st);
-                leave(&format!("[detached from {id}]"), 0);
-            };
-            if !st.connected {
-                drop(st);
-                match kind {
-                    // The 1.9 connection already dropped, so termd's EOF restore already ran.
-                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
-                    DetachKind::FallbackResize(cols, rows) => {
-                        leave(&format!("g3d: {id}: detached, but could not restore {cols}x{rows} (not connected)"), 1)
-                    }
-                }
-            }
-            let (tx, rx) = mpsc::channel();
-            let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
-            let conn_id = st.conn_id;
-            let handle = st.handle;
-            st.pending_detach = Some(PendingDetach { conn_id, req, kind, tx });
-            (conn_id, handle, req, kind, rx)
-        };
-        let (conn_id, handle, req, kind, rx) = setup;
-        let op = match kind {
-            DetachKind::TransientRelease => Op::Release(Release { handle, restore: None }),
-            DetachKind::FallbackResize(cols, rows) => Op::Resize(Resize { handle, cols, rows }),
-        };
-        let payload = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
-        enum WriteRes {
-            Sent,
-            ConnChanged,
-            WriteErr(std::io::Error),
+/// Sends a `SIGWINCH` resize under the `state -> writer` lock order so it can never land after
+/// `begin_detach` sets `st.detaching = true` and writes a 1.8 fallback restore resize.
+fn send_sigwinch_resize<W: Write>(writer: &Mutex<(u64, W)>, state: &Mutex<AttachState>, cols: u16, rows: u16) -> bool {
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.connected || st.role != Role::Own || st.detaching || st.pending_detach.is_some() {
+        return false;
+    }
+    let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+    let payload =
+        frame::encode_json(ty::REQUEST, 0, &Request { req, op: Op::Resize(Resize { handle: st.handle, cols, rows }) });
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    if w.0 == st.conn_id {
+        let _ = w.1.write_all(&payload);
+        true
+    } else {
+        false
+    }
+}
+
+/// Begins a clean detach (`Ctrl-\ Ctrl-\`, stdin EOF, `SIGTERM`, or `SIGHUP`), holding `state`
+/// across the `writer` write (`state -> writer` lock order) so neither `SIGWINCH` nor a reconnect
+/// swap can interleave after `st.detaching = true`.
+///
+/// When `wait_reply` is `false` (`SIGHUP`: the terminal is gone), never waits for a reply: on 1.9
+/// the connection's EOF restores immediately; on the 1.8 fallback, writes the restore resize first.
+fn begin_detach<W: Write>(
+    id: &str,
+    writer: &Mutex<(u64, W)>,
+    state: &Mutex<AttachState>,
+    wait_reply: bool,
+) -> DetachStart {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let kind = if st.role == Role::Own && st.transient.is_some() {
+        Some(DetachKind::TransientRelease)
+    } else if st.role == Role::Own
+        && let Some((cols, rows)) = st.fallback_size
+    {
+        Some(DetachKind::FallbackResize(cols, rows))
+    } else {
+        None
+    };
+
+    if st.detaching {
+        if !wait_reply {
+            return DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 };
         }
-        let res = {
-            let mut w = writer.lock().unwrap();
-            if w.0 != conn_id {
-                WriteRes::ConnChanged
-            } else {
-                match w.1.write_all(&payload) {
-                    Ok(()) => WriteRes::Sent,
-                    Err(e) => WriteRes::WriteErr(e),
-                }
+        let active_kind = st.pending_detach.as_ref().map(|p| p.kind).or(kind);
+        return DetachStart::AlreadyDetaching(active_kind);
+    }
+
+    st.detaching = true;
+
+    let Some(kind) = kind else {
+        return DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 };
+    };
+
+    if !wait_reply {
+        match kind {
+            // 1.9: exiting closes the socket and termd's immediate EOF restore handles restoration.
+            DetachKind::TransientRelease => {
+                return DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 };
             }
-        };
-        match res {
-            WriteRes::ConnChanged => {
-                // Reconnect swapped connections right as we detached: redo on the new connection.
-                let mut st = state.lock().unwrap();
-                if st.pending_detach.as_ref().is_some_and(|p| p.req == req) {
-                    st.pending_detach = None;
+            // 1.8 fallback: send the resize-back frame before exiting, without waiting for a reply.
+            DetachKind::FallbackResize(cols, rows) => {
+                if !st.connected {
+                    return DetachStart::Done {
+                        msg: format!("g3d: {id}: detached, but could not restore {cols}x{rows} (not connected)"),
+                        code: 1,
+                    };
                 }
-                continue;
+                let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+                let payload = frame::encode_json(
+                    ty::REQUEST,
+                    0,
+                    &Request { req, op: Op::Resize(Resize { handle: st.handle, cols, rows }) },
+                );
+                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let res = if w.0 == st.conn_id {
+                    w.1.write_all(&payload)
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection changed"))
+                };
+                return match res {
+                    Ok(()) => DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 },
+                    Err(e) => DetachStart::Done {
+                        msg: format!("g3d: {id}: detached, but could not restore {cols}x{rows} ({e})"),
+                        code: 1,
+                    },
+                };
             }
-            WriteRes::WriteErr(e) => {
-                let mut st = state.lock().unwrap();
-                if st.pending_detach.as_ref().is_some_and(|p| p.req == req) {
-                    st.pending_detach = None;
-                }
-                drop(st);
-                match kind {
-                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
-                    DetachKind::FallbackResize(cols, rows) => {
-                        leave(&format!("g3d: {id}: detached, but could not restore {cols}x{rows} ({e})"), 1)
-                    }
-                }
-            }
-            WriteRes::Sent => match rx.recv() {
-                Ok(DetachOutcome::Clean) => leave(&format!("[detached from {id}]"), 0),
-                Ok(DetachOutcome::RestoreFailed(why)) => leave(&format!("g3d: {id}: {why}"), 1),
-                Err(_) => match kind {
-                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
-                    DetachKind::FallbackResize(cols, rows) => leave(
-                        &format!("g3d: {id}: detached, but could not restore {cols}x{rows} (connection closed)"),
-                        1,
-                    ),
-                },
+        }
+    }
+
+    if !st.connected || st.output_dead {
+        return match kind {
+            // The 1.9 connection already dropped (or output thread ended), so termd's EOF restore runs.
+            DetachKind::TransientRelease => DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 },
+            DetachKind::FallbackResize(cols, rows) => DetachStart::Done {
+                msg: format!("g3d: {id}: detached, but could not restore {cols}x{rows} (not connected)"),
+                code: 1,
             },
+        };
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+    let conn_id = st.conn_id;
+    let handle = st.handle;
+    let op = match kind {
+        DetachKind::TransientRelease => Op::Release(Release { handle, restore: None }),
+        DetachKind::FallbackResize(cols, rows) => Op::Resize(Resize { handle, cols, rows }),
+    };
+    let payload = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
+    let write_res = {
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(w.0, conn_id);
+        w.1.write_all(&payload)
+    };
+    match write_res {
+        Ok(()) => {
+            st.pending_detach = Some(PendingDetach { conn_id, req, kind, tx });
+            DetachStart::Wait { kind, rx }
+        }
+        Err(e) => match kind {
+            DetachKind::TransientRelease => DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 },
+            DetachKind::FallbackResize(cols, rows) => DetachStart::Done {
+                msg: format!("g3d: {id}: detached, but could not restore {cols}x{rows} ({e})"),
+                code: 1,
+            },
+        },
+    }
+}
+
+fn finish_detach_wait(id: &str, kind: DetachKind, rx: mpsc::Receiver<DetachOutcome>) -> ! {
+    match rx.recv() {
+        Ok(DetachOutcome::Clean) => leave(&format!("[detached from {id}]"), 0),
+        Ok(DetachOutcome::RestoreFailed(why)) => leave(&format!("g3d: {id}: {why}"), 1),
+        Err(_) => match kind {
+            DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
+            DetachKind::FallbackResize(cols, rows) => {
+                leave(&format!("g3d: {id}: detached, but could not restore {cols}x{rows} (connection closed)"), 1)
+            }
+        },
+    }
+}
+
+/// Called when a second `Ctrl-\ Ctrl-\` or stdin EOF arrives while waiting for the daemon's
+/// detach reply: exits `0` on 1.9 (EOF restores) and `1` on the 1.8 fallback (unconfirmed).
+fn abort_detach_wait(id: &str, kind: Option<DetachKind>) -> ! {
+    match kind {
+        None | Some(DetachKind::TransientRelease) => leave(&format!("[detached from {id}]"), 0),
+        Some(DetachKind::FallbackResize(cols, rows)) => {
+            leave(&format!("g3d: {id}: detached, but restore of {cols}x{rows} was not confirmed"), 1)
         }
     }
 }
@@ -815,6 +935,14 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         );
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
+    let write_stream = c.try_clone_stream().unwrap_or_else(|e| die(e));
+    // Install SIGTERM/SIGHUP (and SIGWINCH for owners) before entering raw mode or spawning the
+    // output thread, so signals arriving right after startup are already handled cleanly.
+    let mut sigs = vec![signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP];
+    if opts.role == Role::Own {
+        sigs.push(signal_hook::consts::SIGWINCH);
+    }
+    let mut signals = signal_hook::iterator::Signals::new(&sigs).unwrap_or_else(|e| die(format!("signals: {e}")));
     if tty {
         let saved = termios::tcgetattr(std::io::stdin()).unwrap_or_else(|e| die(format!("tty: {e}")));
         let mut raw = saved.clone();
@@ -822,30 +950,69 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &raw).unwrap_or_else(|e| die(format!("tty: {e}")));
         *SAVED.lock().unwrap() = Some(saved);
     }
-    // The connection's write side (tagged with connection epoch), handle, and shared attach state.
-    let writer: &'static Mutex<(u64, UnixStream)> =
-        Box::leak(Box::new(Mutex::new((1, c.try_clone_stream().unwrap_or_else(|e| die(e))))));
-    let handle: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(sub.handle)));
+    install_attach_panic_hook();
+    // The connection's write side (tagged with connection epoch) and shared attach state.
+    let writer: &'static Mutex<(u64, UnixStream)> = Box::leak(Box::new(Mutex::new((1, write_stream))));
     let initial_transient = (use_transient && sub.transient == Some(true))
         .then(|| TransientLease { generation: sub.generation.or(c.welcome.generation), token: sub.lease.clone() });
     let state: &'static Mutex<AttachState> = Box::leak(Box::new(Mutex::new(AttachState {
         conn_id: 1,
         handle: sub.handle,
         connected: true,
+        output_dead: false,
         role: sub.role,
         transient: initial_transient,
         fallback_size,
+        detaching: false,
         pending_detach: None,
     })));
     let name = id.to_owned();
     let target = target.clone();
 
+    // Signals: SIGWINCH follows window size; SIGTERM cleanly detaches (waiting for reply); SIGHUP
+    // cleanly detaches without waiting for a reply (1.8 sends resize-back first; 1.9 EOF restores).
+    let sig_id = id.to_owned();
+    let sig_role = opts.role;
+    std::thread::spawn(move || {
+        let mut last = if sig_role == Role::Own { local_size() } else { None };
+        for sig in signals.forever() {
+            match sig {
+                signal_hook::consts::SIGWINCH => {
+                    let now = local_size();
+                    if now != last {
+                        if let Some((cols, rows)) = now {
+                            send_sigwinch_resize(writer, state, cols, rows);
+                        }
+                        last = now;
+                    }
+                }
+                signal_hook::consts::SIGTERM => match begin_detach(&sig_id, writer, state, true) {
+                    DetachStart::Done { msg, code } => leave(&msg, code),
+                    DetachStart::Wait { kind, rx } => {
+                        let wait_id = sig_id.clone();
+                        std::thread::spawn(move || finish_detach_wait(&wait_id, kind, rx));
+                    }
+                    DetachStart::AlreadyDetaching(_) => {}
+                },
+                signal_hook::consts::SIGHUP => match begin_detach(&sig_id, writer, state, false) {
+                    DetachStart::Done { msg, code } => leave(&msg, code),
+                    DetachStart::Wait { .. } | DetachStart::AlreadyDetaching(_) => {
+                        leave(&format!("[detached from {sig_id}]"), 0)
+                    }
+                },
+                _ => {}
+            }
+        }
+    });
+
     // Output: frames → query filter → this tty.
     std::thread::spawn(move || {
+        let _exit_guard = OutputExitGuard(state);
         let mut filter = QueryFilter::new();
         let mut instance = c.welcome.instance.clone();
         let mut cur_conn_id: u64 = 1;
-        // Locked per write: leave() on the input thread needs it too.
+        let mut cur_handle: u32 = sub.handle;
+        // Locked per write: leave() on the input or signal thread needs it too.
         let out = std::io::stdout();
         let mut buf = Vec::with_capacity(64 * 1024);
         loop {
@@ -867,6 +1034,9 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                             let _ = p.tx.send(outcome);
                             return;
                         }
+                        if st.detaching {
+                            return;
+                        }
                     }
                     if why.code() == Some(code::EXITING) {
                         leave(&format!("g3d: {why}"), 0);
@@ -880,6 +1050,9 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     instance = c.welcome.instance.clone();
                     let (req_role, req_if_vacant, req_transient, req_lease, lease_ended) = {
                         let st = state.lock().unwrap();
+                        if st.detaching {
+                            return;
+                        }
                         match &st.transient {
                             Some(tl)
                                 if tl.generation.is_some()
@@ -905,7 +1078,11 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                         Ok(s) => {
                             let new_stream = c.try_clone_stream().unwrap_or_else(|e| leave(&format!("g3d: {e}"), 1));
                             let mut st = state.lock().unwrap();
+                            if st.detaching {
+                                return;
+                            }
                             cur_conn_id += 1;
+                            cur_handle = s.handle;
                             st.conn_id = cur_conn_id;
                             st.handle = s.handle;
                             st.connected = true;
@@ -921,7 +1098,6 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                             } else if req_transient {
                                 st.transient = None;
                             }
-                            handle.store(s.handle, Ordering::SeqCst);
                             *writer.lock().unwrap() = (cur_conn_id, new_stream);
                             drop(st);
                             if lease_ended {
@@ -940,7 +1116,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     continue;
                 }
             };
-            if f.stream != handle.load(Ordering::SeqCst) && f.ty != ty::REPLY {
+            if f.stream != cur_handle && f.ty != ty::REPLY {
                 continue;
             }
             buf.clear();
@@ -1019,7 +1195,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     Ok(Event::Role { role: Role::Attach, .. })
                         if {
                             let st = state.lock().unwrap();
-                            st.role == Role::Own && st.pending_detach.is_none()
+                            st.role == Role::Own && !st.detaching && st.pending_detach.is_none()
                         } =>
                     {
                         leave(&format!("[another client took {name}; attach again]"), EXIT_DEMOTED);
@@ -1028,53 +1204,29 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                 },
                 _ => {}
             }
-            let mut o = out.lock();
-            if !buf.is_empty() && (o.write_all(&buf).is_err() || o.flush().is_err()) {
-                std::process::exit(1);
+            let write_err = {
+                let mut o = out.lock();
+                if !buf.is_empty() { o.write_all(&buf).and_then(|()| o.flush()).err() } else { None }
+            };
+            if let Some(e) = write_err {
+                leave(&format!("g3d: stdout: {e}"), 1);
             }
         }
     });
 
-    // The owner follows this window's size.
-    if opts.role == Role::Own {
-        std::thread::spawn(move || {
-            let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH]).expect("SIGWINCH");
-            let mut last = local_size();
-            for _ in signals.forever() {
-                let now = local_size();
-                if now != last {
-                    if let Some((cols, rows)) = now {
-                        let target = {
-                            let st = state.lock().unwrap();
-                            (st.connected && st.role == Role::Own && st.pending_detach.is_none())
-                                .then_some((st.conn_id, st.handle))
-                        };
-                        if let Some((conn_id, h)) = target {
-                            let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
-                            let frame = frame::encode_json(
-                                ty::REQUEST,
-                                0,
-                                &Request { req, op: Op::Resize(Resize { handle: h, cols, rows }) },
-                            );
-                            let mut w = writer.lock().unwrap();
-                            if w.0 == conn_id {
-                                let _ = w.1.write_all(&frame);
-                            }
-                        }
-                    }
-                    last = now;
-                }
-            }
-        });
-    }
-
-    // Input: stdin → INPUT, minus the detach chord (the key twice).
+    // Input: stdin → INPUT, minus the detach chord (the key twice). Keeps reading stdin while a
+    // clean detach waits for its reply so a second detach chord or stdin EOF aborts the wait.
     let mut stdin = std::io::stdin().lock();
     let mut buf = [0u8; 4096];
     let mut armed = false;
     loop {
         let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => clean_detach(id, writer, state),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => match begin_detach(id, writer, state, true) {
+                DetachStart::Done { msg, code } => leave(&msg, code),
+                DetachStart::Wait { kind, rx } => finish_detach_wait(id, kind, rx),
+                DetachStart::AlreadyDetaching(kind) => abort_detach_wait(id, kind),
+            },
             Ok(n) => n,
         };
         let mut send = Vec::with_capacity(n + 1);
@@ -1082,7 +1234,15 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             if armed {
                 armed = false;
                 if b == detach {
-                    clean_detach(id, writer, state);
+                    match begin_detach(id, writer, state, true) {
+                        DetachStart::Done { msg, code } => leave(&msg, code),
+                        DetachStart::Wait { kind, rx } => {
+                            let wait_id = id.to_owned();
+                            std::thread::spawn(move || finish_detach_wait(&wait_id, kind, rx));
+                        }
+                        DetachStart::AlreadyDetaching(kind) => abort_detach_wait(id, kind),
+                    }
+                    continue;
                 }
                 send.push(detach);
             }
@@ -1099,8 +1259,14 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             continue;
         }
         if !send.is_empty() {
-            // While reconnecting this writes to the closed connection and the keys are dropped.
-            let _ = writer.lock().unwrap().1.write_all(&frame::encode(ty::INPUT, handle.load(Ordering::SeqCst), &send));
+            // Hold `state -> writer` so keys typed during detach or reconnect are dropped cleanly.
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.detaching && st.connected {
+                let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                if w.0 == st.conn_id {
+                    let _ = w.1.write_all(&frame::encode(ty::INPUT, st.handle, &send));
+                }
+            }
         }
     }
 }
@@ -1379,5 +1545,320 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
             Reconnect::Failed(gone) => die(gone),
         };
         instance = c.welcome.instance.clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn make_state(transient: bool, fallback: Option<(u16, u16)>) -> AttachState {
+        AttachState {
+            conn_id: 1,
+            handle: 7,
+            connected: true,
+            output_dead: false,
+            role: Role::Own,
+            transient: transient.then(|| TransientLease { generation: Some(1), token: Some("tok-1".into()) }),
+            fallback_size: fallback,
+            detaching: false,
+            pending_detach: None,
+        }
+    }
+
+    /// Output thread ending during a detach (by normal return OR by panic) must always take
+    /// `pending_detach` via `OutputExitGuard` and wake `rx.recv()` immediately, and any detach
+    /// started after the output thread has ended must return `Done` immediately.
+    #[test]
+    fn output_exit_guard_wakes_pending_detach_on_return_and_panic() {
+        for (transient, fallback, do_panic) in
+            [(true, None, false), (true, None, true), (false, Some((120, 35)), false), (false, Some((120, 35)), true)]
+        {
+            let state = Arc::new(Mutex::new(make_state(transient, fallback)));
+            let writer = Mutex::new((1u64, Vec::<u8>::new()));
+            let DetachStart::Wait { rx, .. } = begin_detach("t", &writer, &state, true) else {
+                panic!("expected DetachStart::Wait");
+            };
+            let st_out = Arc::clone(&state);
+            let h = std::thread::spawn(move || {
+                let _guard = OutputExitGuard(&st_out);
+                if do_panic {
+                    panic!("simulated output-thread panic during detach");
+                }
+                // Early return without manually resolving `pending_detach`.
+            });
+            let _ = h.join();
+
+            let outcome =
+                rx.recv_timeout(Duration::from_secs(2)).expect("pending_detach hung after output thread exit");
+            if transient {
+                assert_eq!(outcome, DetachOutcome::Clean);
+            } else {
+                match outcome {
+                    DetachOutcome::RestoreFailed(why) => {
+                        assert!(why.contains("120x35") && why.contains("output thread ended"), "unexpected: {why}");
+                    }
+                    other => panic!("expected RestoreFailed, got {other:?}"),
+                }
+            }
+            let st = state.lock().unwrap();
+            assert!(st.output_dead);
+            assert!(!st.connected);
+            assert!(st.pending_detach.is_none());
+        }
+
+        // Output thread already dead BEFORE detach starts: never waits on `rx.recv()`.
+        for (transient, fallback, want_code) in [(true, None, 0), (false, Some((120, 35)), 1)] {
+            let state = Mutex::new(make_state(transient, fallback));
+            let writer = Mutex::new((1u64, Vec::<u8>::new()));
+            {
+                let _guard = OutputExitGuard(&state);
+            }
+            match begin_detach("t", &writer, &state, true) {
+                DetachStart::Done { code, .. } => assert_eq!(code, want_code),
+                _ => panic!("detach after dead output thread must not block waiting for a reply"),
+            }
+        }
+    }
+
+    /// `SIGWINCH` resize and `begin_detach` both hold `state` before `writer`, so a window resize
+    /// can never land on the wire after a 1.8 fallback restore `Resize(120, 35)`.
+    #[test]
+    fn sigwinch_resize_cannot_interleave_after_clean_detach_fallback_resize() {
+        struct GateWriter {
+            buf: Vec<u8>,
+            /// When set, signals `entered` on the first `write_all` and waits on `release`.
+            gate: Option<(Arc<Barrier>, Arc<Barrier>)>,
+        }
+        impl Write for GateWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some((entered, release)) = self.gate.take() {
+                    entered.wait();
+                    release.wait();
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let decode_resizes = |bytes: &[u8]| -> Vec<(u16, u16)> {
+            let mut dec = FrameDecoder::default();
+            dec.feed(bytes);
+            let mut out = Vec::new();
+            while let Some(f) = dec.next_frame().unwrap() {
+                let req: Request = serde_json::from_slice(&f.payload).unwrap();
+                if let Op::Resize(Resize { cols, rows, .. }) = req.op {
+                    out.push((cols, rows));
+                }
+            }
+            out
+        };
+
+        // Case 1: `begin_detach` enters first and pauses inside `write_all`; concurrent SIGWINCH
+        // must wait on `state`, see `detaching == true`, and write nothing after (120, 35).
+        {
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let state = Arc::new(Mutex::new(make_state(false, Some((120, 35)))));
+            let writer = Arc::new(Mutex::new((
+                1u64,
+                GateWriter { buf: Vec::new(), gate: Some((Arc::clone(&entered), Arc::clone(&release))) },
+            )));
+            let st_d = Arc::clone(&state);
+            let w_d = Arc::clone(&writer);
+            let t_det = std::thread::spawn(move || {
+                assert!(matches!(begin_detach("t", &w_d, &st_d, true), DetachStart::Wait { .. }));
+            });
+            // Wait until `begin_detach` is inside `writer.write_all` (holding `state` + `writer`).
+            entered.wait();
+            let st_s = Arc::clone(&state);
+            let w_s = Arc::clone(&writer);
+            let t_sig = std::thread::spawn(move || send_sigwinch_resize(&w_s, &st_s, 50, 30));
+            release.wait();
+            t_det.join().unwrap();
+            assert!(!t_sig.join().unwrap(), "SIGWINCH must not write after begin_detach started");
+            assert_eq!(decode_resizes(&writer.lock().unwrap().1.buf), vec![(120, 35)]);
+        }
+
+        // Case 2: `send_sigwinch_resize` enters first and pauses inside `write_all`; concurrent
+        // `begin_detach` waits on `state`, so (50, 30) lands strictly BEFORE restore (120, 35).
+        {
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let state = Arc::new(Mutex::new(make_state(false, Some((120, 35)))));
+            let writer = Arc::new(Mutex::new((
+                1u64,
+                GateWriter { buf: Vec::new(), gate: Some((Arc::clone(&entered), Arc::clone(&release))) },
+            )));
+            let st_s = Arc::clone(&state);
+            let w_s = Arc::clone(&writer);
+            let t_sig = std::thread::spawn(move || send_sigwinch_resize(&w_s, &st_s, 50, 30));
+            entered.wait();
+            let st_d = Arc::clone(&state);
+            let w_d = Arc::clone(&writer);
+            let t_det = std::thread::spawn(move || {
+                assert!(matches!(begin_detach("t", &w_d, &st_d, true), DetachStart::Wait { .. }));
+            });
+            release.wait();
+            assert!(t_sig.join().unwrap());
+            t_det.join().unwrap();
+            assert_eq!(decode_resizes(&writer.lock().unwrap().1.buf), vec![(50, 30), (120, 35)]);
+        }
+    }
+
+    const PANIC_CHILD_ENV: &str = "G3D_UNIT_PANIC_CHILD_MODE";
+
+    /// Helper invoked only as a child process on a real PTY by
+    /// [`panic_hook_and_output_thread_panic_restore_raw_tty`].
+    #[test]
+    fn panic_hook_child_helper() {
+        let Ok(mode) = std::env::var(PANIC_CHILD_ENV) else {
+            return;
+        };
+        let saved = termios::tcgetattr(std::io::stdin()).unwrap();
+        let mut raw = saved.clone();
+        raw.make_raw();
+        termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &raw).unwrap();
+        *SAVED.lock().unwrap() = Some(saved);
+        queue_notice("g3d: t: transient lease ended (queued notice)".into());
+        install_attach_panic_hook();
+
+        match mode.as_str() {
+            "direct" => panic!("boom-in-raw-mode"),
+            "detach-1.8" | "detach-1.9" => {
+                let transient = mode == "detach-1.9";
+                let fallback = (!transient).then_some((120, 35));
+                let state: &'static Mutex<AttachState> =
+                    Box::leak(Box::new(Mutex::new(make_state(transient, fallback))));
+                let writer = Mutex::new((1u64, Vec::<u8>::new()));
+                let DetachStart::Wait { kind, rx } = begin_detach("t", &writer, state, true) else {
+                    panic!("expected Wait");
+                };
+                std::thread::spawn(move || {
+                    let _guard = OutputExitGuard(state);
+                    panic!("output-thread-boom");
+                });
+                finish_detach_wait("t", kind, rx);
+            }
+            other => panic!("unknown mode {other}"),
+        }
+    }
+
+    /// Runs `panic_hook_child_helper` on a real raw-mode PTY (event-driven `poll(2)`, no sleeps)
+    /// and verifies:
+    /// 1. Direct panic restores cooked mode (`ICANON | ECHO`), emits `RESET`, prints queued
+    ///    notices BEFORE chaining to the default panic hook, and exits non-zero.
+    /// 2. Output-thread panic during clean detach (both 1.9 and 1.8 fallback) wakes `rx.recv()`
+    ///    immediately via `OutputExitGuard`, restores cooked mode, prints queued notices, and
+    ///    exits `0` (1.9) or `1` with `"output thread ended"` (1.8) without hanging.
+    #[test]
+    fn panic_hook_and_output_thread_panic_restore_raw_tty() {
+        use rustix::fd::{AsFd, BorrowedFd};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::LocalModes;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let run_on_pty = |mode: &str| -> (Option<i32>, Vec<u8>, LocalModes) {
+            let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+            grantpt(&master).unwrap();
+            unlockpt(&master).unwrap();
+            let name = ptsname(&master, Vec::new()).unwrap();
+            let slave = rustix::fs::open(
+                name.as_c_str(),
+                rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "tests::panic_hook_child_helper", "--nocapture"])
+                .env(PANIC_CHILD_ENV, mode)
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave));
+            unsafe {
+                cmd.pre_exec(|| {
+                    rustix::process::setsid()?;
+                    rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            drop(cmd);
+            rustix::fs::fcntl_setfl(master.as_fd(), rustix::fs::OFlags::NONBLOCK).unwrap();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "child ({mode}) hung; seen: {:?}", String::from_utf8_lossy(&seen));
+                let mut pfd = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll: {}", std::io::Error::last_os_error());
+                }
+                assert!(rc > 0, "child ({mode}) hung; seen: {:?}", String::from_utf8_lossy(&seen));
+                match rustix::io::read(&master, &mut buf) {
+                    Ok(0) | Err(rustix::io::Errno::IO) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(rustix::io::Errno::AGAIN)
+                        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 =>
+                    {
+                        break;
+                    }
+                    Err(rustix::io::Errno::AGAIN) => {}
+                    Err(e) => panic!("read master: {e}"),
+                }
+            }
+            let status = child.wait().unwrap();
+            let modes = termios::tcgetattr(&master).unwrap().local_modes;
+            (status.code(), seen, modes)
+        };
+
+        // 1. Direct panic while in raw mode.
+        let (code, seen, modes) = run_on_pty("direct");
+        let text = String::from_utf8_lossy(&seen);
+        assert_ne!(code, Some(0), "panic must exit non-zero: {text:?}");
+        assert!(
+            modes.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "tty must be restored to cooked mode: {modes:?}"
+        );
+        assert!(seen.windows(RESET.len()).any(|w| w == RESET), "RESET must be written on panic");
+        let notice_pos = text.find("transient lease ended (queued notice)").expect("queued notice missing");
+        let panic_pos = text.find("boom-in-raw-mode").expect("default panic hook output missing");
+        assert!(notice_pos < panic_pos, "queued notice must print before default panic hook:\n{text}");
+
+        // 2. Output-thread panic during 1.8 fallback clean detach: exits 1, no hang, tty restored.
+        let (code, seen, modes) = run_on_pty("detach-1.8");
+        let text = String::from_utf8_lossy(&seen);
+        assert_eq!(code, Some(1), "1.8 output-thread panic during detach must exit 1: {text:?}");
+        assert!(
+            modes.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "tty must be restored to cooked mode: {modes:?}"
+        );
+        assert!(text.contains("transient lease ended (queued notice)"), "queued notice missing: {text:?}");
+        assert!(text.contains("output-thread-boom"), "panic hook output missing: {text:?}");
+        assert!(text.contains("output thread ended"), "restore-failed message missing: {text:?}");
+
+        // 3. Output-thread panic during 1.9 transient clean detach: exits 0, no hang, tty restored.
+        let (code, seen, modes) = run_on_pty("detach-1.9");
+        let text = String::from_utf8_lossy(&seen);
+        assert_eq!(code, Some(0), "1.9 output-thread panic during detach must exit 0: {text:?}");
+        assert!(
+            modes.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "tty must be restored to cooked mode: {modes:?}"
+        );
+        assert!(text.contains("[detached from t]"), "detach notice missing: {text:?}");
     }
 }

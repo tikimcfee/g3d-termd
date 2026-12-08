@@ -2503,3 +2503,594 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// While waiting for a clean-detach `release` (1.9) or fallback `resize` (1.8) reply from a daemon
+/// that keeps the connection open without answering, `g3d attach` keeps reading stdin so a second
+/// `Ctrl-\ Ctrl-\` or stdin EOF immediately ends the wait:
+/// - exits `0` on 1.9 (connection EOF restores immediately);
+/// - exits `1` on the 1.8 fallback, saying the restore was not confirmed.
+#[test]
+fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
+    use g3d_wire::frame::{self, ty};
+    use rustix::termios::LocalModes;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let dir = mkdtemp("g3d-det-abort");
+    let sock = dir.join("termd-det.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+
+    let (req_tx, req_rx) = mpsc::channel::<&'static str>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let srv = std::thread::spawn(move || {
+        let welcome_19 = Welcome {
+            proto: [1, 9],
+            daemon: "g3d-termd/test-1.9".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "transient_take".into(), "release".into(), "take_if_vacant".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-19-hang".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        let welcome_18 = Welcome {
+            proto: [1, 8],
+            daemon: "g3d-termd/test-1.8".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "view".into(), "capture".into(), "status".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-18-hang".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        let list_reply = ListReply {
+            terminals: vec![TermInfo {
+                id: "t".into(),
+                handle: 7,
+                pid: 42,
+                argv: vec!["sh".into()],
+                cwd: "/".into(),
+                cols: 120,
+                rows: 35,
+                title: String::new(),
+                alt: false,
+                seq: 5,
+                created_at: 0,
+                subscribers: SubscriberCounts::default(),
+                owner: None,
+            }],
+        };
+
+        let serve_hung_19 = |ln: &UnixListener, tag: &'static str| {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_19)).unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            let sr = SubscribeReply {
+                handle: 7,
+                cols: 48,
+                rows: 28,
+                seq: 5,
+                role: Role::Own,
+                transient: Some(true),
+                generation: Some(1),
+                lease: Some("tok-hang".into()),
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+            let rel: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rel.op, Op::Release(Release { handle: 7, restore: None })));
+            // Signal test that `release` arrived, then keep the socket open WITHOUT replying.
+            req_tx.send(tag).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+
+        let serve_hung_18 = |ln: &UnixListener, tag: &'static str| {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::List));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &list_reply }))
+                .unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            let sr = SubscribeReply {
+                handle: 7,
+                cols: 48,
+                rows: 28,
+                seq: 5,
+                role: Role::Own,
+                transient: None,
+                generation: None,
+                lease: None,
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            // Signal test that fallback `resize` arrived, then keep socket open WITHOUT replying.
+            req_tx.send(tag).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+
+        serve_hung_19(&ln, "chord-19");
+        serve_hung_18(&ln, "chord-18");
+        serve_hung_19(&ln, "eof-19");
+        serve_hung_18(&ln, "eof-18");
+    });
+
+    // 1. 1.9 + second Ctrl-\ Ctrl-\ on a hung daemon -> exits 0, cooked mode restored.
+    let mut c1 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    c1.expect_poll(b"READY", 5);
+    c1.type_(b"\x1c\x1c");
+    assert_eq!(req_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "chord-19");
+    c1.type_(b"\x1c\x1c");
+    let st1 = c1.wait_exit_event(5);
+    let m1 = rustix::termios::tcgetattr(&c1.master).unwrap().local_modes;
+    done_tx.send(()).unwrap();
+    let out1 = String::from_utf8_lossy(&c1.seen);
+    assert_eq!(st1.code(), Some(0), "1.9 second detach chord must exit 0; output: {out1:?}");
+    assert!(m1.contains(LocalModes::ICANON | LocalModes::ECHO), "tty must be restored: {m1:?}");
+    assert!(out1.contains("[detached from t]"), "expected detach notice: {out1:?}");
+
+    // 2. 1.8 fallback + second Ctrl-\ Ctrl-\ on a hung daemon -> exits 1, cooked mode restored.
+    let mut c2 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    c2.expect_poll(b"READY", 5);
+    c2.type_(b"\x1c\x1c");
+    assert_eq!(req_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "chord-18");
+    c2.type_(b"\x1c\x1c");
+    let st2 = c2.wait_exit_event(5);
+    let m2 = rustix::termios::tcgetattr(&c2.master).unwrap().local_modes;
+    done_tx.send(()).unwrap();
+    let out2 = String::from_utf8_lossy(&c2.seen);
+    assert_eq!(st2.code(), Some(1), "1.8 second detach chord must exit 1; output: {out2:?}");
+    assert!(m2.contains(LocalModes::ICANON | LocalModes::ECHO), "tty must be restored: {m2:?}");
+    assert!(
+        out2.contains("120x35") && out2.contains("not confirmed"),
+        "expected unconfirmed-restore error, got: {out2:?}"
+    );
+
+    // Helper for piped-stdin EOF abort while waiting for detach reply.
+    let run_piped_eof = |want_tag: &'static str| -> (Option<i32>, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.arg("--socket")
+            .arg(&sock)
+            .args(["attach", "t", "--take", "--restore"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut got = Vec::new();
+        let mut b = [0u8; 256];
+        while !got.windows(5).any(|w| w == b"READY") {
+            let n = stdout.read(&mut b).unwrap();
+            assert!(n > 0, "stdout closed before READY");
+            got.extend_from_slice(&b[..n]);
+        }
+        stdin.write_all(b"\x1c\x1c").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(req_rx.recv_timeout(Duration::from_secs(5)).unwrap(), want_tag);
+        // Close stdin (EOF) while the detach reply is still pending.
+        drop(stdin);
+        let mut err_buf = String::new();
+        stderr.read_to_string(&mut err_buf).unwrap();
+        let st = child.wait().unwrap();
+        done_tx.send(()).unwrap();
+        (st.code(), err_buf)
+    };
+
+    // 3. 1.9 + stdin EOF while waiting -> exits 0.
+    let (code3, err3) = run_piped_eof("eof-19");
+    assert_eq!(code3, Some(0), "1.9 stdin EOF while waiting must exit 0; stderr: {err3:?}");
+    assert!(err3.contains("[detached from t]"), "expected detach notice: {err3:?}");
+
+    // 4. 1.8 fallback + stdin EOF while waiting -> exits 1 with unconfirmed-restore error.
+    let (code4, err4) = run_piped_eof("eof-18");
+    assert_eq!(code4, Some(1), "1.8 stdin EOF while waiting must exit 1; stderr: {err4:?}");
+    assert!(
+        err4.contains("120x35") && err4.contains("not confirmed"),
+        "expected unconfirmed-restore error, got: {err4:?}"
+    );
+
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stdout write error in `g3d attach`'s output thread must exit through `leave()` (restoring the
+/// tty if raw mode is active, printing any queued lease-ended notices, and reporting the stdout
+/// error on stderr) rather than calling `std::process::exit(1)` directly.
+#[test]
+fn attach_stdout_write_error_goes_through_leave() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let dir = mkdtemp("g3d-stdout-err");
+    let sock = dir.join("termd-out.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let (send_fail_tx, send_fail_rx) = mpsc::channel::<()>();
+
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = ln.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut dec = FrameDecoder::default();
+        assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+        let welcome = Welcome {
+            proto: [1, 9],
+            daemon: "g3d-termd/test-1.9".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "transient_take".into(), "release".into(), "take_if_vacant".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-out".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
+        let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+        assert!(matches!(req.op, Op::Subscribe(_)));
+        let sr = SubscribeReply {
+            handle: 7,
+            cols: 48,
+            rows: 28,
+            seq: 5,
+            role: Role::Own,
+            transient: Some(true),
+            generation: Some(1),
+            lease: Some("tok-out".into()),
+        };
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+        s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY")).unwrap();
+        // Queue a lease-ended notice via `EVENT role { attach, reason: "upgrade" }`, then send a
+        // marker OUTPUT so the test knows the notice is queued before closing stdout.
+        s.write_all(&frame::encode_json(
+            ty::EVENT,
+            7,
+            &Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
+        ))
+        .unwrap();
+        s.write_all(&frame::encode_output(7, 6, b"QUEUED")).unwrap();
+
+        send_fail_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = s.write_all(&frame::encode_output(7, 12, b"BROKEN_PIPE_TRIGGER"));
+    });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    cmd.arg("--socket")
+        .arg(&sock)
+        .args(["attach", "t", "--take", "--restore"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 256];
+    while !seen.windows(6).any(|w| w == b"QUEUED") {
+        let n = stdout.read(&mut buf).unwrap();
+        assert!(n > 0, "stdout ended before QUEUED");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // Close stdout read end, then have the daemon push another OUTPUT frame -> EPIPE on stdout.
+    drop(stdout);
+    send_fail_tx.send(()).unwrap();
+
+    let mut err_text = String::new();
+    stderr.read_to_string(&mut err_text).unwrap();
+    let st = child.wait().unwrap();
+    assert_eq!(st.code(), Some(1), "stdout write error must exit 1; stderr: {err_text:?}");
+    assert!(
+        err_text.contains("transient lease ended"),
+        "stdout write error must flush queued notices via leave(); stderr: {err_text:?}"
+    );
+    assert!(err_text.contains("g3d: stdout:"), "stdout write error must print error via leave(); stderr: {err_text:?}");
+
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SIGTERM` and `SIGHUP` on `g3d attach` go through clean detach and `leave()` (restoring cooked
+/// mode and printing queued notices):
+/// - 1.9 daemon: both `SIGTERM` (waits for `release` reply) and `SIGHUP` (exits without waiting;
+///   connection EOF restores) restore size + prior owner, restore cooked tty mode, and exit `0`.
+/// - 1.8 fallback: `SIGTERM` sends restore resize and waits for its reply (`0` on ok, `1` on
+///   refusal); `SIGHUP` sends the restore resize first and exits `0` immediately without waiting.
+/// - `SIGTERM` after a queued lease-ended notice prints the notice cleanly through `leave()`.
+#[test]
+fn attach_sigterm_and_sighup_clean_detach_through_leave() {
+    use g3d_wire::frame::{self, ty};
+    use rustix::termios::LocalModes;
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    // Part 1: Real 1.9 daemon with prior owner `wall-a` at 120x35.
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub_wall: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    for (sig, label) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGHUP, "SIGHUP")] {
+        let mut a = Outer::spawn_with(&d.socket, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+            scrub_attach_env(cmd);
+        });
+        a.expect_poll(b"READY", 5);
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
+        wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
+
+        let before = rustix::termios::tcgetattr(&a.master).unwrap().local_modes;
+        assert!(!before.contains(LocalModes::ICANON), "{label}: expected raw mode while attached: {before:?}");
+
+        unsafe { libc::kill(a.child.id() as i32, sig) };
+        let st = a.wait_exit_event(5);
+        let after = rustix::termios::tcgetattr(&a.master).unwrap().local_modes;
+        let out = String::from_utf8_lossy(&a.seen);
+        assert_eq!(
+            st.code(),
+            Some(0),
+            "1.9 {label} must clean-detach with exit 0 (not signal); status={st:?}, out={out:?}"
+        );
+        assert!(
+            after.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "1.9 {label} must restore cooked mode: {after:?}"
+        );
+        assert!(out.contains("[detached from t]"), "1.9 {label} missing detach message: {out:?}");
+
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
+        wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
+    }
+    drop(wall);
+    drop(d);
+
+    // Part 2: Mock 1.8 & 1.9 daemon covering 1.8 SIGTERM (ok + refused), 1.8 SIGHUP (sends
+    // resize-back without waiting for a reply), and SIGTERM flushing queued notices via leave().
+    let dir = mkdtemp("g3d-sig-mock");
+    let sock = dir.join("termd-sig.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+    let (hup_rz_tx, hup_rz_rx) = mpsc::channel::<()>();
+    let (hup_done_tx, hup_done_rx) = mpsc::channel::<()>();
+
+    let srv = std::thread::spawn(move || {
+        let welcome_18 = Welcome {
+            proto: [1, 8],
+            daemon: "g3d-termd/test-1.8".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "view".into(), "capture".into(), "status".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-18-sig".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        let list_reply = ListReply {
+            terminals: vec![TermInfo {
+                id: "t".into(),
+                handle: 7,
+                pid: 42,
+                argv: vec!["sh".into()],
+                cwd: "/".into(),
+                cols: 120,
+                rows: 35,
+                title: String::new(),
+                alt: false,
+                seq: 5,
+                created_at: 0,
+                subscribers: SubscriberCounts::default(),
+                owner: None,
+            }],
+        };
+        let sub_18 = SubscribeReply {
+            handle: 7,
+            cols: 48,
+            rows: 28,
+            seq: 5,
+            role: Role::Own,
+            transient: None,
+            generation: None,
+            lease: None,
+        };
+
+        let handshake_18 = |ln: &UnixListener| {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::List));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &list_reply }))
+                .unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_18 })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+            (s, dec)
+        };
+
+        // 2a-i: 1.8 SIGTERM with ok: true resize reply.
+        {
+            let (mut s, mut dec) = handshake_18(&ln);
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: rz.req, ok: true, body: &Empty {} }))
+                .unwrap();
+        }
+
+        // 2a-ii: 1.8 SIGTERM with refused resize reply -> exit 1.
+        {
+            let (mut s, mut dec) = handshake_18(&ln);
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            let err = ReplyErr { req: rz.req, ok: false, error: WireError::new(code::TOO_LARGE, "refused on sigterm") };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &err)).unwrap();
+        }
+
+        // 2b: 1.8 SIGHUP -> g3d sends fallback Resize(120, 35) first and exits WITHOUT waiting
+        // for a reply (keep socket open with no reply until g3d has already exited!).
+        {
+            let (mut s, mut dec) = handshake_18(&ln);
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            hup_rz_tx.send(()).unwrap();
+            hup_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        // 2c: 1.9 SIGTERM after queued notice prints queued notice via leave().
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            let welcome_19 = Welcome {
+                proto: [1, 9],
+                daemon: "g3d-termd/test-1.9".into(),
+                engine: "test".into(),
+                ns: Some("test".into()),
+                pid: Some(1),
+                features: vec!["raw".into(), "transient_take".into(), "release".into(), "take_if_vacant".into()],
+                max_frame: 1 << 20,
+                instance: Some("inst-19-sig".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_19)).unwrap();
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            let sr = SubscribeReply {
+                handle: 7,
+                cols: 48,
+                rows: 28,
+                seq: 5,
+                role: Role::Own,
+                transient: Some(true),
+                generation: Some(1),
+                lease: Some("tok-sig".into()),
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+            s.write_all(&frame::encode_json(
+                ty::EVENT,
+                7,
+                &Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
+            ))
+            .unwrap();
+            s.write_all(&frame::encode_output(7, 6, b"UPG_QUEUED")).unwrap();
+            // Keep socket open until g3d exits on SIGTERM.
+            let mut b = [0u8; 64];
+            let _ = std::io::Read::read(&mut s, &mut b);
+        }
+    });
+
+    // 2a-i: 1.8 SIGTERM (ok).
+    let mut s1 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    s1.expect_poll(b"READY", 5);
+    unsafe { libc::kill(s1.child.id() as i32, libc::SIGTERM) };
+    let st1 = s1.wait_exit_event(5);
+    let m1 = rustix::termios::tcgetattr(&s1.master).unwrap().local_modes;
+    assert_eq!(st1.code(), Some(0), "1.8 SIGTERM (ok) must exit 0: {:?}", String::from_utf8_lossy(&s1.seen));
+    assert!(m1.contains(LocalModes::ICANON | LocalModes::ECHO));
+
+    // 2a-ii: 1.8 SIGTERM (refused).
+    let mut s2 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    s2.expect_poll(b"READY", 5);
+    unsafe { libc::kill(s2.child.id() as i32, libc::SIGTERM) };
+    let st2 = s2.wait_exit_event(5);
+    let m2 = rustix::termios::tcgetattr(&s2.master).unwrap().local_modes;
+    let out2 = String::from_utf8_lossy(&s2.seen);
+    assert_eq!(st2.code(), Some(1), "1.8 SIGTERM (refused) must exit 1: {out2:?}");
+    assert!(m2.contains(LocalModes::ICANON | LocalModes::ECHO));
+    assert!(out2.contains("could not restore 120x35"), "expected restore-failed message: {out2:?}");
+
+    // 2b: 1.8 SIGHUP sends Resize(120, 35) first and exits 0 without waiting for a reply.
+    let mut s3 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    s3.expect_poll(b"READY", 5);
+    unsafe { libc::kill(s3.child.id() as i32, libc::SIGHUP) };
+    let st3 = s3.wait_exit_event(5);
+    let m3 = rustix::termios::tcgetattr(&s3.master).unwrap().local_modes;
+    hup_rz_rx.recv_timeout(Duration::from_secs(5)).expect("1.8 SIGHUP must send fallback Resize(120, 35) before exit");
+    hup_done_tx.send(()).unwrap();
+    assert_eq!(
+        st3.code(),
+        Some(0),
+        "1.8 SIGHUP must exit 0 without waiting for reply: {:?}",
+        String::from_utf8_lossy(&s3.seen)
+    );
+    assert!(m3.contains(LocalModes::ICANON | LocalModes::ECHO));
+
+    // 2c: SIGTERM prints queued notice via leave().
+    let mut s4 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    s4.expect_poll(b"UPG_QUEUED", 5);
+    unsafe { libc::kill(s4.child.id() as i32, libc::SIGTERM) };
+    let st4 = s4.wait_exit_event(5);
+    let m4 = rustix::termios::tcgetattr(&s4.master).unwrap().local_modes;
+    let out4 = String::from_utf8_lossy(&s4.seen);
+    assert_eq!(st4.code(), Some(0), "SIGTERM with queued notice must exit 0: {out4:?}");
+    assert!(m4.contains(LocalModes::ICANON | LocalModes::ECHO));
+    assert!(out4.contains("transient lease ended"), "SIGTERM must print queued notices via leave(): {out4:?}");
+    assert!(out4.contains("[detached from t]"), "SIGTERM missing detach message: {out4:?}");
+
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

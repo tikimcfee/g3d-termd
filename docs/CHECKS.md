@@ -53,7 +53,9 @@ temporary directory.
   reports, wheel and daemon query replies, timerless `mouse_grab` with per-connection `last_cell`
   and synthesized releases on EOF/`SIGKILL`/takeover/cut — including failed and successful
   upgrades with a grab held, per-button `cut_released` across a failed upgrade, level-switch
-  `?1000l` under `?1002` + `XTRESTORE` safety, tracking off+on in a single read, real and
+  `?1000l` under `?1002` + `XTRESTORE` safety, tracking off+on in a single read (plus a fixed-seed
+  50k-case differential fuzz of `MouseResetScanner` against `libghostty-vt::Terminal::is_mouse_tracking`,
+  covering non-ground `0x9B` CSI and `0xA0..=0xFF` high bytes inside CSI params), real and
   synthesized releases accepted past `input_max`, and `EVENT role { role: "attach", reason: "upgrade" }` on cut — and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an

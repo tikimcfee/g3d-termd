@@ -4062,7 +4062,7 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
 
     let wrapper = d.dir.join("cut-gate.sh");
     let script = format!(
-        "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+        "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nline=\nwhile [ \"$line\" != go ]; do\n  read -r line < '{}' || true\ndone\nexit 1\n",
         state.display(),
         state.display(),
         bin(),
@@ -4462,7 +4462,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nline=\nwhile [ \"$line\" != go ]; do\n  read -r line < '{}' || true\ndone\nexit 1\n",
             state.display(),
             state.display(),
             bin(),
@@ -6355,7 +6355,7 @@ fn welcome_conn_and_owner_seq_across_transitions_cut_and_upgrade() {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nline=\nwhile [ \"$line\" != go ]; do\n  read -r line < '{}' || true\ndone\nexit 1\n",
                 state.display(),
                 state.display(),
                 bin(),
@@ -6832,9 +6832,9 @@ fn user_kill_racing_upgrade_cut_waits_for_resume() {
     let mut obs = Client::connect(&d.socket, "obs").unwrap();
     obs.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let script = format!(
-        "got=0; trap 'got=1; kill $sp 2>/dev/null; printf h > {}' HUP; trap '' TERM; \
+        "got=0; trap 'trap \"\" HUP; got=1; kill $sp 2>/dev/null; printf h > \"{}\"' HUP; trap '' TERM; \
          sleep 60 & sp=$!; printf READY; while [ $got = 0 ]; do wait $sp 2>/dev/null; done; \
-         read _ < {}; exit 0",
+         line=; while [ \"$line\" != go ]; do read -r line < '{}' || true; done; exit 0",
         hup_fifo.display(),
         exit_fifo.display()
     );
@@ -6869,7 +6869,7 @@ fn user_kill_racing_upgrade_cut_waits_for_resume() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nline=\nwhile [ \"$line\" != go ]; do\n  read -r line < '{}' || true\ndone\nexit 1\n",
             state.display(),
             state.display(),
             bin(),

@@ -308,18 +308,23 @@ fn holder_exits(d: &mut Daemon, secs: u64) -> bool {
 
 #[test]
 fn sigterm_during_a_holder_upgrades_commit_ends_the_namespace() {
-    let mut d = Daemon::start();
+    let mut d = Daemon::start_env(
+        &["--idle-exit", "0"],
+        &[
+            ("G3D_TERMD_TEST_COMMIT_ENTERED_FILE", "commit-entered.fifo"),
+            ("G3D_TERMD_TEST_COMMIT_HOLD_FILE", "commit-hold.fifo"),
+        ],
+    );
+    let mut gate = CommitGate::new(&d.dir);
     let mut c = d.client();
     let holder = d.pid();
     let a = create(&mut c, "a", &["sleep", "1791"], 40, 5);
     create(&mut c, "b", &["cat"], 40, 5);
-    // A client that never reads nor closes: the old brain drains it for its full second after the
-    // commit, the window a SIGTERM lands in.
-    let _idle = d.client();
     let next = d.dir.join("g3d-termd-next");
     std::fs::copy(bin(), &next).unwrap();
     let _: UpgradeReply = c.request(holder_upgrade(&next)).unwrap();
-    wait_until(15, "the commit's drain", || d.log().contains("upgrade: handed over; closing"));
+    // Hold the committing brain on the FIFO seam so SIGTERM lands deterministically before re-exec.
+    gate.wait_entered(15);
     // SAFETY: SIGTERM to the holder this test started.
     unsafe { libc::kill(holder as i32, libc::SIGTERM) };
     let ended = holder_exits(&mut d, 8);

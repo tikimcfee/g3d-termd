@@ -567,8 +567,7 @@ impl Hub {
         for x in f.values() {
             let mut head = Vec::with_capacity(frame::HEADER_LEN);
             frame::put_header(&mut head, ty::EVENT, 0, body.len());
-            x.out.frame([head, body.to_vec()].concat());
-            x.out.close_after_drain();
+            x.out.frame_and_close_after_drain([head, body.to_vec()].concat());
         }
         f.keys().copied().collect()
     }

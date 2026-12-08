@@ -1293,10 +1293,10 @@ impl Owner {
             }
             self.resync_drained();
             if let Some(e) = self.exit
-                && !self.cut
+                && (!self.cut || self.killing.is_some())
             {
                 // The program exited. Take what it left in the PTY, then close.
-                while !self.eof && self.read_once(&mut buf) == Some(true) {}
+                while !self.eof && !self.cut && self.read_once(&mut buf) == Some(true) {}
                 self.finish(Some(e));
                 return;
             }

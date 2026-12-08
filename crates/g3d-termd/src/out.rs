@@ -5,9 +5,11 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::task::{Context, Poll};
+use tokio::sync::{Notify, watch};
 
 /// A lossy subscriber whose queue would pass this is dropped and, once drained, resynced
 /// (`--lossy-queue`).
@@ -163,12 +165,26 @@ struct Q {
     close_after: bool,
 }
 
-#[derive(Default)]
 pub struct ConnOut {
     q: Mutex<Q>,
     notify: Notify,
-    /// The writer has ended: everything it was going to write is in the socket, or it failed.
-    written_out: AtomicBool,
+    /// Signals `true` once the writer has ended: everything it was going to write is in the
+    /// socket (and `SHUT_WR` sent), or it failed.
+    flushed: watch::Sender<bool>,
+    /// Cumulative bytes accepted by the underlying socket (`poll_write` returning `Ok(n)`),
+    /// so drain backstops detect forward progress without polling.
+    written_bytes: watch::Sender<u64>,
+}
+
+impl Default for ConnOut {
+    fn default() -> Self {
+        Self {
+            q: Mutex::new(Q::default()),
+            notify: Notify::new(),
+            flushed: watch::Sender::new(false),
+            written_bytes: watch::Sender::new(0),
+        }
+    }
 }
 
 impl ConnOut {
@@ -243,6 +259,18 @@ impl ConnOut {
         self.notify.notify_one();
     }
 
+    /// Queues one final connection-level frame and marks the queue to close after draining under
+    /// one lock, so no concurrent owner event or status push can land behind it.
+    pub fn frame_and_close_after_drain(&self, bytes: Vec<u8>) {
+        let mut q = self.q.lock().unwrap();
+        if !q.closed && !q.close_after {
+            q.items.push_back(Item { head: bytes, body: None, sub: None, kind: Kind::Keep });
+        }
+        q.close_after = true;
+        drop(q);
+        self.notify.notify_one();
+    }
+
     /// The frames queued and not yet taken by a writer, each whole (for unit tests).
     #[cfg(test)]
     pub fn queued_frames(&self) -> Vec<Vec<u8>> {
@@ -258,13 +286,36 @@ impl ConnOut {
     /// `ERROR`, a follower's last document) has been handed to the socket, where the peer can
     /// read it even once this process has gone.
     pub fn written_out(&self) -> bool {
-        self.written_out.load(SeqCst)
+        *self.flushed.borrow()
+    }
+
+    /// Subscribes to the writer-finished signal (`true` once `run_writer` exits).
+    pub fn subscribe_flushed(&self) -> watch::Receiver<bool> {
+        self.flushed.subscribe()
+    }
+
+    /// Subscribes to the cumulative count of bytes written into the socket.
+    pub fn subscribe_progress(&self) -> watch::Receiver<u64> {
+        self.written_bytes.subscribe()
+    }
+
+    /// Waits until the writer has finished flushing and shut down (or exited on error).
+    pub async fn wait_flushed(&self) {
+        let mut rx = self.flushed.subscribe();
+        let _ = rx.wait_for(|&done| done).await;
     }
 
     /// Writes the queue to `w` until the connection closes.
     pub async fn run_writer<W: tokio::io::AsyncWrite + Unpin>(&self, w: W) {
+        struct FlushGuard<'a>(&'a watch::Sender<bool>);
+        impl Drop for FlushGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _guard = FlushGuard(&self.flushed);
+        let w = CountingWriter { inner: w, progress: &self.written_bytes, written: 0 };
         self.write_queue(w).await;
-        self.written_out.store(true, SeqCst);
     }
 
     async fn write_queue<W: tokio::io::AsyncWrite + Unpin>(&self, w: W) {
@@ -321,5 +372,32 @@ impl ConnOut {
                 return;
             }
         }
+    }
+}
+
+struct CountingWriter<'a, W> {
+    inner: W,
+    progress: &'a watch::Sender<u64>,
+    written: u64,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingWriter<'_, W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.written = self.written.saturating_add(n as u64);
+            let _ = self.progress.send(self.written);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

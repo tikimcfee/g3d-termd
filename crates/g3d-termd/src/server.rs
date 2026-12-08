@@ -43,6 +43,15 @@ pub fn snapshot_engine() -> String {
 /// Test hook: the brain's heartbeat to the holder stops (the watchdog test).
 pub static WEDGED: AtomicBool = AtomicBool::new(false);
 
+/// Only timer in the cut path: transport-only backstop for a socket that stopped draining.
+const DRAIN_STALL_CAP: Duration = Duration::from_secs(1);
+
+struct OutEntry {
+    out: Arc<ConnOut>,
+    /// Sanitized `HELLO.client` name (empty until `HELLO` is received).
+    client: String,
+}
+
 pub struct Server {
     pub reg: Arc<Registry>,
     hold: Arc<Hold>,
@@ -50,8 +59,8 @@ pub struct Server {
     next_conn: AtomicU64,
     create_lock: tokio::sync::Mutex<()>,
     uid: u32,
-    /// Every open connection's queue, for the upgrade's `ERROR restart`.
-    outs: Mutex<HashMap<u64, Arc<ConnOut>>>,
+    /// Every open connection's queue and sanitized `HELLO.client`, for farewells and `ERROR restart`.
+    outs: Mutex<HashMap<u64, OutEntry>>,
     accepting: watch::Sender<bool>,
     /// The running upgrade's inbox for the holder's `candidate`, `commit`, `upgrade_abort`.
     upgrade_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
@@ -65,6 +74,9 @@ pub struct Server {
     /// `busy` from here on. Set under `create_lock`, so a create already running has its terminal
     /// in the registry before the leaving ends every terminal.
     leaving: AtomicBool,
+    /// True once an upgrade has received `commit` and is flushing `ERROR restart`: prevents
+    /// connection teardown from sending spurious `Detach` owner events into sibling queues.
+    committing: AtomicBool,
     /// The descriptors this brain holds that are no terminal's and no connection's, counted
     /// once at its start: what the arithmetic of its limit starts from (`room_for_another`).
     fd_base: u64,
@@ -122,6 +134,70 @@ impl Server {
         self.leaving.store(true, SeqCst);
         true
     }
+
+    fn snapshot_outs(&self) -> Vec<(u64, String, Arc<ConnOut>)> {
+        self.outs.lock().unwrap().iter().map(|(&id, e)| (id, e.client.clone(), e.out.clone())).collect()
+    }
+}
+
+/// Waits for `out`'s writer to flush its final frames and send `SHUT_WR`, or returns `false` if
+/// no bytes move to the socket for `DRAIN_STALL_CAP` (restarting the bound whenever bytes move).
+async fn wait_flushed_or_stalled(out: &ConnOut) -> bool {
+    wait_flushed_or_stalled_for(out, DRAIN_STALL_CAP).await
+}
+
+async fn wait_flushed_or_stalled_for(out: &ConnOut, cap: Duration) -> bool {
+    let mut flushed = out.subscribe_flushed();
+    if *flushed.borrow_and_update() {
+        return true;
+    }
+    let mut progress = out.subscribe_progress();
+    let _ = *progress.borrow_and_update();
+    let sleep = tokio::time::sleep(cap);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            res = flushed.changed() => {
+                if res.is_err() || *flushed.borrow_and_update() {
+                    return true;
+                }
+            }
+            res = progress.changed() => {
+                if res.is_ok() {
+                    let _ = *progress.borrow_and_update();
+                    sleep.as_mut().reset(tokio::time::Instant::now() + cap);
+                } else {
+                    return *flushed.borrow_and_update();
+                }
+            }
+            () = &mut sleep => {
+                return *flushed.borrow_and_update();
+            }
+        }
+    }
+}
+
+/// Waits concurrently for every connection in `outs` to flush its final frames into its socket
+/// (and send `SHUT_WR`), logging any connection that stops making write progress for
+/// `DRAIN_STALL_CAP`.
+async fn drain_outs(outs: &[(u64, String, Arc<ConnOut>)], context: &str) {
+    let mut pending = tokio::task::JoinSet::new();
+    for (id, client, out) in outs {
+        if out.written_out() {
+            continue;
+        }
+        let (id, client, out) = (*id, client.clone(), out.clone());
+        pending.spawn(async move { (id, client, wait_flushed_or_stalled(&out).await) });
+    }
+    while let Some(res) = pending.join_next().await {
+        if let Ok((id, client, false)) = res {
+            let who = if client.is_empty() { "unnamed" } else { &client };
+            crate::log(&format!(
+                "{context}: connection {id} ({who}) stopped draining for {DRAIN_STALL_CAP:?}; closing"
+            ));
+        }
+    }
 }
 
 /// The `ERROR` a connection gets when the namespace leaves on purpose (protocol 1.6): it is told
@@ -144,7 +220,7 @@ async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
     // The holder removes the socket and releases the namespace now, not when this brain has gone:
     // a client after this point finds nothing (ENOENT) and may start a new daemon at once.
     srv.hold.send(&json!({"m": "exit_namespace", "why": why}), &[]);
-    let outs: Vec<(u64, Arc<ConnOut>)> = srv.outs.lock().unwrap().iter().map(|(id, o)| (*id, o.clone())).collect();
+    let outs = srv.snapshot_outs();
     // A follower of the terminal set hears it in a `namespace` event, a follower of the status
     // document in its last document (both, for a connection that follows both: the event first),
     // and every other connection in an `ERROR`. Who followed is what each farewell says it told,
@@ -157,19 +233,15 @@ async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
         told.insert(*id);
         o.close_after_drain();
     }
-    for (id, o) in &outs {
+    for (id, _, o) in &outs {
         if !told.contains(id) {
             // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
-            o.frame(exiting(reason));
-            o.close_after_drain();
+            o.frame_and_close_after_drain(exiting(reason));
         }
     }
     // Gone once each has its last frame in its socket (it reads it after this process has left);
-    // a peer that isn't reading doesn't keep the namespace past a second.
-    let until = Instant::now() + Duration::from_secs(1);
-    while outs.iter().any(|(_, o)| !o.written_out()) && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // a peer whose socket buffer stopped draining doesn't keep the namespace past DRAIN_STALL_CAP.
+    drain_outs(&outs, "exit").await;
     std::process::exit(0);
 }
 
@@ -550,6 +622,7 @@ async fn run(
         passive: AtomicUsize::new(0),
         env,
         leaving: AtomicBool::new(false),
+        committing: AtomicBool::new(false),
         fd_base,
     });
 
@@ -790,8 +863,7 @@ fn is_disallowed_client_char(c: char) -> bool {
 }
 
 fn fatal(out: &ConnOut, code: &str, message: impl Into<String>) -> Flow {
-    out.frame(frame::encode_json(ty::ERROR, 0, &WireError::new(code, message)));
-    out.close_after_drain();
+    out.frame_and_close_after_drain(frame::encode_json(ty::ERROR, 0, &WireError::new(code, message)));
     Flow::Close
 }
 
@@ -830,13 +902,16 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         active: false,
         pasting: HashMap::new(),
     };
-    srv.outs.lock().unwrap().insert(c.id, out.clone());
+    srv.outs.lock().unwrap().insert(c.id, OutEntry { out: out.clone(), client: String::new() });
     let mut dec = FrameDecoder::default();
     let mut buf = vec![0u8; 64 * 1024];
     'conn: loop {
-        let n = match rd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let n = tokio::select! {
+            r = rd.read(&mut buf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
+            () = out.wait_flushed() => break,
         };
         dec.feed(&buf[..n]);
         loop {
@@ -861,14 +936,17 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
             }
         }
     }
+    drop(rd);
     srv.outs.lock().unwrap().remove(&c.id);
     srv.hub.conn_closed(c.id);
     srv.reg.feed.unfollow(c.id);
     if c.passive {
         srv.passive.fetch_sub(1, SeqCst);
     }
-    for t in c.subs.values() {
-        owner::detach(t, c.id);
+    if !srv.committing.load(SeqCst) {
+        for t in c.subs.values() {
+            owner::detach(t, c.id);
+        }
     }
     out.close_after_drain();
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
@@ -892,6 +970,9 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
         }
         c.hello = true;
         c.client = sanitize_client(&hello.client);
+        if let Some(entry) = srv.outs.lock().unwrap().get_mut(&c.id) {
+            entry.client = c.client.clone();
+        }
         srv.hub.conn_open(c.id, &c.client, c.pid);
         let hw = &srv.hold.welcome;
         let w = Welcome {
@@ -1353,21 +1434,54 @@ async fn upgrade(srv: Arc<Server>, binary: Option<String>, holder: bool, asker: 
         let why = m.get("why").and_then(Value::as_str).unwrap_or("?").to_owned();
         return upgrade_failed(&srv, &asker, why).await;
     }
-    let outs: Vec<Arc<ConnOut>> = srv.outs.lock().unwrap().values().cloned().collect();
+    srv.committing.store(true, SeqCst);
+    let outs = srv.snapshot_outs();
     crate::log(&format!("upgrade: handed over; closing {} connection(s) with ERROR restart", outs.len()));
-    for o in &outs {
-        o.frame(frame::encode_json(
-            ty::ERROR,
-            0,
-            &WireError::new(code::RESTART, "termd's engine is being replaced; reconnect now"),
-        ));
-        o.close_after_drain();
+    let restart = frame::encode_json(
+        ty::ERROR,
+        0,
+        &WireError::new(code::RESTART, "termd's engine is being replaced; reconnect now"),
+    );
+    for (_, _, o) in &outs {
+        o.frame_and_close_after_drain(restart.clone());
     }
-    let until = Instant::now() + Duration::from_secs(1);
-    while srv.conns.load(SeqCst) > 0 && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    drain_outs(&outs, "upgrade").await;
+    #[cfg(feature = "test-hooks")]
+    test_commit_hold().await;
     std::process::exit(0);
+}
+
+/// Test hook (armed only under `test-hooks` + `G3D_TERMD_TEST_HOOKS=1`): holds the committing
+/// brain before exit until a byte (or EOF) arrives on `G3D_TERMD_TEST_COMMIT_HOLD_FILE` (a FIFO),
+/// optionally writing `"commit\n"` to `G3D_TERMD_TEST_COMMIT_ENTERED_FILE` first so tests wake
+/// event-driven without sleeps or log polling.
+#[cfg(feature = "test-hooks")]
+async fn test_commit_hold() {
+    if !crate::test_hooks_armed() {
+        return;
+    }
+    let Ok(hold_path) = std::env::var("G3D_TERMD_TEST_COMMIT_HOLD_FILE") else {
+        return;
+    };
+    if !std::path::Path::new(&hold_path).exists() {
+        return;
+    }
+    let entered_path = std::env::var("G3D_TERMD_TEST_COMMIT_ENTERED_FILE").ok();
+    crate::log(&format!("test hook: {hold_path} exists; holding commit before exit"));
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        if let Some(ep) = entered_path
+            && std::path::Path::new(&ep).exists()
+            && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&ep)
+        {
+            let _ = f.write_all(b"commit\n");
+        }
+        if let Ok(mut f) = std::fs::File::open(&hold_path) {
+            let mut b = [0u8; 1];
+            let _ = f.read(&mut b);
+        }
+    })
+    .await;
 }
 
 async fn next(rx: &mut mpsc::UnboundedReceiver<Value>, wait: Duration) -> Option<Value> {
@@ -1392,7 +1506,10 @@ async fn upgrade_failed(srv: &Arc<Server>, asker: &Arc<ConnOut>, why: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_client;
+    use super::{ConnOut, sanitize_client, wait_flushed_or_stalled_for};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
 
     #[test]
     fn sanitize_client_strips_controls_bidi_format_and_clips_on_char_boundary() {
@@ -1425,5 +1542,70 @@ mod tests {
         let out = sanitize_client(&with_bidi);
         assert_eq!(out.len(), 128);
         assert_eq!(out, format!("[31m{}tail", "x".repeat(120)));
+    }
+
+    #[tokio::test]
+    async fn wait_flushed_completes_immediately_for_idle_unread_peer() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let (_rd, wr) = server.into_split();
+        let out = ConnOut::new();
+        let writer = {
+            let out = out.clone();
+            tokio::spawn(async move { out.run_writer(wr).await })
+        };
+        let t0 = Instant::now();
+        out.frame_and_close_after_drain(b"final-frame".to_vec());
+        // Peer has NOT read or closed yet; flush still finishes immediately into its socket buffer.
+        assert!(wait_flushed_or_stalled_for(&out, Duration::from_secs(1)).await);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        writer.await.unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"final-frame");
+    }
+
+    #[tokio::test]
+    async fn wait_flushed_reports_stall_when_socket_buffer_stops_draining() {
+        let (server, _stuck_peer) = tokio::io::duplex(64);
+        let out = ConnOut::new();
+        let _writer = {
+            let out = out.clone();
+            tokio::spawn(async move { out.run_writer(server).await })
+        };
+        out.frame_and_close_after_drain(vec![b'x'; 256]);
+        let cap = Duration::from_millis(60);
+        let t0 = Instant::now();
+        assert!(!wait_flushed_or_stalled_for(&out, cap).await);
+        assert!(t0.elapsed() >= cap);
+        assert!(!out.written_out());
+    }
+
+    #[tokio::test]
+    async fn wait_flushed_restarts_stall_bound_while_bytes_keep_moving() {
+        let (server, mut slow_peer) = tokio::io::duplex(64);
+        let out = ConnOut::new();
+        let writer = {
+            let out = out.clone();
+            tokio::spawn(async move { out.run_writer(server).await })
+        };
+        // 512 bytes over a 64-byte pipe, read 64 bytes every 25 ms (~200 ms total > 80 ms cap).
+        let payload = vec![b'y'; 512];
+        out.frame_and_close_after_drain(payload.clone());
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 64];
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let n = slow_peer.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+            }
+            got
+        });
+        assert!(wait_flushed_or_stalled_for(&out, Duration::from_millis(120)).await);
+        writer.await.unwrap();
+        assert_eq!(reader.await.unwrap(), payload);
     }
 }

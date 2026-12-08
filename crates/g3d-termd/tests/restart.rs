@@ -427,8 +427,16 @@ fn an_upgrade_to_another_engine_hands_over_by_repaint() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_candidate_that_dies_after_the_commit_leaves_a_handoff_to_restore() {
-    let d = Daemon::start_env(&["--idle-exit", "0"], &[("G3D_TERMD_TEST_CANDIDATE_DIES_FILE", "candidate-dies")]);
+    let d = Daemon::start_env(
+        &["--idle-exit", "0"],
+        &[
+            ("G3D_TERMD_TEST_CANDIDATE_DIES_FILE", "candidate-dies"),
+            ("G3D_TERMD_TEST_COMMIT_ENTERED_FILE", "commit-entered.fifo"),
+            ("G3D_TERMD_TEST_COMMIT_HOLD_FILE", "commit-hold.fifo"),
+        ],
+    );
     std::fs::write(d.dir.join("candidate-dies"), "").unwrap();
+    let mut gate = CommitGate::new(&d.dir);
     let mut c = d.client();
     let instance = c.welcome.instance.clone().unwrap();
     create(&mut c, "cat", &["cat"], 40, 5);
@@ -436,10 +444,13 @@ fn a_candidate_that_dies_after_the_commit_leaves_a_handoff_to_restore() {
     c.input(s.handle, b"handed\n").unwrap();
     let mut seen = Seen::default();
     read_until(&mut c, &mut seen, 10, |s| tail_contains(&s.output, b"handed\r\nhanded"));
-    // `c` stays connected and unread: the committing brain waits for it (up to 1 s) before it
-    // exits, so the candidate's death lands between the commit and the old brain's exit.
+    // Hold the committing brain on the FIFO seam so the candidate's death (100 ms after ready)
+    // deterministically lands between commit and the old brain's exit.
     let mut u = d.client();
     let _: UpgradeReply = u.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    gate.wait_entered(15);
+    wait_until(15, "candidate death after commit", || d.log().contains("after the running brain committed"));
+    gate.release();
     let mut n = d.reconnect(&instance);
     wait_until(15, "a brain after the upgrade", || {
         n = d.reconnect(&instance);

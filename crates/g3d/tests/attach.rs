@@ -644,7 +644,27 @@ fn the_socket_path_does_not_depend_on_the_environment() {
 /// claiming every terminal carried over.
 #[test]
 fn upgrade_says_so_when_the_namespace_ends_during_it() {
-    let mut d = Daemon::start();
+    use std::io::{Read, Write};
+    let mut d = Daemon::spawn(&["--env-source", "daemon"], |cmd, dir| {
+        cmd.env("G3D_TERMD_TEST_HOOKS", "1")
+            .env("G3D_TERMD_TEST_COMMIT_ENTERED_FILE", dir.join("commit-entered.fifo"))
+            .env("G3D_TERMD_TEST_COMMIT_HOLD_FILE", dir.join("commit-hold.fifo"));
+    });
+    let entered_path = d.dir.join("commit-entered.fifo");
+    let hold_path = d.dir.join("commit-hold.fifo");
+    for p in [&entered_path, &hold_path] {
+        assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+    let mut entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
+    let hold = std::fs::OpenOptions::new().read(true).write(true).open(&hold_path).unwrap();
+    struct ReleaseHold(std::fs::File);
+    impl Drop for ReleaseHold {
+        fn drop(&mut self) {
+            let _ = self.0.write_all(b"g");
+        }
+    }
+    let _hold_guard = ReleaseHold(hold);
+
     let mut c = Client::connect(&d.socket, "test").unwrap();
     let _: CreateReply = c
         .request(Op::Create(Create {
@@ -655,8 +675,6 @@ fn upgrade_says_so_when_the_namespace_ends_during_it() {
             ..Default::default()
         }))
         .unwrap();
-    // A client that never reads nor closes holds the old brain's drain open for its second.
-    let _idle = Client::connect(&d.socket, "idle").unwrap();
     let out = d.dir.join("upgrade.out");
     let mut up = Command::new(env!("CARGO_BIN_EXE_g3d"))
         .arg("--socket")
@@ -666,21 +684,15 @@ fn upgrade_says_so_when_the_namespace_ends_during_it() {
         .stderr(std::fs::File::create(d.dir.join("upgrade.err")).unwrap())
         .spawn()
         .unwrap();
-    let log = d.dir.join("daemon.log");
-    let until = Instant::now() + Duration::from_secs(15);
-    while !std::fs::read_to_string(&log).unwrap_or_default().contains("upgrade: handed over; closing") {
-        assert!(Instant::now() < until, "no commit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Wait event-driven on the FIFO seam so SIGTERM lands deterministically during commit.
+    let mut pfds = [rustix::event::PollFd::new(&entered, rustix::event::PollFlags::IN)];
+    let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "no commit");
+    let mut mark = [0u8; 7];
+    entered.read_exact(&mut mark).unwrap();
+    assert_eq!(&mark, b"commit\n");
     unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) };
-    let at = Instant::now();
-    let st = loop {
-        if let Some(st) = up.try_wait().unwrap() {
-            break st;
-        }
-        assert!(at.elapsed() < Duration::from_secs(10), "g3d upgrade waits on a namespace that ended");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let st = up.wait().unwrap();
     let err = std::fs::read_to_string(d.dir.join("upgrade.err")).unwrap();
     assert!(!st.success(), "it claimed success: {}", std::fs::read_to_string(&out).unwrap());
     assert!(err.contains("the namespace ended meanwhile"), "{err}");

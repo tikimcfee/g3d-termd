@@ -423,3 +423,49 @@ pub const SOURCE_SAID: &str = "terminal environment: the session's from launchd 
 pub const SOURCE_VIA: &str = "systemd-user";
 #[cfg(not(target_os = "macos"))]
 pub const SOURCE_SAID: &str = "terminal environment: the session's from the systemd user manager";
+
+/// Event-driven FIFO gate for `G3D_TERMD_TEST_COMMIT_ENTERED_FILE` /
+/// `G3D_TERMD_TEST_COMMIT_HOLD_FILE`: wakes the test once the committing brain has flushed
+/// `ERROR restart`, and holds its exit until `release()` (or drop) without sleeps.
+pub struct CommitGate {
+    entered: std::fs::File,
+    hold: std::fs::File,
+    released: bool,
+}
+
+impl CommitGate {
+    pub fn new(dir: &std::path::Path) -> Self {
+        let entered_path = dir.join("commit-entered.fifo");
+        let hold_path = dir.join("commit-hold.fifo");
+        for p in [&entered_path, &hold_path] {
+            assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+        }
+        let entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
+        let hold = std::fs::OpenOptions::new().read(true).write(true).open(&hold_path).unwrap();
+        Self { entered, hold, released: false }
+    }
+
+    pub fn wait_entered(&mut self, secs: u64) {
+        use std::io::Read;
+        let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
+        assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for commit");
+        let mut mark = [0u8; 7];
+        self.entered.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"commit\n");
+    }
+
+    pub fn release(&mut self) {
+        use std::io::Write;
+        if !self.released {
+            self.released = true;
+            let _ = self.hold.write_all(b"g");
+        }
+    }
+}
+
+impl Drop for CommitGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}

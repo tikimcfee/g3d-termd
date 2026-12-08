@@ -5245,8 +5245,12 @@ fn protocol_1_9_mouse_grab_failed_and_successful_upgrade() {
     assert_eq!(obs2.welcome.generation, Some(2));
     let _so2 = subscribe(&mut obs2, "m", Role::Watch, None);
     let mut seen2 = Seen::default();
-    let want_upg_rel = hex(b"\x1b[<0;4;5m");
-    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.bytes, &want_upg_rel));
+    let want_upg_rel = String::from_utf8(hex(b"\x1b[<0;4;5m")).unwrap();
+    // Replay through a VT viewer: a fast upgrade can subscribe mid-sequence so the prefix lands in
+    // `REPAINT` (followed by its cursor/mode trailer) and the rest in `OUTPUT`.
+    read_until(&mut obs2, &mut seen2, 10, |s| {
+        plain(&viewer(80, 24, &s.bytes)).replace('\n', "").contains(&want_upg_rel)
+    });
 }
 
 /// (1.9) Mouse tracking turned OFF and back ON in one `printf` (`\x1b[?1002l\x1b[?1002h`) clears
@@ -6623,4 +6627,138 @@ fn protocol_1_9_old_shape_decoding_and_1_8_client_compat() {
             break;
         }
     }
+}
+
+/// Live `upgrade` must not wait a fixed 1 s on idle connections that never read or close (such as
+/// a `mode: none` input subscriber or a connection left idle after `WELCOME`): once `ERROR restart`
+/// is flushed into each socket buffer and `SHUT_WR` is sent, the old brain exits immediately and
+/// generation 2 serves far below 1 s while the idle peers can still read `ERROR restart` afterwards.
+#[test]
+fn upgrade_does_not_wait_on_idle_mode_none_subscriber() {
+    let d = Daemon::start();
+    let mut setup = Client::connect(&d.socket, "setup").unwrap();
+    setup.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let instance = setup.welcome.instance.clone().unwrap();
+    create(&mut setup, "t", &["sleep", "100"], 80, 24);
+    drop(setup);
+
+    // 1. An idle `mode: none` subscriber that never reads after `SubscribeReply`.
+    let mut idle_sub = Client::connect(&d.socket, "idle-mode-none").unwrap();
+    idle_sub.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: SubscribeReply = idle_sub.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+
+    // 2. A connection left completely idle after `WELCOME` (never reads or sends again).
+    let mut idle_hello = Client::connect(&d.socket, "idle-hello-only").unwrap();
+    idle_hello.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let t0 = Instant::now();
+    let upg: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match asker.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart on upgrader, got {e}"),
+        }
+    }
+    drop(asker);
+
+    // Neither idle client is read or dropped; connect directly to the holder's shared listener
+    // (blocks event-driven until generation 2 accepts and answers WELCOME).
+    let after = Client::connect(&d.socket, "after-upgrade").unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(after.welcome.instance.as_deref(), Some(instance.as_str()));
+    assert_eq!(after.welcome.generation, Some(2));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "upgrade with idle mode-none subscriber took {elapsed:?} (expected < 500 ms)\n{}",
+        d.log()
+    );
+    assert!(
+        !d.log().contains("stopped draining"),
+        "idle connections with free socket buffer must not trigger the stall backstop:\n{}",
+        d.log()
+    );
+
+    // Even after the old brain exited and generation 2 is serving, both idle connections still
+    // read their buffered `ERROR restart` cleanly.
+    for (name, client) in [("idle_sub", &mut idle_sub), ("idle_hello", &mut idle_hello)] {
+        loop {
+            match client.next_frame() {
+                Ok(_) => {}
+                Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+                Err(e) => panic!("{name}: expected buffered ERROR restart, got {e}"),
+            }
+        }
+    }
+}
+
+/// A client that stops reading with a full kernel socket buffer (detected event-driven via
+/// `flow == "blocked"` on `status_follow`, no sleeps or `SIGSTOP`) hits the transport-only
+/// no-progress stall backstop so the upgrade still finishes, and the daemon log identifies the
+/// stalled connection by its `conn` id and sanitized `HELLO.client`.
+#[test]
+fn upgrade_completes_when_stuck_client_has_full_buffer_and_logs_client() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+        "--block-high",
+        "65536",
+        "--block-low",
+        "16384",
+    ]);
+    let mut setup = Client::connect(&d.socket, "setup").unwrap();
+    setup.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let instance = setup.welcome.instance.clone().unwrap();
+    create(&mut setup, "flood", &["yes", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], 80, 24);
+    drop(setup);
+
+    let mut sf = follow_status(&d);
+
+    // Connect with control/bidi characters in `HELLO.client` to verify log sanitization too.
+    let mut stuck = Client::connect(&d.socket, "\u{202e}stuck-viewer\n1").unwrap();
+    stuck.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let stuck_conn = stuck.welcome.conn.expect("stuck WELCOME.conn");
+    let _: SubscribeReply = stuck.request(sub_req("flood", Mode::Raw, Role::Own, Some(Flow::Block), None)).unwrap();
+
+    // Stop reading `stuck` and wait event-driven until its socket buffer is full and `ConnOut`
+    // crosses `block_high` (`flow == "blocked"`).
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "flood" && t.flow == "blocked"));
+
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let upg: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match asker.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart on upgrader, got {e}"),
+        }
+    }
+    drop(asker);
+    drop(sf);
+
+    // Keep `stuck` open and unread; the no-progress stall backstop ends the old brain so
+    // generation 2 serves without hanging forever.
+    let mut after = Client::connect(&d.socket, "after-stuck-upgrade").unwrap();
+    after.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    assert_eq!(after.welcome.instance.as_deref(), Some(instance.as_str()));
+    assert_eq!(after.welcome.generation, Some(2));
+    let list: ListReply = after.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "flood"), "flood terminal carried over");
+
+    let log = d.log();
+    let want = format!("upgrade: connection {stuck_conn} (stuck-viewer1) stopped draining");
+    assert!(log.contains(&want), "expected stalled-connection log `{want}` in:\n{log}");
+    assert!(!log.contains('\u{202e}'), "unsanitized bidi character leaked into log:\n{log}");
+    assert!(!log.contains("(upgrader) stopped draining"), "healthy upgrader should not stall:\n{log}");
+    drop(stuck);
 }

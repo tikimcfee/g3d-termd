@@ -40,7 +40,9 @@ What the first daemon had, and where it departs from the plan below:
   unsaved-screen test; `g3d-hold`'s own `test-hooks` feature, which `g3d-termd`'s turns on);
   `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
-  candidate die 100 ms after it says `ready` (the died-after-commit test); `G3D_TERMD_TEST_RECORD_MAJOR_FILE`
+  candidate die 100 ms after it says `ready` (the died-after-commit test); `G3D_TERMD_TEST_COMMIT_HOLD_FILE`
+  (and optional `G3D_TERMD_TEST_COMMIT_ENTERED_FILE`, FIFOs) holds a committing brain before exit
+  after flushing `ERROR restart` (the commit-window `SIGKILL` and `SIGTERM` tests); `G3D_TERMD_TEST_RECORD_MAJOR_FILE`
   makes `--check-holder-record` read only the next record format (the incompatible-record test);
   `G3D_TERMD_TEST_REAP_FIRST` names a message (`exit_namespace`, `ready`) the holder leaves unread
   in a brain's or candidate's link until it has reaped that process (it peeks, and reads only what
@@ -199,10 +201,14 @@ neither and takes a screen it sent as saved, as before.
 and stops accepting (connections wait in the backlog); an owner thread at its cut answers
 `resize` and `kill` with `busy` and drops `INPUT` with an `error` event `busy` (at most once: input
 the handoff did not carry is not kept). The candidate checks that every live terminal came back
-exact and says `ready`, or `upgrade_abort` with the reason. After `commit` the old brain queues
-`ERROR restart` behind everything already queued to each connection (so a subscriber's stream
-ends exactly at the cut), gives the writers up to 1 s, and exits; the holder sends the candidate
-`go` once it has reaped the old one. `commit` is the point of no return: a candidate that dies
+exact and says `ready`, or `upgrade_abort` with the reason. After `commit` the old brain atomically
+queues `ERROR restart` and marks `close_after_drain` behind everything already queued to each
+connection (so a subscriber's stream ends exactly at the cut), waits event-driven on each writer's
+`watch` flush notification (`SHUT_WR` sent, with `conn_task` exiting its read loop on flush instead
+of waiting for the peer to close, and a transport-only 1 s no-progress backstop that restarts
+whenever bytes move and logs any socket that stops draining with its `conn` id and sanitized
+`HELLO.client`), and exits; the holder sends the candidate
+`go` once it has reaped the old one. `end_namespace` uses the same event-driven flush drain. `commit` is the point of no return: a candidate that dies
 after it is not a failed upgrade (the old brain has handed over and exits anyway) but a crash of
 the next brain, which the holder restarts from the handoff blobs (every terminal exact); the log
 says that, and `last_start` reads `crash` with the candidate's exit. On failure the asker gets an
@@ -589,9 +595,9 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
   masters, store, closes in progress and leftovers; the first holder's soft `RLIMIT_NOFILE`;
   `instance` and `started_at`), reaps what ended across the exec (its `SIGCHLD` was discarded with
   the old handlers, its zombie wasn't), and starts a brain of its binary (`last_start` `upgrade`),
-  which restores every terminal exact. Measured by hand: two terminals, 1 s from the request to the
-  new brain (the old brain's 1 s drain of its connections is most of it), the holder's fds the same
-  but the two new handoff blobs.
+  which restores every terminal exact. Connections flush event-driven after `commit` (closing
+  our side once `ERROR restart` is written and `SHUT_WR` sent, without waiting for idle peers to
+  close), and the holder's fds stay flat aside from the new handoff blobs.
 - Anything before the commit that fails (the check refuses, exits, hangs past
   `--upgrade-deadline`, the binary isn't one) aborts as a brain upgrade's failure does: the brain
   resumes, no connection drops (`upgrade_failed` to the asker, naming the check's answer). After the

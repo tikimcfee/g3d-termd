@@ -812,6 +812,9 @@ struct Conn {
     /// Per terminal, the last paste chunk sent on: answered once its bytes are in the input
     /// buffer. The next chunk waits for it, so at most one chunk per terminal waits in termd.
     pasting: HashMap<u32, oneshot::Receiver<bool>>,
+    /// (1.10, feature `suspend`) Connection-wide suspend flag set by `Op::Suspend { all: true }`,
+    /// orthogonal to per-handle suspend and inherited by new subscriptions on this connection.
+    conn_suspended: bool,
 }
 
 enum Flow {
@@ -901,6 +904,7 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         passive: false,
         active: false,
         pasting: HashMap::new(),
+        conn_suspended: false,
     };
     srv.outs.lock().unwrap().insert(c.id, OutEntry { out: out.clone(), client: String::new() });
     struct OutsGuard<'a> {
@@ -1214,7 +1218,14 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if let Some(t) = by_id(srv, c, req, &s.id) {
                 if c.subs.contains_key(&t.handle) {
                     reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
-                } else if to_owner(c, &t, req, TermOp::Subscribe { sub: Box::new(s), client: c.client.clone() }).await {
+                } else if to_owner(
+                    c,
+                    &t,
+                    req,
+                    TermOp::Subscribe { sub: Box::new(s), client: c.client.clone(), conn_suspended: c.conn_suspended },
+                )
+                .await
+                {
                     c.subs.insert(t.handle, t);
                 }
             }
@@ -1252,6 +1263,46 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 }
             }
         }
+        Op::Suspend(sp) => match (sp.handle, sp.all) {
+            (Some(h), None | Some(false)) => {
+                if let Some(t) = subscribed(srv, c, req, h).cloned() {
+                    to_owner(c, &t, req, TermOp::Suspend { suspended: sp.suspended }).await;
+                }
+            }
+            (None, Some(true)) => {
+                c.conn_suspended = sp.suspended;
+                let mut handles: Vec<(u32, Arc<TermRef>)> = c.subs.iter().map(|(&h, t)| (h, t.clone())).collect();
+                handles.sort_by_key(|(h, _)| *h);
+                let mut waits = Vec::with_capacity(handles.len());
+                let mut stale = Vec::new();
+                for (h, t) in handles {
+                    let (tx, rx) = oneshot::channel();
+                    let cmd = Cmd {
+                        conn: c.id,
+                        out: c.out.clone(),
+                        req: 0,
+                        op: TermOp::SuspendConn { suspended: sp.suspended },
+                        done: Some(tx),
+                    };
+                    if t.send(cmd).is_ok() {
+                        waits.push(rx);
+                    } else {
+                        stale.push(h);
+                    }
+                }
+                for h in stale {
+                    c.subs.remove(&h);
+                    c.pasting.remove(&h);
+                }
+                for rx in waits {
+                    let _ = rx.await;
+                }
+                reply_ok(&c.out, req, &Empty {});
+            }
+            _ => {
+                reply_err(&c.out, req, code::BAD_REQUEST, "suspend requires exactly one of handle or all: true");
+            }
+        },
         Op::Resize(rz) => {
             if let Some(t) = subscribed(srv, c, req, rz.handle).cloned() {
                 to_owner(c, &t, req, TermOp::Resize { cols: rz.cols, rows: rz.rows }).await;

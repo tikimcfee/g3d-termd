@@ -179,6 +179,7 @@ mod tests {
                 lease: Some("deadbeef".into()),
                 viewport: Some(Size { cols: 80, rows: 24 }),
                 state_events: Some(true),
+                suspended: Some(true),
             }),
             Op::Unsubscribe(HandleOnly { handle: 3 }),
             Op::Take(Take { handle: 3, ..Default::default() }),
@@ -195,6 +196,8 @@ mod tests {
             Op::Release(Release { handle: 3, restore: Some(Size { cols: 120, rows: 40 }) }),
             Op::Viewport(Viewport { handle: 3, cols: 80, rows: 24 }),
             Op::Sync(HandleOnly { handle: 3 }),
+            Op::Suspend(Suspend { handle: Some(3), all: None, suspended: true }),
+            Op::Suspend(Suspend { handle: None, all: Some(true), suspended: false }),
             Op::Resize(Resize { handle: 3, cols: 1, rows: 4096 }),
             Op::Repaint(RepaintOp { handle: 3, history_rows: None }),
             Op::View(View { handle: 3, delta: Some(-5), live: None }),
@@ -628,6 +631,13 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             let ev: Event = serde_json::from_value(v.clone()).unwrap();
             assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
+        }
+
+        // suspend per-handle and connection-wide (`all: true`) examples.
+        for head in [r#"{"req": 25, "op": "suspend""#, r#"{"req": 26, "op": "suspend""#] {
+            let v: serde_json::Value = serde_json::from_str(block(head)).unwrap();
+            let r: Request = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&r).unwrap(), v, "{head}");
         }
 
         // All closed StateReason variants and future unknown values decode cleanly.

@@ -68,6 +68,7 @@ pub struct SubStat {
     pub flow: Flow,
     pub view: u64,
     pub viewport: Option<Size>,
+    pub suspended: bool,
     pub shared: Arc<SubShared>,
 }
 
@@ -452,6 +453,7 @@ impl Hub {
                                 lags: x.shared.lags.load(SeqCst),
                                 view: x.view,
                                 viewport: x.viewport,
+                                suspended: x.suspended,
                             }
                         })
                         .collect(),

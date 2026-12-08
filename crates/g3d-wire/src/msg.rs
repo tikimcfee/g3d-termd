@@ -13,8 +13,8 @@ pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
 /// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
 /// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9), and
-/// `state_table` (1.10).
-pub const DAEMON_FEATURES: [&str; 23] = [
+/// `state_table` and `suspend` (1.10).
+pub const DAEMON_FEATURES: [&str; 24] = [
     "raw",
     "view",
     "capture",
@@ -38,6 +38,7 @@ pub const DAEMON_FEATURES: [&str; 23] = [
     "writer_meta",
     "mouse_grab",
     "state_table",
+    "suspend",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -252,10 +253,13 @@ pub enum Op {
     Viewport(Viewport),
     /// (1.9, feature `sync`) Barrier ordered behind earlier input on this connection.
     Sync(HandleOnly),
+    /// (1.10, feature `suspend`) Pause or resume frame delivery for one handle or the entire
+    /// connection (`all: true`).
+    Suspend(Suspend),
 }
 
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
-pub const KNOWN_OPS: [&str; 25] = [
+pub const KNOWN_OPS: [&str; 26] = [
     "create",
     "list",
     "kill",
@@ -281,6 +285,7 @@ pub const KNOWN_OPS: [&str; 25] = [
     "release",
     "viewport",
     "sync",
+    "suspend",
 ];
 
 /// (1.2) `key`: one key event, with W3C `KeyboardEvent` semantics (PROTOCOL.md, "`key`").
@@ -856,6 +861,9 @@ pub struct StatusSubscriber {
     /// (1.9, feature `viewport`) Advisory viewer dimensions, absent until set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Size>,
+    /// (1.10, feature `suspend`) True while frame delivery to this subscription is suspended.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suspended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1002,6 +1010,11 @@ pub struct Subscribe {
     /// (replaces `owner`, `role`, `size`, `writer`, `modes`, `title` and `pwd` events).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_events: Option<bool>,
+    /// (1.10, feature `suspend`) Start this subscription suspended (no `OUTPUT`, no initial
+    /// `REPAINT`, routine events deferred; with `state_events: true`, sends one initial
+    /// `EVENT state` with `you.suspended: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1047,6 +1060,17 @@ pub struct Viewport {
     pub handle: u32,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// (1.10, feature `suspend`) Pause or resume frame delivery for one handle or all handles on this
+/// connection (`all: true`). Exactly one of `handle` or `all: true` must be set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suspend {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+    pub suspended: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

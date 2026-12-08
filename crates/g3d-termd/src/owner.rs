@@ -257,6 +257,8 @@ pub enum TermOp {
     Subscribe {
         sub: Box<Subscribe>,
         client: String,
+        /// (1.10, feature `suspend`) Connection-wide suspend flag inherited from `Conn`.
+        conn_suspended: bool,
     },
     Unsubscribe,
     Take(Box<Take>),
@@ -271,6 +273,15 @@ pub enum TermOp {
     },
     /// (1.9) Input-ordered barrier returning the terminal's current `seq`.
     Sync,
+    /// (1.10, feature `suspend`) Per-handle suspend/unsuspend (replies to `req`).
+    Suspend {
+        suspended: bool,
+    },
+    /// (1.10, feature `suspend`) Connection-wide suspend/unsuspend fan-out (`all: true`;
+    /// server awaits `done` across handles and sends the single reply).
+    SuspendConn {
+        suspended: bool,
+    },
     Resize {
         cols: u16,
         rows: u16,
@@ -691,6 +702,17 @@ struct Sub {
     /// (1.10, feature `state_table`) Opted into atomic `EVENT state` snapshots (replaces legacy
     /// `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events).
     state_events: bool,
+    /// (1.10, feature `suspend`) Per-handle suspend flag (`Op::Suspend { handle }` / `subscribe.suspended`).
+    handle_suspended: bool,
+    /// (1.10, feature `suspend`) Connection-wide suspend flag (`Op::Suspend { all: true }`), orthogonal
+    /// to `handle_suspended` (`is_suspended = handle_suspended || conn_suspended`).
+    conn_suspended: bool,
+}
+
+impl Sub {
+    fn is_suspended(&self) -> bool {
+        self.handle_suspended || self.conn_suspended
+    }
 }
 
 /// (1.9, feature `mouse_grab`) Timerless pointer drag grab: tracks the connection holding one or
@@ -1448,6 +1470,7 @@ impl Owner {
                     flow: s.flow,
                     view,
                     viewport: s.viewport,
+                    suspended: s.is_suspended(),
                     shared: s.shared.clone(),
                 }
             })
@@ -1653,7 +1676,7 @@ impl Owner {
         let legacy = self.apply_effects();
         for i in 0..self.subs.len() {
             let s = &self.subs[i];
-            if s.mode != Mode::Raw || s.view.is_some() {
+            if s.mode != Mode::Raw || s.view.is_some() || s.is_suspended() {
                 continue;
             }
             let head = frame::output_head(self.tref.handle, start, chunk.len());
@@ -1774,7 +1797,12 @@ impl Owner {
             self.legacy_event_all(false, &Event::Title { title });
         }
         if bell {
-            self.event_all(false, &Event::Bell);
+            let bytes = frame::encode_json(ty::EVENT, self.tref.handle, &Event::Bell);
+            for i in 0..self.subs.len() {
+                if !self.subs[i].is_suspended() {
+                    self.send(i, false, bytes.clone(), None, None);
+                }
+            }
         }
         if let Some(pwd) = pwd_ev {
             self.legacy_event_all(false, &Event::Pwd { pwd });
@@ -1824,6 +1852,11 @@ impl Owner {
     /// then a `REPAINT` (raw) or a `size` event (`mode: "none"`), then the state events.
     fn resync_drained(&mut self) {
         for i in 0..self.subs.len() {
+            if self.subs[i].is_suspended() {
+                self.subs[i].lag = None;
+                self.subs[i].shared.lagging.store(false, SeqCst);
+                continue;
+            }
             let Some(from) = self.subs[i].lag else { continue };
             if self.subs[i].shared.queued.load(SeqCst) != 0 {
                 continue;
@@ -1906,22 +1939,39 @@ impl Owner {
             pwd: self.pwd.clone(),
             owner: self.current_owner(),
             last_writer: self.last_writer.clone(),
-            you: StateYou { conn: s.conn, role: s.role, transient, lease, viewport: s.viewport, suspended: false },
+            you: StateYou {
+                conn: s.conn,
+                role: s.role,
+                transient,
+                lease,
+                viewport: s.viewport,
+                suspended: s.is_suspended(),
+            },
             reason,
         }))
     }
 
     fn emit_state_to(&mut self, i: usize, keep: bool, reason: Option<StateReason>) {
-        if !self.subs[i].state_events {
+        if !self.subs[i].state_events || self.subs[i].is_suspended() {
             return;
         }
         let ev = self.state_event_for(i, reason);
         self.event_to(i, keep, &ev);
     }
 
+    /// Emits the one initial `EVENT state` right after `SubscribeReply` (sent even when
+    /// `is_suspended()` so the viewer learns `created_at`, `ver`, and `you.suspended: true`).
+    fn emit_initial_state_to(&mut self, i: usize) {
+        if !self.subs[i].state_events {
+            return;
+        }
+        let ev = self.state_event_for(i, None);
+        self.event_to(i, false, &ev);
+    }
+
     fn emit_state_range(&mut self, range: std::ops::Range<usize>, keep: bool, reason: Option<StateReason>) {
         for i in range {
-            if self.subs[i].state_events {
+            if self.subs[i].state_events && !self.subs[i].is_suspended() {
                 self.emit_state_to(i, keep, reason);
             }
         }
@@ -1932,7 +1982,7 @@ impl Owner {
     }
 
     fn legacy_event_to(&mut self, i: usize, keep: bool, ev: &Event) {
-        if !self.subs[i].state_events {
+        if !self.subs[i].state_events && !self.subs[i].is_suspended() {
             self.event_to(i, keep, ev);
         }
     }
@@ -1940,7 +1990,7 @@ impl Owner {
     fn legacy_event_range(&mut self, range: std::ops::Range<usize>, keep: bool, ev: &Event) {
         let mut bytes = None;
         for i in range {
-            if !self.subs[i].state_events {
+            if !self.subs[i].state_events && !self.subs[i].is_suspended() {
                 let b = bytes.get_or_insert_with(|| frame::encode_json(ty::EVENT, self.tref.handle, ev));
                 self.send(i, keep, b.clone(), None, None);
             }
@@ -1964,8 +2014,8 @@ impl Owner {
     }
 
     fn push_live_repaint(&mut self, i: usize, history_rows: u32) {
-        if self.subs[i].lag.is_some() {
-            return; // its resync repaints it
+        if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
+            return; // its resync or unsuspend repaints it
         }
         let vt = repaint::live(&mut self.term, history_rows);
         let (cols, rows) = self.cols_rows();
@@ -2088,26 +2138,87 @@ impl Owner {
     }
 
     /// Makes subscription `i` the owner, with the flow it asked for at subscribe, else
-    /// `block`. Any other owner is demoted first.
+    /// `block` (or `lossy` while suspended). Any other owner is demoted first.
     fn make_owner(&mut self, i: usize) {
         self.demote_owners(Some(i), None);
         let s = &mut self.subs[i];
         s.role = Role::Own;
-        s.flow = s.want_flow.unwrap_or(Flow::Block);
+        s.flow = if s.is_suspended() { Flow::Lossy } else { s.want_flow.unwrap_or(Flow::Block) };
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
     }
 
-    /// Reinstates `j` as durable owner with its original `want_flow` preference and notifies it.
+    /// Reinstates `j` as durable owner with its original `want_flow` preference (or `lossy` while
+    /// suspended) and notifies it.
     fn reinstate_owner(&mut self, j: usize) {
         let s = &mut self.subs[j];
         s.role = Role::Own;
-        s.flow = s.want_flow.unwrap_or(Flow::Block);
+        s.flow = if s.is_suspended() { Flow::Lossy } else { s.want_flow.unwrap_or(Flow::Block) };
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
         self.legacy_event_to(j, true, &Event::Role { role: Role::Own, reason: None });
+    }
+
+    /// Applies an effective `is_suspended()` transition for subscription `i` (called after
+    /// updating `handle_suspended` or `conn_suspended`).
+    fn apply_suspend(&mut self, i: usize, was_suspended: bool) {
+        let now_suspended = self.subs[i].is_suspended();
+        if now_suspended == was_suspended {
+            return;
+        }
+        if now_suspended {
+            // Effective `false -> true`: drop queued non-Keep frames, demote Block -> Lossy so a
+            // suspended owner never stalls the PTY, clear lag, preserve role and lease, bump
+            // `state_ver` (routine `EVENT state` is deferred while suspended).
+            let s = &mut self.subs[i];
+            let was_paused = s.shared.paused.swap(false, SeqCst);
+            s.flow = Flow::Lossy;
+            s.out.drop_sub_frames(&s.shared);
+            s.lag = None;
+            s.shared.lagging.store(false, SeqCst);
+            if was_paused {
+                self.wake.wake();
+            }
+            self.state_ver += 1;
+        } else {
+            // Effective `true -> false`: restore owner's requested flow, bump `state_ver`, send
+            // one authoritative `EVENT state` (`keep: true`) at current `ver`, then a fresh
+            // `REPAINT` (strictly ahead of any subsequent `OUTPUT`).
+            {
+                let s = &mut self.subs[i];
+                if s.role == Role::Own {
+                    s.flow = s.want_flow.unwrap_or(Flow::Block);
+                }
+            }
+            self.state_ver += 1;
+            if self.subs[i].state_events {
+                self.emit_state_to(i, true, None);
+                if self.subs[i].mode == Mode::Raw {
+                    match self.view_top(i) {
+                        Some(top) => self.push_view_repaint(i, top),
+                        None => self.push_live_repaint(i, 0),
+                    }
+                }
+            } else {
+                if self.subs[i].mode == Mode::Raw {
+                    match self.view_top(i) {
+                        Some(top) => self.push_view_repaint(i, top),
+                        None => self.push_live_repaint(i, 0),
+                    }
+                } else {
+                    let (cols, rows) = self.cols_rows();
+                    self.event_to(i, false, &Event::Size { cols, rows, seq: self.seq });
+                }
+                let role = self.subs[i].role;
+                self.event_to(i, true, &Event::Role { role, reason: None });
+                self.send_state(i);
+            }
+            if self.subs[i].flow == Flow::Block {
+                self.subs[i].shared.maybe_pause();
+            }
+        }
     }
 
     /// Timerless immediate restore when a transient lessee leaves via `unsubscribe` or EOF.
@@ -2330,7 +2441,7 @@ impl Owner {
     ) -> bool {
         let handle = self.tref.handle;
         match op {
-            TermOp::Subscribe { sub: s, client } => {
+            TermOp::Subscribe { sub: s, client, conn_suspended } => {
                 if self.sub_index(conn).is_some() {
                     self.reply_err_published(
                         out,
@@ -2349,8 +2460,8 @@ impl Owner {
                     );
                     return false;
                 }
-                let flow = s.flow.unwrap_or(if s.role == Role::Own { Flow::Block } else { Flow::Lossy });
-                if flow == Flow::Block && s.role != Role::Own {
+                let req_flow = s.flow.unwrap_or(if s.role == Role::Own { Flow::Block } else { Flow::Lossy });
+                if req_flow == Flow::Block && s.role != Role::Own {
                     self.reply_err_published(
                         out,
                         req,
@@ -2359,6 +2470,9 @@ impl Owner {
                     );
                     return false;
                 }
+                let handle_suspended = s.suspended == Some(true);
+                let is_suspended = handle_suspended || conn_suspended;
+                let flow = if is_suspended { Flow::Lossy } else { req_flow };
                 let if_vacant = s.if_vacant == Some(true);
                 let transient = s.transient == Some(true);
                 if s.role != Role::Own && (if_vacant || transient || s.lease.is_some()) {
@@ -2474,6 +2588,8 @@ impl Owner {
                     lag: None,
                     mouse: None,
                     state_events,
+                    handle_suspended,
+                    conn_suspended,
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
@@ -2517,11 +2633,11 @@ impl Owner {
                     },
                 );
                 if state_events {
-                    self.emit_state_to(i, false, None);
-                    if s.mode == Mode::Raw {
+                    self.emit_initial_state_to(i);
+                    if s.mode == Mode::Raw && !is_suspended {
                         self.push_live_repaint(i, s.history_rows.unwrap_or(0));
                     }
-                } else {
+                } else if !is_suspended {
                     if s.mode == Mode::Raw {
                         self.push_live_repaint(i, s.history_rows.unwrap_or(0));
                     }
@@ -2889,6 +3005,30 @@ impl Owner {
                 }
                 let seq = self.seq;
                 self.reply_ok_published(out, req, &SyncReply { seq });
+                true
+            }
+            TermOp::Suspend { suspended } => {
+                let Some(i) = self.sub_index(conn) else {
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::NOT_SUBSCRIBED,
+                        format!("not subscribed to handle {handle}"),
+                    );
+                    return false;
+                };
+                let was = self.subs[i].is_suspended();
+                self.subs[i].handle_suspended = suspended;
+                self.apply_suspend(i, was);
+                self.reply_ok_published(out, req, &Empty {});
+                true
+            }
+            TermOp::SuspendConn { suspended } => {
+                if let Some(i) = self.sub_index(conn) {
+                    let was = self.subs[i].is_suspended();
+                    self.subs[i].conn_suspended = suspended;
+                    self.apply_suspend(i, was);
+                }
                 true
             }
             TermOp::Resize { cols, rows } => {
@@ -3749,8 +3889,8 @@ impl Owner {
     }
 
     fn push_view_repaint(&mut self, i: usize, top: u32) {
-        if self.subs[i].lag.is_some() {
-            return; // its resync repaints it
+        if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
+            return; // its resync or unsuspend repaints it
         }
         let vt = repaint::view(&self.term, top);
         let (cols, rows) = self.cols_rows();
@@ -3931,6 +4071,7 @@ impl Owner {
                 | TermOp::Saved { .. }
                 | TermOp::Resume
                 | TermOp::Cut { .. }
+                | TermOp::SuspendConn { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
             Self::reply_terminal_ended(

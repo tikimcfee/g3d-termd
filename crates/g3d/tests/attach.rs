@@ -334,6 +334,7 @@ fn attach_repaints_types_filters_queries_and_detaches() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     c.input(s.handle, b"echo BEFORE-$((40+2))\r").unwrap();
@@ -1401,6 +1402,7 @@ fn attach_demotion_exits_nonzero_and_clean_detach_exits_zero() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     let st = demoted.wait_exit_event(5);
@@ -1491,6 +1493,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 
@@ -1671,6 +1674,7 @@ fn attach_take_if_vacant_owned_and_vacant() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 
@@ -1702,6 +1706,7 @@ fn attach_take_if_vacant_owned_and_vacant() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     assert_eq!((sub_lessee.cols, sub_lessee.rows), (60, 30));
@@ -1942,6 +1947,7 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 
@@ -2137,6 +2143,7 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     probe.input(sp.handle, b"GEN2_CRASH\r").unwrap();
@@ -2206,6 +2213,7 @@ fn attach_take_restore_planned_and_failed_upgrade() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 
@@ -2318,6 +2326,7 @@ fn attach_take_restore_planned_and_failed_upgrade() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     probe.input(sp.handle, b"GEN2_UPG\r").unwrap();
@@ -2900,6 +2909,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 
@@ -3205,6 +3215,7 @@ fn attach_blocked_stdout_fifo_exits_on_double_sigterm_and_sighup() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
 

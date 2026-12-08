@@ -393,6 +393,7 @@ fn resize_event_seq_is_exact() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -445,6 +446,7 @@ fn take_moves_ownership_and_demotes_the_old_owner() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     assert_eq!((sa.cols, sa.rows), (90, 20));
@@ -607,6 +609,7 @@ fn history_rows_land_in_the_viewers_scrollback() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -699,6 +702,7 @@ fn blocking_owner_sees_every_byte_of_a_flood() {
             lease: None,
             viewport: None,
             state_events: None,
+            suspended: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -873,6 +877,7 @@ fn flood_in_several_terminals_stays_bounded() {
                 lease: None,
                 viewport: None,
                 state_events: None,
+                suspended: None,
             }))
             .unwrap();
         let mut seen = Seen::default();
@@ -2500,6 +2505,7 @@ fn sub_1_9(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Option<(u
         lease: None,
         viewport: None,
         state_events: None,
+        suspended: None,
     }
 }
 

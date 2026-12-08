@@ -36,7 +36,8 @@ input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live 
 (`writer_meta`), and timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). What
 is marked **(1.10)** is new in 1.10: atomic per-terminal `EVENT state` snapshots ordered by a
 non-dense monotonic `state_ver` (`subscribe.state_events`, feature `state_table`, with final `ver`
-on `exit` and `closed`). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
+on `exit` and `closed`), and per-handle / connection-wide delivery suspension (`suspend`,
+`subscribe.suspended`, feature `suspend`). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
 
 ## At a glance
 
@@ -207,7 +208,7 @@ The daemon replies `WELCOME`:
 {"proto": [1, 10], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -226,7 +227,7 @@ The daemon replies `WELCOME`:
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
   `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
-  `mouse_grab` (1.9), `state_table` (1.10), `cells` (packed cells, reserved).
+  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -467,6 +468,7 @@ says what each step reached.
 | `lease` | none | (1.9, feature `transient_take`) with `role: "own"` and `transient: true`: a recall token returned by an earlier transient lease in the same `WELCOME.generation` |
 | `viewport` | none | (1.9, feature `viewport`) initial advisory viewer size `{"cols": C, "rows": R}` (1 to 4096 each), shown in `status`; never resizes the PTY |
 | `state_events` | `false` | (1.10, feature `state_table`) opt into atomic `EVENT state` snapshots on this handle; replaces `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events |
+| `suspended` | `false` | (1.10, feature `suspend`) start this subscription suspended (see [`suspend`](#suspend-110)). With `state_events: true`, one initial `EVENT state` (`you.suspended: true`) still follows `REPLY` with no `REPAINT`; otherwise nothing follows `REPLY` until unsuspended |
 
 Roles:
 
@@ -492,11 +494,12 @@ Reply, then frames, in this order:
    when `role` is `"own"` and unchanged for `"attach"`/`"watch"`), and when `role` is `"own"`,
    `transient`, `generation`, and (when `transient` is `true`) `lease`.
 2. (1.10) With `state_events: true`: one `EVENT state` at the terminal's current `ver` (strictly
-   ahead of `REPAINT`), then with `mode: "raw"` one `REPAINT` at that `seq` (and none of the seven
-   legacy per-field events). Otherwise (1.9 and earlier): with `mode: "raw"`, one `REPAINT` at that
-   `seq`, followed by the terminal's state as legacy events (`modes`, then `title` if the program
-   set one, then `pwd` if it reported one, then (1.9) `owner` and `writer` (`null` when vacant /
-   none)).
+   ahead of `REPAINT`), then with `mode: "raw"` (unless suspended, either via `suspended: true` or
+   an active connection-wide `suspend {all: true, suspended: true}`) one `REPAINT` at that `seq`
+   (and none of the seven legacy per-field events). Otherwise (1.9 and earlier): unless suspended,
+   with `mode: "raw"` one `REPAINT` at that `seq`, followed by the terminal's state as legacy
+   events (`modes`, then `title` if the program set one, then `pwd` if it reported one, then (1.9)
+   `owner` and `writer` (`null` when vacant / none)).
 3. `OUTPUT` from that `seq` on, and events as they happen.
 
 One connection holds at most one subscription per terminal. To switch modes,
@@ -655,6 +658,42 @@ program to read it from the PTY), or after its `EVENT` `error`:
   per connection on one terminal (`busy` beyond that).
 
 `seq` is the terminal's output `seq` at the moment `sync` answers.
+
+### `suspend` (1.10)
+
+Feature `suspend`. Pauses or resumes frame delivery for one subscribed handle or for every handle
+on this connection (`all: true`). Exactly one of `handle` or `all: true` must be given (otherwise
+`bad_request`).
+
+```json
+{"req": 25, "op": "suspend", "handle": 7, "suspended": true}
+```
+
+```json
+{"req": 26, "op": "suspend", "all": true, "suspended": false}
+```
+
+Per-handle and connection-wide suspend are orthogonal: a handle is effectively suspended while
+`handle_suspended || conn_suspended`. Subscriptions created while `conn_suspended` is `true`
+inherit `conn_suspended: true` until a later `suspend {all: true, suspended: false}` clears it, and
+an individually suspended handle stays suspended across a connection-wide suspend/unsuspend cycle.
+
+While effectively suspended:
+
+- **Zero routine traffic:** termd queues zero `OUTPUT`, zero `REPAINT`, zero `bell`, and defers all
+  routine `EVENT state` updates (including that subscriber's own `you` changes) and legacy
+  per-field events. Only fatal/lifecycle frames (`EVENT exit`, `EVENT closed`, `EVENT error`,
+  `ERROR restart`, `ERROR exiting`) and `REPLY` frames to this connection's own requests go out.
+- **Lossy flow control:** suspending drops any queued non-keep frames on that handle, clears any
+  pending lag, demotes `flow: "block"` to `"lossy"`, and unblocks a paused PTY immediately. A
+  suspended owner never counts toward `BLOCK_HIGH` or pauses PTY reads.
+- **Ownership preserved:** suspending preserves the subscriber's `role` and active transient
+  `lease` (including `prior_owner` reinstatement while suspended).
+- **On unsuspend (effective `true → false`):** termd restores `flow` to the subscriber's requested
+  flow if `role` is `"own"`, increments `state_ver`, and immediately queues one `EVENT state`
+  (marked keep so it is never dropped) at the current `ver` followed by a fresh `REPAINT` (live or
+  view, for `mode: "raw"`) strictly before any subsequent `OUTPUT` (for legacy handles without
+  `state_events`: `REPAINT` or `size`, then `role`, then state events), then answers `ok`.
 
 ### `resize`
 
@@ -1194,7 +1233,7 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 | `paste` | (1.5) the paste streaming into it now, absent when none is: `conn` (its writer's connection), `since` (its first chunk), `written` (bytes of its text the program has been given), `idle_since` (when termd answered its last chunk and began waiting for the writer's next; absent while a chunk waits for room). An `idle_since` long ago is a writer gone quiet, which the paste timeout ends |
 | `owner` | (1.9, feature `owner_meta`) the current owner `{"conn", "client", "transient"}`, absent when ownership is vacant |
 | `last_writer` | (1.9, feature `writer_meta`) the connection `{"conn", "client"}` that most recently wrote interactive input (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; excluding focus reports `\x1b[I`/`\x1b[O`, wheel, and daemon query replies), absent until someone writes or after that subscriber leaves |
-| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its sanitized `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live), and (1.9) `viewport` (`{"cols", "rows"}`, absent until set by `viewport` or `subscribe.viewport`) |
+| `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its sanitized `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live), (1.9) `viewport` (`{"cols", "rows"}`, absent until set by `viewport` or `subscribe.viewport`), and (1.10) `suspended` (`true` while suspended, omitted when `false`) |
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
@@ -1489,8 +1528,8 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
 - **`flow: "lossy"`** (the default for `watch` and `attach`): when a frame would take a
   subscriber's queue past 4 MiB, the subscriber **lags**. termd drops its queued `OUTPUT`,
   `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
-  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) final `exit`-reason
-  `state`) and queues nothing more for it until it has read everything still on its way. Then it
+  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) unsuspend / final
+  `exit`-reason `state`) and queues nothing more for it until it has read everything still on its way. Then it
   **resyncs**, in this order:
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
@@ -1804,11 +1843,16 @@ writes, and send keystrokes as `INPUT`.
   `state_ver` (starting at 1 per brain, paired with `(WELCOME.instance, generation)`). Replaces
   `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on opted-in handles while keeping
   `bell`, `lagged`, `exit` (with final `ver`), `closed` (with final `ver`), and `error`. Terminal-wide
-  mutations emit to all opted-in subscribers; `you`-only mutations (`viewport`) bump `ver` and emit
-  only to the affected subscriber. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the
-  new state (including `subscribe`, `resize`, and lag resync). Closed `reason` enum (`upgrade`,
-  `take`, `release`, `recall`, `exit`). Additive: 1.9 and earlier clients never set `state_events`
-  and receive the exact 1.9 event stream and `owner_seq` unchanged.
+  mutations emit to all unsuspended opted-in subscribers; `you`-only mutations (`viewport`,
+  `suspended`) bump `ver` and emit only to the affected subscriber. Always queued strictly ahead of
+  any `REPAINT` or `OUTPUT` at the new state (including `subscribe`, `resize`, unsuspend, and lag
+  resync). Closed `reason` enum (`upgrade`, `take`, `release`, `recall`, `exit`). Also adds
+  per-handle and connection-wide (`all: true`) `suspend` and `subscribe.suspended` (feature
+  `suspend`): orthogonal handle/connection flags, zero routine frames while suspended (including
+  deferred `EVENT state`), lossy flow control while preserving `role` and `lease`, and one keep
+  `EVENT state` + `REPAINT` on unsuspend. Additive: 1.9 and earlier clients never set
+  `state_events` or `suspended`, never send `suspend`, and receive the exact 1.9 event stream and
+  `owner_seq` unchanged.
 - **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked
   before resizing, refusing with `owned` and `error.owner`, feature `take_if_vacant`); timerless
   transient leases (`transient` and `lease` on `subscribe` as `own` and `take`, returning `cols`,

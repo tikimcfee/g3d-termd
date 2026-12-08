@@ -2816,48 +2816,53 @@ impl Holder {
             t.master = None;
         }
         for l in std::mem::take(&mut self.leftovers) {
-            self.start_closing(l.handle, l.id, l.tree, libc::SIGHUP, None);
+            self.start_closing(l.handle, l.id, l.tree, None, libc::SIGHUP, None);
         }
     }
 
     // ── process trees ──────────────────────────────────────────────────────────────────────
 
-    /// `kill`: the close rule on a terminal's tree. The asked signal goes to every process in it
-    /// and to the PTY's foreground group, the holder's copy of the PTY closes (the brain closes
-    /// its own: the last close hangs the PTY up), then `SIGTERM` to what is left after
-    /// `kill_term_after`, `SIGKILL` after `kill_grace`.
+    /// `kill`: the close rule on a terminal's tree. The asked signal goes once per process (the
+    /// PTY's foreground group via `kill(-fg)`, plus per-PID signals only for strays in the tree
+    /// outside `fg`), the holder drops its copy of the PTY master, then `SIGTERM` goes to what is
+    /// left after `kill_term_after` (skipped when the asked signal was already `SIGTERM`), and
+    /// `SIGKILL` after `kill_grace`.
     fn close(&mut self, handle: u32, sig: i32) {
         let Some(t) = self.terms.get_mut(&handle) else { return };
         if t.exit.is_some() || t.killed {
             return;
         }
         t.killed = true;
+        let (id, tree) = (t.id.clone(), t.tree.clone());
+        // Walk the tree before reading tcgetpgrp or signalling so `daemon.closes` names every
+        // member alive at the kill and the tcgetpgrp -> kill(-fg) window doesn't span the scan.
+        let who = self.trees.members(&tree);
         let fg = t.master.as_ref().and_then(|m| rustix::termios::tcgetpgrp(m).ok()).map(|p| p.as_raw_nonzero().get());
         t.master = None;
-        let (id, tree) = (t.id.clone(), t.tree.clone());
-        self.start_closing(handle, id, tree, sig, fg);
+        self.start_closing(handle, id, tree, Some(who), sig, fg);
     }
 
-    fn start_closing(&mut self, handle: u32, id: String, tree: Tree, sig: i32, fg: Option<i32>) {
-        // The tree first, its members read before any signal: a program the foreground group's
-        // signal ended would be missing from the report.
-        let who = self.trees.signal(&tree, sig);
-        if let Some(fg) = fg {
-            // SAFETY: the PTY's foreground group, one of the tree's; SIGCONT after it, as the
-            // tree's members get (`Trees::signal`).
-            unsafe {
-                libc::kill(-fg, sig);
-                if sig != libc::SIGKILL {
-                    libc::kill(-fg, libc::SIGCONT);
-                }
-            }
-        }
+    fn start_closing(
+        &mut self,
+        handle: u32,
+        id: String,
+        tree: Tree,
+        walked: Option<Vec<Proc>>,
+        sig: i32,
+        fg: Option<i32>,
+    ) {
+        let who = walked.unwrap_or_else(|| self.trees.members(&tree));
+        self.trees.signal_members(&tree, &who, sig, fg);
         self.closing.push(Closing {
             handle,
             id,
             tree,
             at: Instant::now(),
-            stage: if sig == libc::SIGKILL { 2 } else { 0 },
+            stage: match sig {
+                libc::SIGKILL => 2,
+                libc::SIGTERM => 1,
+                _ => 0,
+            },
             steps: vec![(sig_name(sig), who)],
         });
         self.check_trees();

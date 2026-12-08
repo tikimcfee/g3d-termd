@@ -1298,13 +1298,17 @@ all of it, and the status says what runs (PROTOCOL.md's `daemon.trees`, `termina
   hears; on macOS `proc_listallpids` and `getsid`. A process that leaves the session (`setsid`, a
   daemon's double fork) leaves the tree: the session is as far as a process can follow its
   descendants without cgroups, which is all tmux and screen kill on a close either.
-- **The close rule** (`kill`, a namespace's end): the asked signal (`SIGHUP`, what a closed tty
-  sends) to every process in the tree and to the PTY's foreground group, the PTY hung up; `SIGTERM`
-  to what is left after `--kill-term-after-ms` (0: at once, as systemd's `SendSIGHUP=yes` sends
-  `SIGHUP` right after its `SIGTERM`); each followed by `SIGCONT`, so a stopped process acts on it
-  (systemd.kill(5): `SIGTERM` "followed by `SIGCONT`"; the kernel's tty hangup does the same); `SIGKILL` to what is still left after `--kill-grace` (2 s:
-  a closed window is not a service, whose `TimeoutStopSec` is 90 s). What each step reached is in
-  the log and the status document, and a close that needed `SIGKILL` is an error (`killed`).
+- **The close rule** (`kill`, a namespace's end): one delivery of the asked signal (`SIGHUP`, what a
+  closed tty sends) per process across the tree — one `kill(-fg)` to the PTY's foreground group
+  (covering fresh forks into `fg` and a group whose leader has already exited), then per-PID
+  signals only for walked tree members whose current `getpgid` is still alive and outside `fg`
+  (background jobs in other groups, `setsid` descendants in a cgroup); `SIGTERM` to what is left
+  after `--kill-term-after-ms` (0: at once, as systemd's `SendSIGHUP=yes` sends `SIGHUP` right
+  after its `SIGTERM`; skipped when the asked signal was already `SIGTERM`); each followed by
+  `SIGCONT`, so a stopped process acts on it (systemd.kill(5): `SIGTERM` "followed by `SIGCONT`";
+  the kernel's tty hangup does the same); `SIGKILL` to what is still left after `--kill-grace`
+  (2 s: a closed window is not a service, whose `TimeoutStopSec` is 90 s). What each step reached
+  is in the log and the status document, and a close that needed `SIGKILL` is an error (`killed`).
 - **A program that exits on its own** leaves its `nohup` jobs running, as every terminal does
   (tmux, screen, Ghostty): they are the person's. termd lists them as **leftovers** until they end,
   and ends them with the namespace (the session's end, as logind's `KillUserProcesses=` ends a

@@ -7030,3 +7030,677 @@ fn upgrade_drains_half_closed_leaving_connection_before_exit() {
     assert_eq!(after.welcome.generation, Some(2));
     assert!(!d.log().contains("stopped draining"), "actively draining leaving conn must not stall:\n{}", d.log());
 }
+
+mod sigcount {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
+
+    static HUP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static TERM_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static EVENT_FD: AtomicI32 = AtomicI32::new(-1);
+    static EXIT_FD: AtomicI32 = AtomicI32::new(-1);
+    static DONE_WR_FD: AtomicI32 = AtomicI32::new(-1);
+    static TERM_WR_FD: AtomicI32 = AtomicI32::new(-1);
+    static SPIN_MODE: AtomicU8 = AtomicU8::new(b'T');
+    static TAG: AtomicU8 = AtomicU8::new(b'P');
+
+    extern "C" fn on_hup(_: libc::c_int) {
+        HUP_COUNT.fetch_add(1, Ordering::SeqCst);
+        let fd = EVENT_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let buf = [TAG.load(Ordering::SeqCst), b'H'];
+            // SAFETY: 2-byte write (<= PIPE_BUF) to a pre-opened O_RDWR FIFO is atomic and async-signal-safe.
+            unsafe { libc::write(fd, buf.as_ptr().cast(), 2) };
+        }
+    }
+
+    extern "C" fn on_term(_: libc::c_int) {
+        TERM_COUNT.fetch_add(1, Ordering::SeqCst);
+        let fd = EVENT_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let buf = [TAG.load(Ordering::SeqCst), b'T'];
+            // SAFETY: 2-byte write (<= PIPE_BUF) to a pre-opened O_RDWR FIFO is atomic and async-signal-safe.
+            unsafe { libc::write(fd, buf.as_ptr().cast(), 2) };
+        }
+        let tw = TERM_WR_FD.load(Ordering::SeqCst);
+        if tw >= 0 {
+            let b = [1u8];
+            // SAFETY: 1-byte async-signal-safe wake to internal self-pipe.
+            unsafe { libc::write(tw, b.as_ptr().cast(), 1) };
+        }
+    }
+
+    /// Runs on libtest's main thread (Thread 0) while the test worker thread masks HUP/TERM/USR1,
+    /// keeping the signal-receiving thread actively executing syscalls on CPU so back-to-back
+    /// `kill(pid)` + `kill(-fg)` cannot coalesce on a sleeping thread. Uses only async-signal-safe
+    /// calls (`read`, `write`, atomics).
+    extern "C" fn on_usr1_spin(_: libc::c_int) {
+        let efd = EVENT_FD.load(Ordering::SeqCst);
+        let xfd = EXIT_FD.load(Ordering::SeqCst);
+        let dfd = DONE_WR_FD.load(Ordering::SeqCst);
+        let mode = SPIN_MODE.load(Ordering::SeqCst);
+        let ready = [TAG.load(Ordering::SeqCst), b'R'];
+        // SAFETY: 2-byte atomic write to pre-opened FIFO.
+        unsafe { libc::write(efd, ready.as_ptr().cast(), 2) };
+        let mut exited_early = 0u8;
+        loop {
+            if mode == b'T' && TERM_COUNT.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            let mut b = [0u8; 1];
+            // SAFETY: non-blocking 1-byte read from pre-opened exit FIFO.
+            let n = unsafe { libc::read(xfd, b.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                exited_early = 1;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        // SAFETY: 1-byte wake to worker thread on internal self-pipe.
+        unsafe { libc::write(dfd, (&raw const exited_early).cast(), 1) };
+    }
+
+    fn install_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) {
+        // SAFETY: installing a plain async-signal-safe handler with zeroed sa_flags and empty mask.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            assert_eq!(libc::sigaction(sig, &sa, std::ptr::null_mut()), 0, "sigaction({sig})");
+        }
+    }
+
+    fn block_on_current_thread(sigs: &[libc::c_int]) {
+        // SAFETY: blocking signals on the current thread only via pthread_sigmask.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for &s in sigs {
+                libc::sigaddset(&mut set, s);
+            }
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()), 0);
+        }
+    }
+
+    fn write_all_raw(fd: i32, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            // SAFETY: writing from a valid slice to an open fd.
+            let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+            if n > 0 {
+                data = &data[n as usize..];
+            } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn poll_until_readable(fd: i32, term_rd: Option<i32>) -> bool {
+        loop {
+            if term_rd.is_some() && TERM_COUNT.load(Ordering::SeqCst) > 0 {
+                return false;
+            }
+            let mut pfds = [
+                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: term_rd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            ];
+            let nfds = if term_rd.is_some() { 2 } else { 1 };
+            // SAFETY: valid pollfd array of length nfds on open fds.
+            let r = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, -1) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll(exit_fd): {}", std::io::Error::last_os_error());
+            }
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                return true;
+            }
+            if term_rd.is_some() && (pfds[1].revents & libc::POLLIN) != 0 {
+                return false;
+            }
+        }
+    }
+
+    fn wait_exit_byte(exit_fd: i32) {
+        loop {
+            let mut b = [0u8; 1];
+            // SAFETY: reading one byte from an open non-blocking/blocking FIFO.
+            let n = unsafe { libc::read(exit_fd, b.as_mut_ptr().cast(), 1) };
+            if n == 1 || n == 0 {
+                return;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                poll_until_readable(exit_fd, None);
+                continue;
+            }
+            panic!("read(exit_fd): {err}");
+        }
+    }
+
+    pub fn run_helper() {
+        let Ok(role) = std::env::var("TEST_SIGCOUNT_ROLE") else { return };
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let tag = std::env::var("TEST_SIGCOUNT_TAG").unwrap_or_else(|_| "P".into()).as_bytes()[0];
+        let event_path = std::env::var("TEST_SIGCOUNT_EVENT_FIFO").unwrap();
+        let exit_path = std::env::var("TEST_SIGCOUNT_EXIT_FIFO").unwrap();
+        let result_path = std::env::var("TEST_SIGCOUNT_RESULT").unwrap();
+        let spin = std::env::var("TEST_SIGCOUNT_SPIN").unwrap_or_else(|_| "T".into());
+        let post_hup_print = std::env::var("TEST_SIGCOUNT_POST_HUP_PRINT").ok();
+
+        let mut child = if role == "fg_pair" || role == "fg_and_bg" {
+            let child_tag = if role == "fg_pair" { "C" } else { "B" };
+            let child_exit = std::env::var("TEST_SIGCOUNT_CHILD_EXIT_FIFO").unwrap();
+            let child_result = std::env::var("TEST_SIGCOUNT_CHILD_RESULT").unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["--exact", "signal_count_helper", "--nocapture", "--test-threads=1"])
+                .env("TEST_SIGCOUNT_ROLE", "leaf")
+                .env("TEST_SIGCOUNT_TAG", child_tag)
+                .env("TEST_SIGCOUNT_EVENT_FIFO", &event_path)
+                .env("TEST_SIGCOUNT_EXIT_FIFO", &child_exit)
+                .env("TEST_SIGCOUNT_RESULT", &child_result)
+                .env("TEST_SIGCOUNT_SPIN", &spin)
+                .env_remove("TEST_SIGCOUNT_POST_HUP_PRINT")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if role == "fg_and_bg" {
+                // SAFETY: setpgid(0, 0) between fork and exec puts child in its own background pgrp.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setpgid(0, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            Some(cmd.spawn().expect("spawn signal_count_helper child"))
+        } else {
+            None
+        };
+
+        let event_file = std::fs::OpenOptions::new().write(true).open(&event_path).unwrap();
+        let exit_file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&exit_path).unwrap();
+        let efd = event_file.as_raw_fd();
+        let xfd = exit_file.as_raw_fd();
+
+        TAG.store(tag, Ordering::SeqCst);
+        EVENT_FD.store(efd, Ordering::SeqCst);
+        EXIT_FD.store(xfd, Ordering::SeqCst);
+
+        let mut term_pipe = [-1i32; 2];
+        // SAFETY: creating an internal self-pipe for SIGTERM wakeups in non-spinning mode.
+        assert_eq!(unsafe { libc::pipe(term_pipe.as_mut_ptr()) }, 0, "pipe(term)");
+        TERM_WR_FD.store(term_pipe[1], Ordering::SeqCst);
+
+        install_handler(libc::SIGHUP, on_hup);
+        install_handler(libc::SIGTERM, on_term);
+
+        let mut write_ok = true;
+        match spin.as_str() {
+            "T" | "X" => {
+                let mode = spin.as_bytes()[0];
+                SPIN_MODE.store(mode, Ordering::SeqCst);
+                let mut done_pipe = [-1i32; 2];
+                // SAFETY: creating an internal self-pipe for spin-completion wakeup.
+                assert_eq!(unsafe { libc::pipe(done_pipe.as_mut_ptr()) }, 0, "pipe(done)");
+                DONE_WR_FD.store(done_pipe[1], Ordering::SeqCst);
+                let exited_early = if std::thread::current().name() == Some("main") {
+                    on_usr1_spin(libc::SIGUSR1);
+                    let mut flag = [0u8; 1];
+                    // SAFETY: reading the 1-byte completion flag written by on_usr1_spin.
+                    assert_eq!(unsafe { libc::read(done_pipe[0], flag.as_mut_ptr().cast(), 1) }, 1);
+                    flag[0] != 0
+                } else {
+                    install_handler(libc::SIGUSR1, on_usr1_spin);
+                    // Mask HUP/TERM/USR1 on libtest's worker thread so all three route exclusively
+                    // to Thread 0, which spins actively in `on_usr1_spin`.
+                    block_on_current_thread(&[libc::SIGHUP, libc::SIGTERM, libc::SIGUSR1]);
+                    // SAFETY: delivering SIGUSR1 to self (routes to Thread 0, the only unmasked thread).
+                    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) }, 0, "kill(self, SIGUSR1)");
+                    let mut flag = [0u8; 1];
+                    loop {
+                        // SAFETY: blocking 1-byte read from internal done pipe.
+                        let n = unsafe { libc::read(done_pipe[0], flag.as_mut_ptr().cast(), 1) };
+                        if n == 1 {
+                            break flag[0] != 0;
+                        }
+                        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        panic!("read(done_pipe): {}", std::io::Error::last_os_error());
+                    }
+                };
+                // SAFETY: closing internal done pipe descriptors.
+                unsafe {
+                    libc::close(done_pipe[0]);
+                    libc::close(done_pipe[1]);
+                }
+                if mode == b'T' && !exited_early {
+                    wait_exit_byte(xfd);
+                }
+            }
+            "N" => {
+                assert!(write_all_raw(efd, &[tag, b'R']), "write ready event");
+                if let Some(msg) = &post_hup_print {
+                    if !poll_until_readable(xfd, Some(term_pipe[0])) {
+                        write_ok = write_all_raw(1, msg.as_bytes());
+                        assert!(write_all_raw(efd, &[tag, b'P']), "write printed event");
+                        wait_exit_byte(xfd);
+                    }
+                } else {
+                    wait_exit_byte(xfd);
+                }
+            }
+            other => panic!("unknown TEST_SIGCOUNT_SPIN={other:?}"),
+        }
+        TERM_WR_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: closing internal term self-pipe descriptors.
+        unsafe {
+            libc::close(term_pipe[0]);
+            libc::close(term_pipe[1]);
+        }
+
+        let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: non-blocking poll(0) of stdin (PTY slave for session leader).
+        let pr = unsafe { libc::poll(&mut pfd, 1, 0) };
+        let pty_hup = pr > 0 && (pfd.revents & libc::POLLHUP) != 0;
+
+        // SAFETY: plain pid/pgrp/sid queries on self.
+        let (pid, pgid, sid) = unsafe { (libc::getpid(), libc::getpgrp(), libc::getsid(0)) };
+        let hup = HUP_COUNT.load(Ordering::SeqCst);
+        let term = TERM_COUNT.load(Ordering::SeqCst);
+        std::fs::write(
+            &result_path,
+            format!(
+                "pid={pid} pgid={pgid} sid={sid} hup={hup} term={term} pty_hup={} write_ok={}\n",
+                u8::from(pty_hup),
+                u8::from(write_ok)
+            ),
+        )
+        .unwrap();
+
+        if let Some(mut c) = child.take() {
+            loop {
+                match c.wait() {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("wait child: {e}"),
+                }
+            }
+        }
+    }
+
+    pub struct ExitGuard {
+        fds: Vec<std::fs::File>,
+        sent: bool,
+    }
+
+    impl ExitGuard {
+        pub fn new(fds: Vec<std::fs::File>) -> Self {
+            Self { fds, sent: false }
+        }
+
+        pub fn release(&mut self) {
+            if !self.sent {
+                self.sent = true;
+                for f in &mut self.fds {
+                    let _ = f.write_all(b"X");
+                }
+            }
+        }
+    }
+
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    pub fn mkfifo_rw(path: &Path) -> std::fs::File {
+        assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+        std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+    }
+
+    pub fn read_event(fd: &mut std::fs::File) -> [u8; 2] {
+        let mut pfds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+        loop {
+            match rustix::event::poll(&mut pfds, Some(&ts)) {
+                Ok(n) => {
+                    assert_eq!(n, 1, "timed out waiting for helper signal event");
+                    break;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => panic!("poll event_fifo: {e}"),
+            }
+        }
+        let mut buf = [0u8; 2];
+        fd.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    pub fn helper_argv() -> Vec<String> {
+        vec![
+            std::env::current_exe().unwrap().to_str().unwrap().to_owned(),
+            "--exact".into(),
+            "signal_count_helper".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ]
+    }
+
+    pub fn parse_result(path: &Path) -> BTreeMap<String, i64> {
+        let text = std::fs::read_to_string(path).unwrap();
+        text.split_whitespace()
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                (k.to_owned(), v.parse::<i64>().unwrap())
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn signal_count_helper() {
+    sigcount::run_helper();
+}
+
+#[test]
+fn kill_hup_delivers_once_to_single_fg_process() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "0", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "leaf"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "T"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+
+    let mut hup_events = 0usize;
+    loop {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" => hup_events += 1,
+            b"PT" => break,
+            other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY should still be open: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP (events={hup_events}): {res:?}");
+    assert_eq!(hup_events, 1, "expected 1 HUP event before TERM: {res:?}");
+}
+
+#[test]
+fn kill_hup_delivers_once_to_each_member_of_two_process_fg_group() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "0", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let p_exit_path = d.dir.join("p-exit.fifo");
+    let c_exit_path = d.dir.join("c-exit.fifo");
+    let p_res_path = d.dir.join("p.res");
+    let c_res_path = d.dir.join("c.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    // Release child before parent so parent waits for child and session leader exit can't SIGHUP child.
+    let mut exit_guard =
+        sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&c_exit_path), sigcount::mkfifo_rw(&p_exit_path)]);
+
+    let mut c = d.client();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "fg_pair"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", p_exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", p_res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_CHILD_EXIT_FIFO", c_exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_CHILD_RESULT", c_res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "T"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+
+    let (mut p_ready, mut c_ready) = (false, false);
+    while !(p_ready && c_ready) {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PR" => p_ready = true,
+            b"CR" => c_ready = true,
+            other => panic!("unexpected ready event {:?}", std::str::from_utf8(other)),
+        }
+    }
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+
+    let (mut p_term, mut c_term) = (false, false);
+    while !(p_term && c_term) {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" | b"CH" => {}
+            b"PT" => p_term = true,
+            b"CT" => c_term = true,
+            other => panic!("unexpected signal event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+
+    let p = sigcount::parse_result(&p_res_path);
+    let ch = sigcount::parse_result(&c_res_path);
+    assert_eq!(ch["pgid"], p["pgid"], "child must share foreground pgrp: p={p:?} c={ch:?}");
+    assert_eq!(p["pty_hup"], 0, "PTY should still be open: {p:?}");
+    assert_eq!(p["hup"], 1, "parent in 2-proc fg must get exactly 1 HUP: p={p:?} c={ch:?}");
+    assert_eq!(ch["hup"], 1, "child in 2-proc fg must get exactly 1 HUP: p={p:?} c={ch:?}");
+}
+
+#[test]
+fn kill_hup_reaches_background_pgrp_once_alongside_fg() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "0", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let p_exit_path = d.dir.join("p-exit.fifo");
+    let b_exit_path = d.dir.join("b-exit.fifo");
+    let p_res_path = d.dir.join("p.res");
+    let b_res_path = d.dir.join("b.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard =
+        sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&b_exit_path), sigcount::mkfifo_rw(&p_exit_path)]);
+
+    let mut c = d.client();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "fg_and_bg"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", p_exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", p_res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_CHILD_EXIT_FIFO", b_exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_CHILD_RESULT", b_res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "T"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+
+    let (mut p_ready, mut b_ready) = (false, false);
+    while !(p_ready && b_ready) {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PR" => p_ready = true,
+            b"BR" => b_ready = true,
+            other => panic!("unexpected ready event {:?}", std::str::from_utf8(other)),
+        }
+    }
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+
+    let (mut p_term, mut b_term) = (false, false);
+    while !(p_term && b_term) {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" | b"BH" => {}
+            b"PT" => p_term = true,
+            b"BT" => b_term = true,
+            other => panic!("unexpected signal event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+
+    let p = sigcount::parse_result(&p_res_path);
+    let b = sigcount::parse_result(&b_res_path);
+    assert_ne!(b["pgid"], p["pgid"], "background child must be in another pgrp: p={p:?} b={b:?}");
+    assert_eq!(b["sid"], p["sid"], "background child must share session: p={p:?} b={b:?}");
+    assert_eq!(p["pty_hup"], 0, "PTY should still be open: {p:?}");
+    assert_eq!(p["hup"], 1, "fg process must get exactly 1 HUP: p={p:?} b={b:?}");
+    assert_eq!(b["hup"], 1, "background pgrp process must get exactly 1 HUP: p={p:?} b={b:?}");
+}
+
+#[test]
+fn kill_term_delivers_once_and_records_single_term_step() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--kill-term-after-ms",
+        "0",
+        "--kill-grace",
+        "10",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut sf = follow_status(&d);
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "leaf"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "X"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("TERM".into()) }))
+    });
+
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PT");
+    // Two holder round-trips ensure `read_peer` has returned to `Holder::run()` and `self.tick()`
+    // -> `advance_closings()` has run after `start_closing` before we let the program exit.
+    create(&mut c, "sync1", &["true"], 40, 5);
+    create(&mut c, "sync2", &["true"], 40, 5);
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+
+    let st = wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+    let close = st.daemon.closes.iter().find(|cl| cl.id == "t").unwrap();
+    let signals: Vec<&str> = close.steps.iter().map(|s| s.signal.as_str()).collect();
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(signals, vec!["TERM"], "daemon.closes must record one TERM step: {close:?}");
+    assert_eq!(res["term"], 1, "expected exactly 1 SIGTERM: {res:?}");
+}

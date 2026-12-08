@@ -431,13 +431,15 @@ list changes without asking again, follow it ([`terminals_follow`](#terminals_fo
 {"req": 3, "op": "kill", "id": "t1"}
 ```
 
-Closes the terminal by the close rule and replies once its program is gone: `SIGHUP` to every
-process of the terminal's tree (its program and everything it started; `daemon.trees` in the
-[status](#status_follow-status_unfollow-11) says how termd knows it) and to the PTY's foreground
-group, the PTY closed (a hangup), then (1.5) `SIGTERM` to whatever is left of the tree, and
-`SIGKILL` to what is still left after a grace (2 s by default). Its subscribers first get `exit`
-and `closed` events. `"signal": "TERM"` or `"KILL"` sends that signal first instead of `HUP`
-(`KILL`: the whole tree at once). The status document's `closes` says what each step reached.
+Closes the terminal by the close rule and replies once its program is gone: one `SIGHUP` per
+process across the terminal's tree (its program and everything it started; `daemon.trees` in the
+[status](#status_follow-status_unfollow-11) says how termd knows it) — the PTY's foreground group
+via one process-group signal, plus per-PID signals only for strays in the tree outside that group —
+then (1.5) `SIGTERM` to whatever is left of the tree, and `SIGKILL` to what is still left after a
+grace (2 s by default). Its subscribers first get `exit` and `closed` events. `"signal": "TERM"` or
+`"KILL"` starts the close rule at that signal instead of `HUP` (`TERM` escalates directly to `KILL`
+without sending `TERM` again; `KILL` ends the whole tree at once). The status document's `closes`
+says what each step reached.
 
 ### `subscribe`
 

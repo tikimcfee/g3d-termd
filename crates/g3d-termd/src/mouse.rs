@@ -192,8 +192,18 @@ fn alternate_scroll(term: &Terminal<'_, '_>, up: bool) -> Vec<u8> {
     if app { vec![0x1b, b'O', dir] } else { vec![0x1b, b'[', dir] }
 }
 
-const fn is_mouse_tracking_mode(mode: u32) -> bool {
-    matches!(mode, 9 | 1000 | 1002 | 1003)
+/// Matches Ghostty's `Parser.MAX_PARAMS` (`vendor/ghostty/src/terminal/Parser.zig`): a CSI with
+/// `params_idx >= 24` (24 or more `;` separators) is dropped without dispatch.
+const MAX_CSI_PARAMS: u8 = 24;
+
+const fn mouse_mode_bit(mode: u16) -> u8 {
+    match mode {
+        9 => 1 << 0,
+        1000 => 1 << 1,
+        1002 => 1 << 2,
+        1003 => 1 << 3,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,21 +212,24 @@ enum ResetScanState {
     Esc,
     EscInter,
     CsiEntry,
-    CsiPriv { cur: u32, saw_digit: bool, matched: bool },
+    CsiPriv { cur: u16, saw_digit: bool, params_idx: u8, seq_mask: u8 },
     CsiIgnore,
 }
 
-/// Streaming zero-allocation scanner over raw PTY output that detects any mouse-tracking reset
-/// edge: `DECRST` (`CSI ? Ps l` / 8-bit `0x9B ? Ps l`) for modes `9`, `1000`, `1002`, or `1003`
-/// (alone or inside a `;`-separated parameter list), and full terminal reset (`RIS`, `ESC c`).
+/// Streaming zero-allocation scanner over raw PTY output that detects candidate mouse-tracking
+/// reset edges: `DECRST` (`CSI ? Ps l`) clearing the last active bit of the 4-bit tracking mask
+/// (`?9`, `?1000`, `?1002`, `?1003`), `XTRESTORE` (`CSI ? Ps r`) naming a mouse tracking mode,
+/// and full terminal reset (`RIS`, `ESC c`).
 ///
-/// `libghostty-vt` has `on_reset` for `RIS` but no callback for `DECRST`, so polling the mode
-/// snapshot after a read would miss `ESC[?1002l ESC[?1002h` arriving in one chunk. This scanner
-/// catches the reset edge in constant state even when a sequence is split across reads.
+/// Tracks the 4 mouse tracking modes separately (matching Ghostty's mode bits) and matches
+/// Ghostty's 24-parameter CSI cap and 7-bit-only CSI handling (UTF-8: bare `0x9B` is never CSI).
+/// `XTSAVE`/`XTRESTORE` can leave the 4-bit estimate inexact inside a chunk; the owner resyncs it
+/// from `Terminal` after every read and treats any hit while tracking remains on safely by
+/// synthesizing the release and recording `cut_released`.
 #[derive(Clone, Copy, Debug)]
 pub struct MouseResetScanner {
     st: ResetScanState,
-    utf8_rem: u8,
+    active: u8,
 }
 
 impl Default for MouseResetScanner {
@@ -227,19 +240,25 @@ impl Default for MouseResetScanner {
 
 impl MouseResetScanner {
     pub fn new() -> Self {
-        Self { st: ResetScanState::Ground, utf8_rem: 0 }
+        Self { st: ResetScanState::Ground, active: 0 }
     }
 
-    /// Scans `bytes` and returns `true` if any mouse-tracking reset sequence completed in this
-    /// chunk. Always advances through the full slice so carry state stays accurate.
+    /// Synchronizes the 4-bit active mode mask from `Terminal`'s live mode bits after a read.
+    pub fn sync_modes(&mut self, x10: bool, normal: bool, button: bool, any: bool) {
+        self.active = (u8::from(x10)) | (u8::from(normal) << 1) | (u8::from(button) << 2) | (u8::from(any) << 3);
+    }
+
+    /// Scans `bytes` and returns `true` if any mouse-tracking reset (or `XTRESTORE` of a mouse
+    /// tracking mode) completed in this chunk. Always advances through the full slice so carry
+    /// state stays accurate.
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
         let mut hit = false;
         let mut i = 0;
         while i < bytes.len() {
-            if self.st == ResetScanState::Ground && self.utf8_rem == 0 {
-                // Fast path: skip ordinary 7-bit ASCII bytes without ESC.
+            if self.st == ResetScanState::Ground {
+                // Fast path: Ghostty parses UTF-8 without 8-bit C1 CSI, so only ESC starts a sequence.
                 let rest = &bytes[i..];
-                match rest.iter().position(|&b| b == 0x1b || b >= 0x80) {
+                match rest.iter().position(|&b| b == 0x1b) {
                     None => return hit,
                     Some(p) => i += p,
                 }
@@ -248,76 +267,97 @@ impl MouseResetScanner {
             i += 1;
             match self.st {
                 ResetScanState::Ground => {
-                    if self.utf8_rem > 0 {
-                        if (b & 0xc0) == 0x80 {
-                            self.utf8_rem -= 1;
-                            continue;
-                        }
-                        self.utf8_rem = 0;
-                    }
-                    match b {
-                        0x1b => self.st = ResetScanState::Esc,
-                        0x9b => self.st = ResetScanState::CsiEntry,
-                        0xc2..=0xdf => self.utf8_rem = 1,
-                        0xe0..=0xef => self.utf8_rem = 2,
-                        0xf0..=0xf4 => self.utf8_rem = 3,
-                        _ => {}
+                    if b == 0x1b {
+                        self.st = ResetScanState::Esc;
                     }
                 }
                 ResetScanState::Esc => match b {
                     b'[' => self.st = ResetScanState::CsiEntry,
                     b'c' => {
+                        self.active = 0;
                         hit = true;
                         self.st = ResetScanState::Ground;
                     }
                     0x20..=0x2f => self.st = ResetScanState::EscInter,
-                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
-                    0x1b => {}
-                    0x9b => self.st = ResetScanState::CsiEntry,
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f | 0x1b => {}
                     _ => self.st = ResetScanState::Ground,
                 },
                 ResetScanState::EscInter => match b {
                     0x20..=0x2f | 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
                     0x1b => self.st = ResetScanState::Esc,
-                    0x9b => self.st = ResetScanState::CsiEntry,
                     _ => self.st = ResetScanState::Ground,
                 },
                 ResetScanState::CsiEntry => match b {
-                    b'?' => self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, matched: false },
+                    b'?' => {
+                        self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, params_idx: 0, seq_mask: 0 };
+                    }
                     0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
                     0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
                     0x1b => self.st = ResetScanState::Esc,
-                    0x9b => {}
                     _ => self.st = ResetScanState::CsiIgnore,
                 },
-                ResetScanState::CsiPriv { mut cur, mut saw_digit, mut matched } => match b {
+                ResetScanState::CsiPriv { mut cur, mut saw_digit, mut params_idx, mut seq_mask } => match b {
                     b'0'..=b'9' => {
-                        cur = cur.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-                        saw_digit = true;
-                        self.st = ResetScanState::CsiPriv { cur, saw_digit, matched };
+                        if params_idx < MAX_CSI_PARAMS {
+                            cur = cur.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                            saw_digit = true;
+                        }
+                        self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask };
                     }
                     b';' => {
-                        if saw_digit && is_mouse_tracking_mode(cur) {
-                            matched = true;
+                        if params_idx < MAX_CSI_PARAMS {
+                            if saw_digit {
+                                seq_mask |= mouse_mode_bit(cur);
+                            }
+                            params_idx += 1;
+                            cur = 0;
+                            saw_digit = false;
                         }
-                        self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, matched };
+                        self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask };
+                    }
+                    b'h' => {
+                        if params_idx < MAX_CSI_PARAMS {
+                            if saw_digit {
+                                seq_mask |= mouse_mode_bit(cur);
+                            }
+                            self.active |= seq_mask;
+                        }
+                        self.st = ResetScanState::Ground;
                     }
                     b'l' => {
-                        if matched || (saw_digit && is_mouse_tracking_mode(cur)) {
-                            hit = true;
+                        if params_idx < MAX_CSI_PARAMS {
+                            if saw_digit {
+                                seq_mask |= mouse_mode_bit(cur);
+                            }
+                            if seq_mask != 0 {
+                                let was_on = self.active != 0;
+                                self.active &= !seq_mask;
+                                if was_on && self.active == 0 {
+                                    hit = true;
+                                }
+                            }
+                        }
+                        self.st = ResetScanState::Ground;
+                    }
+                    b'r' => {
+                        if params_idx < MAX_CSI_PARAMS {
+                            if saw_digit {
+                                seq_mask |= mouse_mode_bit(cur);
+                            }
+                            if seq_mask != 0 {
+                                hit = true;
+                            }
                         }
                         self.st = ResetScanState::Ground;
                     }
                     0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
                     0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
                     0x1b => self.st = ResetScanState::Esc,
-                    0x9b => self.st = ResetScanState::CsiEntry,
                     _ => self.st = ResetScanState::CsiIgnore,
                 },
                 ResetScanState::CsiIgnore => match b {
                     0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
                     0x1b => self.st = ResetScanState::Esc,
-                    0x9b => self.st = ResetScanState::CsiEntry,
                     _ => {}
                 },
             }
@@ -580,53 +620,100 @@ mod tests {
     }
 
     #[test]
-    fn mouse_reset_scanner_catches_decrst_param_lists_splits_and_ignores_non_resets() {
-        let scan = |bytes: &[u8]| MouseResetScanner::new().feed(bytes);
-        // Single DECRST for each mouse tracking mode, alone and off+on in one chunk.
-        for seq in [
-            &b"\x1b[?9l"[..],
-            b"\x1b[?1000l",
-            b"\x1b[?1002l",
-            b"\x1b[?1003l",
-            b"\x1b[?01002l",
-            b"\x1b[?1002l\x1b[?1002h",
-            b"\x1b[?1006;1002l",
-            b"\x1b[?1002;1006l",
-            b"\x1b[?;1003;l",
-            b"\x9b?1002l",
-            b"\x1bc",
-            b"\x1b[?1002\rl",
+    fn mouse_reset_scanner_matches_ghostty_modes_param_cap_xtrestore_and_no_8bit_csi() {
+        // With the corresponding mode active, DECRST, off+on in one chunk, XTRESTORE, and RIS hit.
+        for (setup, seq) in [
+            (&b"\x1b[?9h"[..], &b"\x1b[?9l"[..]),
+            (b"\x1b[?1000h", b"\x1b[?1000l"),
+            (b"\x1b[?1002h", b"\x1b[?1002l"),
+            (b"\x1b[?1003h", b"\x1b[?1003l"),
+            (b"\x1b[?1002h", b"\x1b[?01002l"),
+            (b"\x1b[?1002h", b"\x1b[?1002l\x1b[?1002h"),
+            (b"\x1b[?1002h", b"\x1b[?1006;1002l"),
+            (b"\x1b[?1002h", b"\x1b[?1002;1006l"),
+            (b"\x1b[?1003h", b"\x1b[?;1003;l"),
+            (b"\x1b[?1002h", b"\x1bc"),
+            (b"\x1b[?1002h", b"\x1b[?1002\rl"),
+            // XTRESTORE (`CSI ? Ps r`) on a mouse mode is always a candidate hit.
+            (b"\x1b[?1002h", b"\x1b[?1002r"),
+            (b"\x1b[?1002h", b"\x1b[?25;1002r"),
         ] {
-            assert!(scan(seq), "expected reset for {seq:?}");
+            let mut sc = MouseResetScanner::new();
+            assert!(!sc.feed(setup));
+            assert!(sc.feed(seq), "expected reset for {seq:?} after {setup:?}");
             // Must also match when split at every single byte boundary.
             for split in 1..seq.len() {
                 let mut sc = MouseResetScanner::new();
+                sc.feed(setup);
                 let a = sc.feed(&seq[..split]);
                 let b = sc.feed(&seq[split..]);
                 assert!(a || b, "split at {split} missed {seq:?}");
             }
             // And when fed one byte at a time.
             let mut sc = MouseResetScanner::new();
+            sc.feed(setup);
             assert!(seq.iter().any(|&b| sc.feed(&[b])), "byte-by-byte missed {seq:?}");
         }
 
-        // Non-resets must NOT trigger.
-        for seq in [
-            &b"hello world"[..],
-            b"\x1b[?1002h",
-            b"\x1b[?1006l",
-            b"\x1b[?25l\x1b[?2026l",
-            b"\x1b[1002l",
-            b"\x1b[?1002$l",
-            b"\x1b[?1002:1l",
-            b"\x1b[?1002\x18l",
-            b"\x1b(?1002l",
-            b"\x1b([?1002l",
-            // UTF-8 U+259B (`▛` = E2 96 9B) contains byte 0x9B as a continuation byte, not CSI.
-            "\u{259b}?1002l".as_bytes(),
-        ] {
-            assert!(!scan(seq), "unexpected false positive for {seq:?}");
+        // 4-bit per-mode tracking: clearing a mode that isn't the last active one does NOT hit.
+        {
+            let mut sc = MouseResetScanner::new();
+            assert!(!sc.feed(b"\x1b[?1002h"));
+            assert!(!sc.feed(b"\x1b[?1000l"), "resetting 1000 while 1002 is set must not hit");
+            assert!(!sc.feed(b"\x1b[?1000h"));
+            assert!(!sc.feed(b"\x1b[?1002l"), "resetting 1002 while 1000 is still set must not hit");
+            assert!(sc.feed(b"\x1b[?1000l"), "resetting the last active mode (1000) must hit");
         }
+
+        // Non-resets must NOT trigger (even when 1002 is active), and differential-check against
+        // libghostty-vt that tracking remains on.
+        let non_hits: Vec<Vec<u8>> = vec![
+            b"hello world".to_vec(),
+            b"\x1b[?1002h".to_vec(),
+            b"\x1b[?1000l".to_vec(),
+            b"\x1b[?1006l".to_vec(),
+            b"\x1b[?25l\x1b[?2026l".to_vec(),
+            b"\x1b[?25r".to_vec(),
+            b"\x1b[1002l".to_vec(),
+            b"\x1b[?1002$l".to_vec(),
+            b"\x1b[?1002:1l".to_vec(),
+            b"\x1b[?1002\x18l".to_vec(),
+            b"\x1b(?1002l".to_vec(),
+            b"\x1b([?1002l".to_vec(),
+            // Ghostty parses UTF-8 without 8-bit C1 CSI: bare 0x9B and ESC + U+259B + ?1002l are non-hits.
+            b"\x9b?1002l".to_vec(),
+            "\u{259b}?1002l".as_bytes().to_vec(),
+            "\x1b\u{259b}?1002l".as_bytes().to_vec(),
+            // Over-long parameter list (24 semicolons -> 25 params >= Ghostty MAX_PARAMS=24): ignored.
+            format!("\x1b[?1002{}l", ";0".repeat(24)).into_bytes(),
+            format!("\x1b[?{}1002l", "0;".repeat(24)).into_bytes(),
+        ];
+        for seq in &non_hits {
+            let mut t = Terminal::new(80, 24).unwrap();
+            t.vt_write(b"\x1b[?1002h");
+            let mut sc = MouseResetScanner::new();
+            sc.feed(b"\x1b[?1002h");
+            t.vt_write(seq);
+            assert!(t.is_mouse_tracking().unwrap(), "ghostty unexpectedly turned off tracking on {seq:?}");
+            assert!(!sc.feed(seq), "unexpected false positive for {seq:?}");
+        }
+        // 8-bit 0x9B is also never treated as CSI inside Esc/CsiPriv/CsiIgnore arms.
+        for seq in [&b"\x1b\x9b?1002l"[..], b"\x1b[?1002\x9b?1002l", b"\x1b[?\x9b?1002l"] {
+            let mut sc = MouseResetScanner::new();
+            sc.feed(b"\x1b[?1002h");
+            assert!(!sc.feed(seq), "8-bit 0x9B must not be recognized as CSI in {seq:?}");
+        }
+
+        // Exact parameter-cap boundary: 23 semicolons (24 params == MAX_PARAMS) IS dispatched by
+        // Ghostty and MUST hit in the scanner.
+        let at_cap = format!("\x1b[?{}1002l", "0;".repeat(23)).into_bytes();
+        let mut t = Terminal::new(80, 24).unwrap();
+        t.vt_write(b"\x1b[?1002h");
+        let mut sc = MouseResetScanner::new();
+        sc.feed(b"\x1b[?1002h");
+        t.vt_write(&at_cap);
+        assert!(!t.is_mouse_tracking().unwrap(), "ghostty must dispatch 24-param DECRST");
+        assert!(sc.feed(&at_cap), "scanner must hit at exact 24-param cap");
     }
 
     /// A table cell as bytes: `ESC`/`CSI` spelled out, `·` a space, `—` nothing.

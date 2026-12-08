@@ -1010,14 +1010,20 @@ zero timers:
 - A non-wheel `press` from B that writes bytes ends A's grab first: termd synthesizes a release for
   each of A's held buttons at A's `last_cell` in the terminal's current mouse format, writes those
   bytes ahead of B's press, and starts B's grab.
-- The grab ends when A releases all held buttons, when the program turns mouse tracking off (any
-  `DECRST` of `?9`/`?1000`/`?1002`/`?1003` or full reset clears it without synthesizing, even if
-  re-enabled within the same read), or when A unsubscribes, disconnects (EOF), or an upgrade cut
-  runs (termd synthesizes the release(s) at A's `last_cell`).
-- After a failed upgrade (cut followed by resume), termd keeps the cut's synthesized release and
-  remembers A's released buttons: A's later held-button `move` and matching `release` requests are
-  dropped (`ok: true, written: 0`) until A's next press (or until those buttons are released),
-  while B is free because the program already saw the release.
+- The grab ends when A releases all held buttons, when the program turns mouse tracking off
+  (cleared without synthesizing when tracking is off after the read), when a mid-read tracking
+  reset (`DECRST` clearing the last active bit of `?9`/`?1000`/`?1002`/`?1003`, `XTRESTORE`
+  `CSI ? Ps r` of a mouse mode, or `RIS`) leaves tracking still on after the read (termd
+  synthesizes the release(s) and remembers A's released buttons per button, just as on a cut, so
+  the program never keeps a phantom held button or sees a duplicate release), or when A
+  unsubscribes, disconnects (EOF), or an upgrade cut runs (termd synthesizes the release(s) at A's
+  `last_cell`).
+- After a cut (including during the cut itself and after a failed upgrade's resume) or a mid-read
+  reset while tracking stayed on, termd keeps its synthesized release and remembers A's released
+  buttons per button: A's later `move` and `release` requests for a remembered button are dropped
+  with `ok: true, written: 0` (not `busy`, even during a cut) until A presses that button again or
+  releases it (releasing removes only that button; pressing button X clears only X), while B is
+  free because the program already saw the release.
 - Button releases for currently held grab buttons — real or synthesized — are accepted even past
   the terminal's input buffer limit (`--input-buffer`), so a full input queue never traps a button
   held. The overshoot is bounded at one release per held button (a few bytes).

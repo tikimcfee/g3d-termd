@@ -1160,6 +1160,7 @@ impl Owner {
             mouse_reset: mouse::MouseResetScanner::new(),
         };
         o.modes = o.current_modes();
+        o.sync_mouse_reset_scanner();
         {
             let st = &o.tref.stats;
             st.snapshot_bytes.store(snap_sizes.iter().sum(), SeqCst);
@@ -1480,11 +1481,28 @@ impl Owner {
         }
     }
 
+    fn sync_mouse_reset_scanner(&mut self) {
+        self.mouse_reset.sync_modes(
+            self.term.mode(VtMode::X10_MOUSE).unwrap_or(false),
+            self.term.mode(VtMode::NORMAL_MOUSE).unwrap_or(false),
+            self.term.mode(VtMode::BUTTON_MOUSE).unwrap_or(false),
+            self.term.mode(VtMode::ANY_MOUSE).unwrap_or(false),
+        );
+    }
+
     fn process(&mut self, chunk: Arc<[u8]>) {
         self.term.vt_write(&chunk);
-        if self.mouse_reset.feed(&chunk) {
+        let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
+        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        self.sync_mouse_reset_scanner();
+        if !tracking {
             self.mouse_grab = None;
             self.cut_released.clear();
+        } else if reset_hit {
+            // Tracking is still on after the read (e.g. off+on in one chunk, or XTRESTORE):
+            // synthesize the grab's release and record `cut_released` so the program never keeps
+            // a phantom held button and never receives a duplicate release.
+            self.release_mouse_grab_and_remember();
         }
         let start = self.seq;
         self.seq += chunk.len() as u64;
@@ -1572,10 +1590,6 @@ impl Owner {
             self.pwd = String::from_utf8_lossy(self.term.pwd().unwrap_or(b"")).into_owned();
             self.tref.stats.slow.lock().unwrap().pwd.clone_from(&self.pwd);
             self.event_all(false, &Event::Pwd { pwd: self.pwd.clone() });
-        }
-        if self.fx.reset.take() {
-            self.mouse_grab = None;
-            self.cut_released.clear();
         }
         let m = self.current_modes();
         if m != self.modes {
@@ -2859,12 +2873,13 @@ impl Owner {
         let is_wheel = spec.button.is_some_and(mouse::is_wheel_button);
         let non_wheel_press = spec.action == Action::Press && spec.button.is_some() && !is_wheel;
 
-        // If termd already released `conn`'s held buttons at a failed upgrade's cut, drop `conn`'s
-        // stale held-button `move` and matching `release` requests until `conn`'s next press (or
-        // until those buttons have been released).
+        // If termd already released one or more of `conn`'s buttons (at a cut or a mid-read
+        // tracking reset while tracking stayed on), drop `conn`'s stale `move` and `release`
+        // requests for those buttons (`written: 0`, even during a cut) until `conn` presses that
+        // button again or releases it.
         if let Some(pos) = self.cut_released.iter().position(|cr| cr.conn == conn) {
             match spec.action {
-                Action::Motion if spec.button.is_some() => {
+                Action::Motion if spec.button.is_some_and(|b| self.cut_released[pos].buttons.contains(&b)) => {
                     reply_ok(out, req, &WrittenReply { written: 0 });
                     return true;
                 }
@@ -2962,8 +2977,15 @@ impl Owner {
 
         // Update grab state and `last_writer` only after the write succeeded.
         if non_wheel_press && tracking && !bytes.is_empty() {
-            self.cut_released.retain(|cr| cr.conn != conn);
             let btn = spec.button.expect("checked");
+            // Per-button: pressing `btn` clears only `btn` from `cut_released`, preserving any
+            // other buttons still awaiting their stale real release.
+            if let Some(pos) = self.cut_released.iter().position(|cr| cr.conn == conn) {
+                self.cut_released[pos].buttons.retain(|&b| b != btn);
+                if self.cut_released[pos].buttons.is_empty() {
+                    self.cut_released.remove(pos);
+                }
+            }
             match &mut self.mouse_grab {
                 Some(g) if g.conn == conn => {
                     if !g.held_buttons.contains(&btn) {
@@ -3049,8 +3071,15 @@ impl Owner {
     /// Ends any active `mouse_grab` at an upgrade cut so the handoff blob carries clean releases
     /// and the program isn't left with a phantom held button after connections close on commit.
     /// Remembers the released buttons so if the upgrade fails (`TermOp::Resume`), the former
-    /// grabber's stale held-button moves and releases are dropped until its next press.
+    /// grabber's stale held-button moves and releases are dropped until it presses each button
+    /// again or releases it.
     fn release_mouse_grab_on_cut(&mut self) {
+        self.release_mouse_grab_and_remember();
+    }
+
+    /// Synthesizes release(s) for the active `mouse_grab` in the current encoding, ends the grab,
+    /// and records the released buttons in `cut_released` per connection/button.
+    fn release_mouse_grab_and_remember(&mut self) {
         let Some(grab) = self.mouse_grab.take() else { return };
         let conn = grab.conn;
         let sub_idx = self.sub_index(conn);

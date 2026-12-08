@@ -50,8 +50,9 @@ temporary directory.
   and in `list`/`status`, edge-triggered `EVENT writer` + `status.last_writer` excluding focus-only
   reports, wheel and daemon query replies, timerless `mouse_grab` with per-connection `last_cell`
   and synthesized releases on EOF/`SIGKILL`/takeover/cut — including failed and successful
-  upgrades with a grab held, tracking off+on in a single read, real and synthesized releases
-  accepted past `input_max`, and `EVENT role { role: "attach", reason: "upgrade" }` on cut — and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
+  upgrades with a grab held, per-button `cut_released` across a failed upgrade, level-switch
+  `?1000l` under `?1002` + `XTRESTORE` safety, tracking off+on in a single read, real and
+  synthesized releases accepted past `input_max`, and `EVENT role { role: "attach", reason: "upgrade" }` on cut — and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an
   unwritable log), stop, a daemonized

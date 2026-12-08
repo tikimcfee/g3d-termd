@@ -5241,11 +5241,19 @@ fn protocol_1_9_mouse_grab_off_on_in_one_read() {
     let w: WrittenReply = holder.request(mop(sh.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
     assert!(w.written > 0);
 
-    // Emit `\x1b[?1002l\x1b[?1002hAFTER\n` in one write.
+    // Emit `\x1b[?1002l\x1b[?1002hAFTER\n` in one write. Because tracking is still on after the
+    // read, termd synthesizes the grab release at the reset edge, records `cut_released`, and
+    // ends the grab so `holder`'s later real release and unsubscribe emit nothing further.
+    let after_start = seen.output.len();
     std::fs::write(&go_fifo, b"go\n").unwrap();
     read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"AFTER"));
+    // Wait for `cat` to echo the release synthesized at the off+on hit, then confirm `holder`'s
+    // real release is dropped (`written: 0`) and `unsubscribe` emits nothing further before CLEAN.
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[after_start..], b"\x1b[<0;3;3m"));
+    let late_rel: WrittenReply =
+        holder.request(mop(sh.handle, MouseAction::Release, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert_eq!(late_rel.written, 0, "holder's later real release must be dropped after off+on synthesized release");
 
-    // Reply-ordered `unsubscribe` followed by `CLEAN` sentinel: no stale release may arrive.
     let before_unsub = seen.output.len();
     let _: Empty = holder.request(Op::Unsubscribe(HandleOnly { handle: sh.handle })).unwrap();
     let mut checker = Client::connect(&d.socket, "checker").unwrap();
@@ -5254,7 +5262,7 @@ fn protocol_1_9_mouse_grab_off_on_in_one_read() {
     read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_unsub..], b"CLEAN"));
     assert!(
         !contains(&seen.output[before_unsub..], b"\x1b[<0;3;3m"),
-        "off+on in one read must clear grab without stale release: {:?}",
+        "off+on in one read must not emit a second release on unsubscribe: {:?}",
         String::from_utf8_lossy(&seen.output[before_unsub..])
     );
 }
@@ -5361,4 +5369,226 @@ fn protocol_1_9_mouse_grab_release_past_input_max() {
     let before_drain2 = seen2.output.len();
     std::fs::write(&drain2, b"go\n").unwrap();
     read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.output[before_drain2..], b"\x1b[<0;5;6m"));
+}
+
+/// (1.9) Scanner mode tracking & safe release on hit while tracking stays on:
+/// 1. With `?1002` on and A grabbing, the program emitting `?1000l` (changing tracking level) does
+///    NOT drop A's grab: B's moves are dropped inside the drag, A's real release reaches the
+///    program exactly once, and A disconnecting afterwards sends nothing further.
+/// 2. With `?1002` saved (`?1002s`) and on while A grabs, the program emitting `XTRESTORE`
+///    (`?1002r`) leaves tracking on while triggering a scanner candidate hit: termd synthesizes
+///    A's release immediately and records `cut_released`, so A's real release is dropped
+///    (`written: 0`) and the program sees the release exactly once.
+#[test]
+fn protocol_1_9_mouse_grab_level_switch_and_xtrestore_safety() {
+    use std::process::Command;
+
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+    let count_sub = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).filter(|w| *w == needle).count();
+
+    let d = Daemon::start();
+
+    // 1. 1002 on, A grabbing, program emits `?1000l`: grab stays intact, B move dropped, A release
+    //    arrives once, A unsubscribe sends nothing further.
+    let f1 = d.dir.join("lvl.fifo");
+    assert!(Command::new("mkfifo").arg(&f1).status().unwrap().success());
+    let script1 = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY\\n'; \
+         read -r _ < '{}'; printf '\\033[?1000lAFTER\\n'; exec cat",
+        f1.display()
+    );
+    let mut obs1 = Client::connect(&d.socket, "obs1").unwrap();
+    obs1.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs1, "lvl", &["sh", "-c", &script1], 80, 24);
+    let _so1 = subscribe(&mut obs1, "lvl", Role::Watch, None);
+    let mut seen1 = Seen::default();
+    read_until(&mut obs1, &mut seen1, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut a1 = Client::connect(&d.socket, "a1").unwrap();
+    let mut b1 = Client::connect(&d.socket, "b1").unwrap();
+    let sa1: SubscribeReply = a1.request(sub_req("lvl", Mode::None, Role::Attach, None, None)).unwrap();
+    let sb1: SubscribeReply = b1.request(sub_req("lvl", Mode::None, Role::Attach, None, None)).unwrap();
+    // Warm B's encoder under 1002+1006 without starting a grab.
+    let bw: WrittenReply = b1.request(mop(sb1.handle, MouseAction::Press, MouseButton::WheelUp, 1.0, 1.0)).unwrap();
+    assert!(bw.written > 0);
+    // A grabs Left at (2, 2).
+    let ap: WrittenReply = a1.request(mop(sa1.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert!(ap.written > 0);
+
+    // Program emits `?1000lAFTER\n` (1002 stays on).
+    let after1_start = seen1.output.len();
+    std::fs::write(&f1, b"go\n").unwrap();
+    read_until(&mut obs1, &mut seen1, 10, |s| contains(&s.bytes, b"AFTER"));
+
+    // B's move inside A's drag MUST still be dropped (`written: 0`).
+    let bm: WrittenReply = b1.request(mop(sb1.handle, MouseAction::Move, MouseButton::Left, 5.0, 5.0)).unwrap();
+    assert_eq!(bm.written, 0, "B move must be dropped inside A's drag after ?1000l under ?1002");
+
+    // A's real Release succeeds and reaches the program exactly once.
+    let ar: WrittenReply = a1.request(mop(sa1.handle, MouseAction::Release, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert!(ar.written > 0, "A real release must succeed");
+    // A unsubscribes (reply-ordered) followed by CLEAN sentinel: nothing further sent.
+    let _: Empty = a1.request(Op::Unsubscribe(HandleOnly { handle: sa1.handle })).unwrap();
+    b1.input(sb1.handle, b"CLEAN1").unwrap();
+    read_until(&mut obs1, &mut seen1, 10, |s| contains(&s.output[after1_start..], b"CLEAN1"));
+    let slice1 = &seen1.output[after1_start..];
+    assert_eq!(
+        count_sub(slice1, b"\x1b[<0;3;3m"),
+        1,
+        "A's release must reach program exactly once: {:?}",
+        String::from_utf8_lossy(slice1)
+    );
+    assert!(
+        !contains(slice1, b"\x1b[<32;6;6M"),
+        "B's move must not reach program inside A's drag: {:?}",
+        String::from_utf8_lossy(slice1)
+    );
+
+    // 2. XTRESTORE (`?1002r`) while tracking stays on: scanner candidate hit synthesizes A's
+    //    release and records `cut_released`, so A's subsequent real release is dropped (`written: 0`)
+    //    and the program sees the release exactly once.
+    let f2 = d.dir.join("xtr.fifo");
+    assert!(Command::new("mkfifo").arg(&f2).status().unwrap().success());
+    let script2 = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006h\\033[?1002sREADY\\n'; \
+         read -r _ < '{}'; printf '\\033[?1002rAFTER2\\n'; exec cat",
+        f2.display()
+    );
+    let mut obs2 = Client::connect(&d.socket, "obs2").unwrap();
+    obs2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs2, "xtr", &["sh", "-c", &script2], 80, 24);
+    let _so2 = subscribe(&mut obs2, "xtr", Role::Watch, None);
+    let mut seen2 = Seen::default();
+    read_until(&mut obs2, &mut seen2, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut a2 = Client::connect(&d.socket, "a2").unwrap();
+    let sa2: SubscribeReply = a2.request(sub_req("xtr", Mode::None, Role::Attach, None, None)).unwrap();
+    let ap2: WrittenReply = a2.request(mop(sa2.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert!(ap2.written > 0);
+
+    let after2_start = seen2.output.len();
+    std::fs::write(&f2, b"go\n").unwrap();
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.bytes, b"AFTER2"));
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.output[after2_start..], b"\x1b[<0;3;3m"));
+
+    // A's real Release must be dropped (`written: 0`) because termd already synthesized it on XTRESTORE.
+    let ar2: WrittenReply = a2.request(mop(sa2.handle, MouseAction::Release, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert_eq!(ar2.written, 0, "A's real release after XTRESTORE synthesized release must be dropped");
+    let _: Empty = a2.request(Op::Unsubscribe(HandleOnly { handle: sa2.handle })).unwrap();
+    let mut chk = Client::connect(&d.socket, "chk").unwrap();
+    let schk: SubscribeReply = chk.request(sub_req("xtr", Mode::None, Role::Attach, None, None)).unwrap();
+    chk.input(schk.handle, b"CLEAN2").unwrap();
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.output[after2_start..], b"CLEAN2"));
+    let slice2 = &seen2.output[after2_start..];
+    assert_eq!(
+        count_sub(slice2, b"\x1b[<0;3;3m"),
+        1,
+        "release must appear exactly once after XTRESTORE: {:?}",
+        String::from_utf8_lossy(slice2)
+    );
+}
+
+/// (1.9) `cut_released` is tracked per button: A holds Left and Right at a failed upgrade's cut;
+/// after `Resume`, A presses and drags Middle, then releases Left, Middle, and Right. Pressing
+/// Middle must NOT clear Left/Right from `cut_released`, so neither Left nor Right is released a
+/// second time, while Middle's press, drag, and release all reach the program.
+#[test]
+fn protocol_1_9_cut_released_is_per_button() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hexdump = "stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY\\n'; \
+         while :; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && exit 0; printf '[%s]' \"$b\"; done";
+    let hex = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(|b| format!("[{b:02x}]")).collect::<String>().into_bytes() };
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+
+    let d = Daemon::start();
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs, "mb", &["sh", "-c", hexdump], 80, 24);
+    let _so = subscribe(&mut obs, "mb", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut a = Client::connect(&d.socket, "ptr-a").unwrap();
+    let sa: SubscribeReply = a.request(sub_req("mb", Mode::None, Role::Attach, None, None)).unwrap();
+    assert!(
+        a.request::<WrittenReply>(mop(sa.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap().written > 0
+    );
+    assert!(
+        a.request::<WrittenReply>(mop(sa.handle, MouseAction::Press, MouseButton::Right, 2.0, 2.0)).unwrap().written
+            > 0
+    );
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output, &hex(b"\x1b[<2;3;3M")));
+
+    let state = d.dir.join("per-btn.state");
+    let wrapper = d.dir.join("per-btn.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nexit 1\n",
+            state.display(),
+            state.display(),
+            bin(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut asker = Client::connect(&d.socket, "asker").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let before_cut = seen.output.len();
+    let _: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    // Both Left and Right releases are synthesized at cut.
+    read_until(&mut obs, &mut seen, 10, |s| {
+        contains(&s.output[before_cut..], &hex(b"\x1b[<0;3;3m"))
+            && contains(&s.output[before_cut..], &hex(b"\x1b[<2;3;3m"))
+    });
+    let after_cut = seen.output.len();
+
+    // A presses and drags Middle (must succeed and must NOT clear Left/Right from cut_released).
+    assert!(
+        a.request::<WrittenReply>(mop(sa.handle, MouseAction::Press, MouseButton::Middle, 3.0, 3.0)).unwrap().written
+            > 0
+    );
+    assert!(
+        a.request::<WrittenReply>(mop(sa.handle, MouseAction::Move, MouseButton::Middle, 4.0, 4.0)).unwrap().written
+            > 0,
+        "dragging newly pressed Middle must succeed while Left/Right remain cut_released"
+    );
+    // A releases Left: MUST be dropped (`written: 0`), not sent a second time!
+    let rel_left: WrittenReply = a.request(mop(sa.handle, MouseAction::Release, MouseButton::Left, 4.0, 4.0)).unwrap();
+    assert_eq!(rel_left.written, 0, "Left release must still be dropped after pressing Middle");
+    // A releases Middle: MUST succeed (`written > 0`).
+    let rel_mid: WrittenReply = a.request(mop(sa.handle, MouseAction::Release, MouseButton::Middle, 4.0, 4.0)).unwrap();
+    assert!(rel_mid.written > 0, "Middle release must reach program");
+    // A releases Right: MUST also be dropped (`written: 0`).
+    let rel_right: WrittenReply =
+        a.request(mop(sa.handle, MouseAction::Release, MouseButton::Right, 4.0, 4.0)).unwrap();
+    assert_eq!(rel_right.written, 0, "Right release must still be dropped after pressing Middle");
+
+    a.input(sa.handle, b"END_PER_BTN").unwrap();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[after_cut..], &hex(b"END_PER_BTN")));
+    let slice = &seen.output[after_cut..];
+    assert!(contains(slice, &hex(b"\x1b[<1;4;4M")), "Middle press must reach program");
+    assert!(contains(slice, &hex(b"\x1b[<33;5;5M")), "Middle drag must reach program");
+    assert!(contains(slice, &hex(b"\x1b[<1;5;5m")), "Middle release must reach program");
+    assert!(!contains(slice, &hex(b"\x1b[<0;5;5m")), "Left must not be released a second time");
+    assert!(!contains(slice, &hex(b"\x1b[<2;5;5m")), "Right must not be released a second time");
 }

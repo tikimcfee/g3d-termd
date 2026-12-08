@@ -2230,10 +2230,12 @@ Protocol **1.9** builds on this rule with zero timers:
   `move`/`release` (`written: 0`), letting wheel pass through, synthesizing releases at `last_pos`
   on disconnect/unsubscribe/cut/takeover by another connection's press that writes bytes (accepting
   real and synthesized releases for held buttons even past `input_max`, bounded to one release per
-  held button, and remembering cut-released buttons across a failed upgrade so the former grabber's
-  stale held-button moves/releases are dropped until its next press), and clearing without
-  synthesis on mouse-tracking `DECRST` (`?9`/`?1000`/`?1002`/`?1003`, even off+on in one read) or
-  full reset. A transient lease ended at an upgrade cut demotes the lessee with
+  held button, and remembering cut-released buttons per button so the former grabber's stale moves/
+  releases for those buttons are dropped `written: 0` until it presses each button again or
+  releases it), clearing silently when mouse tracking is off after a read, and synthesizing +
+  remembering on a mid-read reset (`DECRST` clearing the last active bit of the 4-bit
+  `?9`/`?1000`/`?1002`/`?1003` mask, `XTRESTORE` `CSI ? Ps r`, or `RIS`) that leaves tracking on.
+  A transient lease ended at an upgrade cut demotes the lessee with
   `EVENT role { role: "attach", reason: "upgrade" }`.
 
 Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that

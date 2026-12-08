@@ -1307,8 +1307,12 @@ all of it, and the status says what runs (PROTOCOL.md's `daemon.trees`, `termina
   after its `SIGTERM`; skipped when the asked signal was already `SIGTERM`); each followed by
   `SIGCONT`, so a stopped process acts on it (systemd.kill(5): `SIGTERM` "followed by `SIGCONT`";
   the kernel's tty hangup does the same); `SIGKILL` to what is still left after `--kill-grace`
-  (2 s: a closed window is not a service, whose `TimeoutStopSec` is 90 s). What each step reached
-  is in the log and the status document, and a close that needed `SIGKILL` is an error (`killed`).
+  (2 s: a closed window is not a service, whose `TimeoutStopSec` is 90 s). The brain keeps its copy
+  of the PTY master open until the program exits (`finish`), draining shutdown output event-driven
+  so closing the master cannot inject an extra kernel `SIGHUP` during cleanup or on `kill --signal
+  TERM` (a program that ignores `HUP` and `TERM` and exits only on PTY EOF waits for the `TERM` and
+  `KILL` escalation). What each step reached is in the log and the status document, and a close that
+  needed `SIGKILL` is an error (`killed`).
 - **A program that exits on its own** leaves its `nohup` jobs running, as every terminal does
   (tmux, screen, Ghostty): they are the person's. termd lists them as **leftovers** until they end,
   and ends them with the namespace (the session's end, as logind's `KillUserProcesses=` ends a

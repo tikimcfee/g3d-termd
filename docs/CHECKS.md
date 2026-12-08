@@ -90,7 +90,11 @@ temporary directory.
   idle `mode: none` and post-`WELCOME` connections not holding up an `upgrade` cut (completing well
   under 900 ms while still delivering buffered `ERROR restart`), a half-closed leaving connection
   draining its queued frames intact across an `upgrade` cut, a user `kill` racing an `upgrade` cut
-  deferring `finish` until `Resume`, and a full-buffer stuck viewer
+  deferring `finish` until `Resume`, single-signal `kill` delivery (one `SIGHUP` per process for a
+  single fg process, a two-process fg group, and a background pgrp stray; single `SIGTERM` step for
+  `kill --signal TERM` with zero `SIGHUP`s; post-`HUP` shutdown output drained and captured while
+  the PTY master stays open until exit; plus `g3d-hold`'s `tree::tests` dispatch units), and a
+  full-buffer stuck viewer
   tripping the 1 s no-progress backstop and logged with its `conn` id and sanitized `HELLO.client`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,

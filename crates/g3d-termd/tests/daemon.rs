@@ -7299,7 +7299,8 @@ mod sigcount {
                 if let Some(msg) = &post_hup_print {
                     if !poll_until_readable(xfd, Some(term_pipe[0])) {
                         write_ok = write_all_raw(1, msg.as_bytes());
-                        assert!(write_all_raw(efd, &[tag, b'P']), "write printed event");
+                        let kind = if write_ok { b'P' } else { b'E' };
+                        assert!(write_all_raw(efd, &[tag, kind]), "write printed event");
                         wait_exit_byte(xfd);
                     }
                 } else {
@@ -7703,4 +7704,151 @@ fn kill_term_delivers_once_and_records_single_term_step() {
     let res = sigcount::parse_result(&res_path);
     assert_eq!(signals, vec!["TERM"], "daemon.closes must record one TERM step: {close:?}");
     assert_eq!(res["term"], 1, "expected exactly 1 SIGTERM: {res:?}");
+}
+
+#[test]
+fn kill_hup_captures_output_printed_after_hup() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "250", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut obs = d.client();
+    obs.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut cap_client = d.client();
+    cap_client.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let marker = "POST_HUP_SHUTDOWN_LINE";
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "leaf"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "N"),
+        ("TEST_SIGCOUNT_POST_HUP_PRINT", &format!("{marker}\r\n")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = obs
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    let _sub = subscribe(&mut obs, "t", Role::Watch, None);
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+
+    let mut hup_events = 0usize;
+    let mut saw_term = false;
+    loop {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" => hup_events += 1,
+            b"PT" => saw_term = true,
+            b"PP" => break,
+            b"PE" => panic!("write to PTY after HUP failed (PTY master closed before program exited)"),
+            other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    assert!(saw_term, "expected SIGTERM at 250 ms before post-HUP print");
+
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output, marker.as_bytes()));
+
+    let cap: CaptureReply = cap_client
+        .request(Op::Capture(Capture { id: "t".into(), format: None, history_rows: Some(100), unwrap: Some(true) }))
+        .unwrap();
+    assert!(cap.text.contains(marker), "capture must hold post-HUP output; got: {:?}", cap.text);
+
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+    read_until(&mut obs, &mut seen, 10, |s| s.closed);
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["write_ok"], 1, "post-HUP stdout write must succeed: {res:?}");
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open while program runs: {res:?}");
+    assert_eq!(res["hup"], 1, "must receive exactly 1 HUP with no kernel master-close HUP: {res:?}");
+    assert_eq!(hup_events, 1, "expected 1 HUP event: {res:?}");
+}
+
+#[test]
+fn kill_term_delivers_no_hup_while_program_runs() {
+    use std::collections::BTreeMap;
+
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "250", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "leaf"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", "N"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "t".into(),
+            argv: Some(sigcount::helper_argv()),
+            env: Some(env),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    // Second terminal ignores HUP and ends on the daemon's 250 ms TERM escalation, providing an
+    // event-driven barrier past the old 100 ms master-close timer without any sleep in the test.
+    create(&mut c, "gate", &["sh", "-c", "trap '' HUP; printf GATE_READY; exec sleep 60"], 40, 5);
+    let mut gate_obs = d.client();
+    gate_obs.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _gs = subscribe(&mut gate_obs, "gate", Role::Watch, None);
+    let mut gate_seen = Seen::default();
+    read_until(&mut gate_obs, &mut gate_seen, 10, |s| contains(&s.bytes, b"GATE_READY"));
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("TERM".into()) }))
+    });
+
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PT");
+
+    // Kill `gate` with HUP: it exits when `--kill-term-after-ms 250` delivers SIGTERM.
+    let _: Empty = c.request(Op::Kill(Kill { id: "gate".into(), signal: Some("HUP".into()) })).unwrap();
+
+    exit_guard.release();
+    killer.join().unwrap().unwrap();
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open while program runs: {res:?}");
+    assert_eq!(res["hup"], 0, "kill --signal TERM must deliver zero SIGHUPs: {res:?}");
+    assert_eq!(res["term"], 1, "kill --signal TERM must deliver exactly 1 SIGTERM: {res:?}");
 }

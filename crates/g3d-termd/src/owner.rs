@@ -1282,7 +1282,7 @@ impl Owner {
 
     fn snapshot_due(&self) -> Option<Duration> {
         let every = self.reg.cfg.snapshot_interval;
-        if every.is_zero() || self.cut || self.seq == self.snap_seq || self.master.is_none() {
+        if every.is_zero() || self.cut || self.killing.is_some() || self.seq == self.snap_seq || self.master.is_none() {
             return None;
         }
         Some(every.saturating_sub(self.last_snap.elapsed()))
@@ -3637,31 +3637,13 @@ impl Owner {
         }
     }
 
-    /// Asks the holder to signal the program's process groups (it sends `SIGKILL` after the
-    /// grace), takes what the program prints on its way out, and closes our copy of the PTY;
-    /// with the holder's closed too, the kernel hangs the session up. `finish` follows the
-    /// holder's `exited`.
+    /// Asks the holder to signal the terminal's process tree (it escalates to `SIGTERM` and
+    /// `SIGKILL` by the close rule). Keeps our copy of the PTY master open so `run` keeps draining
+    /// shutdown output event-driven and the kernel does not inject an extra `SIGHUP` on master
+    /// close; `finish` closes the master once the holder reports `exited`.
     fn kill(&mut self, signal: Signal) {
         self.killing = Some(Instant::now());
         self.reg.hold.send(&json!({"m": "kill", "handle": self.tref.handle, "signal": signal.as_raw()}), &[]);
-        let mut buf = vec![0u8; READ_CHUNK];
-        let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until && self.exit.is_none() {
-            while let Ok(cmd) = self.rx.try_recv() {
-                if let TermOp::Exited(e) = cmd.op {
-                    self.exit = Some(e);
-                } else {
-                    self.handle(cmd);
-                }
-            }
-            match self.read_once(&mut buf) {
-                Some(true) => {}
-                Some(false) => std::thread::sleep(Duration::from_millis(5)),
-                None => break,
-            }
-        }
-        while self.read_once(&mut buf) == Some(true) {}
-        self.master = None;
     }
 
     /// The terminal is over: tell every subscriber, leave the registry, release it to the

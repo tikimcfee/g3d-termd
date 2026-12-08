@@ -24,7 +24,7 @@ use rustix::termios::{self, OptionalActions, Termios};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -83,7 +83,7 @@ enum Cmd {
     },
     /// Attach this terminal: see the screen, type into it.
     #[command(
-        after_help = "Exit codes:\n  0  detached cleanly (Ctrl-\\ Ctrl-\\ or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments (or option unsupported by an older daemon)\n  3  ownership demotion (--take: another client took the terminal)\n  4  already owned (--take --if-vacant: another client owns the terminal)"
+        after_help = "Exit codes:\n  0    detached cleanly (Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP; on 1.9 --restore, an unconfirmed detach still exits 0 because EOF restores), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error; or 1.8 --take --restore fallback resize failed or was not confirmed (2nd chord, stdin EOF, 2nd SIGTERM, SIGHUP, or connection drop before reply)\n  2    invalid command-line arguments (or option unsupported by an older daemon)\n  3    ownership demotion (--take: another client took the terminal)\n  4    already owned (--take --if-vacant: another client owns the terminal)\n  101  internal panic (tty restored)"
     )]
     Attach {
         id: String,
@@ -106,7 +106,7 @@ enum Cmd {
     },
     /// Watch a terminal without typing into it.
     #[command(
-        after_help = "Exit codes:\n  0  stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, or EOF), terminal exited, or namespace left (exiting)\n  1  connection, daemon, or I/O error\n  2  invalid command-line arguments"
+        after_help = "Exit codes:\n  0    stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  101  internal panic (tty restored)"
     )]
     Watch {
         id: String,
@@ -550,14 +550,27 @@ const EXIT_DEMOTED: i32 = 3;
 /// terminal.
 const EXIT_OWNED: i32 = 4;
 
+/// Exit status when an internal panic fires while attached (after restoring the tty).
+const EXIT_PANIC: i32 = 101;
+
 /// What the tty held before attach, put back exactly once on the way out.
 static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
 /// Notices queued while in raw mode (e.g. a transient lease ending on upgrade or generation
 /// change), printed cleanly on stderr after leaving raw mode in [`leave`] or on panic.
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Serializes [`leave`] so concurrent exit paths (e.g. a reply arriving alongside a second detach
-/// chord or signal) never call `std::process::exit` before tty restoration and stderr output finish.
+/// Serializes [`leave`] and the attach panic hook so concurrent exit paths (e.g. a reply arriving
+/// alongside a second detach chord, signal, or panic) never race `std::process::exit` ahead of tty
+/// restoration and stderr output.
 static LEAVING: Mutex<()> = Mutex::new(());
+/// Guards stdout writes while attached. The inner `bool` becomes `true` once `leave()` starts so
+/// the output thread never writes after `RESET`. `leave()` uses `try_lock()` so a blocked stdout
+/// never stops exit.
+static STDOUT_GATE: Mutex<bool> = Mutex::new(false);
+/// Fast flag complementing `STDOUT_GATE`: set before `try_lock()` so the output thread stops
+/// writing even if stdout was momentarily busy when exit began.
+static LEAVING_STDOUT: AtomicBool = AtomicBool::new(false);
+/// Guards stderr writes in [`leave`] and the panic hook so `try_lock()` avoids blocking.
+static STDERR_GATE: Mutex<()> = Mutex::new(());
 /// Leaves the viewer's terminal as a shell expects it: any unfinished escape sequence aborted,
 /// synchronized output off, main screen, modes off, cleared.
 const RESET: &[u8] =
@@ -568,40 +581,84 @@ fn queue_notice(msg: String) {
     NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
 }
 
-/// Restores the saved tty attributes (if raw mode was entered) and prints queued notices on stderr.
-/// Idempotent: each of `SAVED` and `NOTICES` is taken once. Never panics on poisoned mutexes or
-/// closed stdio (e.g. `SIGHUP` or broken stdout pipe).
-fn restore_tty_and_notices() {
-    let mut out = std::io::stdout().lock();
-    if let Some(t) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = out.write_all(RESET);
-        let _ = out.flush();
-        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &t);
+fn try_lock_unpoisoned<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
-    drop(out);
-    let mut err = std::io::stderr().lock();
-    for n in std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner())) {
-        let _ = writeln!(err, "{n}");
-    }
-    let _ = err.flush();
 }
 
-/// Installs a panic hook while attached that restores raw mode and prints queued notices before
-/// chaining to the default panic hook.
+/// Writes filtered PTY output under `gate`, skipping all writes once `leave()` has started so no
+/// terminal output can ever land after `RESET`.
+fn write_attached_stdout<W: Write>(
+    gate: &Mutex<bool>,
+    leaving: &AtomicBool,
+    w: &mut W,
+    buf: &[u8],
+) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let left = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if *left || leaving.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    w.write_all(buf)?;
+    w.flush()
+}
+
+/// Restores the saved tty attributes first (no stdout needed, `TCSANOW` never waits for blocked
+/// output), then writes `RESET` only if `STDOUT_GATE` can be taken via `try_lock()`, and prints
+/// queued notices (plus optional final `msg`) only if `STDERR_GATE` can be taken via `try_lock()`.
+/// Idempotent: each of `SAVED` and `NOTICES` is taken once. Never waits on the output thread.
+fn restore_tty_and_notices(msg: Option<&str>) {
+    let restored_tty = if let Some(t) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &t);
+        true
+    } else {
+        false
+    };
+    LEAVING_STDOUT.store(true, Ordering::SeqCst);
+    if let Some(mut left) = try_lock_unpoisoned(&STDOUT_GATE) {
+        *left = true;
+        if restored_tty {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(RESET);
+            let _ = out.flush();
+        }
+    }
+    let notices = std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(_err_guard) = try_lock_unpoisoned(&STDERR_GATE) {
+        let mut err = std::io::stderr();
+        for n in notices {
+            let _ = writeln!(err, "{n}");
+        }
+        if let Some(m) = msg {
+            let _ = writeln!(err, "{m}");
+        }
+        let _ = err.flush();
+    }
+}
+
+/// Installs a panic hook while attached that takes `LEAVING`, restores the tty and prints queued
+/// notices without blocking on a wedged stdout, chains to the default panic hook, and exits `101`
+/// so a panic on the output or signal thread never leaves the process alive reading stdin.
 fn install_attach_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_tty_and_notices();
-        prev(info);
+        let _guard = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
+        restore_tty_and_notices(None);
+        if let Some(_err_guard) = try_lock_unpoisoned(&STDERR_GATE) {
+            prev(info);
+        }
+        std::process::exit(EXIT_PANIC);
     }));
 }
 
 fn leave(msg: &str, code: i32) -> ! {
     let _guard = LEAVING.lock().unwrap_or_else(|e| e.into_inner());
-    restore_tty_and_notices();
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{msg}");
-    let _ = err.flush();
+    restore_tty_and_notices(Some(msg));
     std::process::exit(code);
 }
 
@@ -633,7 +690,7 @@ enum DetachKind {
     FallbackResize(u16, u16),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DetachOutcome {
     Clean,
     RestoreFailed(String),
@@ -660,9 +717,12 @@ struct AttachState {
     fallback_size: Option<(u16, u16)>,
     /// True once clean detach has begun: stops further `SIGWINCH` resizes and stdin `INPUT`.
     detaching: bool,
-    /// Clean-detach request awaiting its `REPLY`, connection EOF/error, output-thread exit, or a
-    /// second detach chord / stdin EOF (no timers).
+    /// Clean-detach request awaiting its `REPLY`, connection EOF/error, output-thread exit, or an
+    /// abort trigger (second chord, stdin EOF, second `SIGTERM`, or `SIGHUP`).
     pending_detach: Option<PendingDetach>,
+    /// Recorded detach outcome once resolved by `REPLY` (or connection EOF / output-thread exit),
+    /// so a racing abort or `SIGHUP` after a confirmed restore still exits `0`.
+    detach_result: Option<DetachOutcome>,
 }
 
 /// Drop guard held by the output thread so that however it exits (normal return or panic), any
@@ -681,9 +741,45 @@ impl Drop for OutputExitGuard<'_> {
                     "detached, but could not restore {cols}x{rows} (output thread ended)"
                 )),
             };
+            st.detach_result = Some(outcome.clone());
             let _ = p.tx.send(outcome);
         }
     }
+}
+
+/// Resolves an in-flight `pending_detach` from a matching `REPLY`, recording `detach_result` under
+/// `state` before notifying the waiter so a racing abort or `SIGHUP` sees the confirmed outcome.
+fn resolve_detach_reply(state: &Mutex<AttachState>, cur_conn_id: u64, req: u64, ok: bool, err: Option<WireError>) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let matched = if st.pending_detach.as_ref().is_some_and(|p| p.conn_id == cur_conn_id && p.req == req) {
+        st.pending_detach.take()
+    } else {
+        None
+    };
+    let Some(p) = matched else {
+        return;
+    };
+    let outcome = if ok {
+        DetachOutcome::Clean
+    } else {
+        match p.kind {
+            DetachKind::TransientRelease => {
+                if err.as_ref().is_some_and(|e| e.code == code::NOT_OWNER || e.code == code::BUSY) {
+                    DetachOutcome::Clean
+                } else {
+                    let msg = err.map_or_else(|| "release refused".into(), |e| format!("release failed: {e}"));
+                    DetachOutcome::RestoreFailed(msg)
+                }
+            }
+            DetachKind::FallbackResize(cols, rows) => {
+                let why = err.map_or_else(|| "daemon refused resize".into(), |e| e.to_string());
+                DetachOutcome::RestoreFailed(format!("detached, but could not restore {cols}x{rows} ({why})"))
+            }
+        }
+    };
+    st.detach_result = Some(outcome.clone());
+    drop(st);
+    let _ = p.tx.send(outcome);
 }
 
 enum DetachStart {
@@ -777,10 +873,24 @@ fn begin_detach<W: Write>(
     };
 
     if st.detaching {
-        if !wait_reply {
-            return DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 };
+        if let Some(ref outcome) = st.detach_result {
+            return match outcome {
+                DetachOutcome::Clean => DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 },
+                DetachOutcome::RestoreFailed(why) => DetachStart::Done { msg: format!("g3d: {id}: {why}"), code: 1 },
+            };
         }
         let active_kind = st.pending_detach.as_ref().map(|p| p.kind).or(kind);
+        if !wait_reply {
+            return match active_kind {
+                None | Some(DetachKind::TransientRelease) => {
+                    DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 }
+                }
+                Some(DetachKind::FallbackResize(cols, rows)) => DetachStart::Done {
+                    msg: format!("g3d: {id}: detached, but restore of {cols}x{rows} was not confirmed"),
+                    code: 1,
+                },
+            };
+        }
         return DetachStart::AlreadyDetaching(active_kind);
     }
 
@@ -796,7 +906,8 @@ fn begin_detach<W: Write>(
             DetachKind::TransientRelease => {
                 return DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 };
             }
-            // 1.8 fallback: send the resize-back frame before exiting, without waiting for a reply.
+            // 1.8 fallback: send the resize-back frame first without waiting for a reply. Because
+            // the restore is unconfirmed on 1.8, exit 1 with the consistent unconfirmed note.
             DetachKind::FallbackResize(cols, rows) => {
                 if !st.connected {
                     return DetachStart::Done {
@@ -817,7 +928,10 @@ fn begin_detach<W: Write>(
                     Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection changed"))
                 };
                 return match res {
-                    Ok(()) => DetachStart::Done { msg: format!("[detached from {id}]"), code: 0 },
+                    Ok(()) => DetachStart::Done {
+                        msg: format!("g3d: {id}: detached, but restore of {cols}x{rows} was not confirmed"),
+                        code: 1,
+                    },
                     Err(e) => DetachStart::Done {
                         msg: format!("g3d: {id}: detached, but could not restore {cols}x{rows} ({e})"),
                         code: 1,
@@ -916,6 +1030,14 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
     } else {
         None
     };
+    // Install SIGTERM/SIGHUP (and SIGWINCH for owners) BEFORE subscribing so signals arriving as
+    // soon as subscription takes effect (even with a blocked stdout) are queued by signal-hook
+    // rather than killing the process via the default disposition.
+    let mut sigs = vec![signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP];
+    if opts.role == Role::Own {
+        sigs.push(signal_hook::consts::SIGWINCH);
+    }
+    let mut signals = signal_hook::iterator::Signals::new(&sigs).unwrap_or_else(|e| die(format!("signals: {e}")));
     let sub = match subscribe(&mut c, id, opts.role, opts.if_vacant, use_transient, None) {
         Ok(s) => s,
         Err(ClientError::Wire(w)) if w.code == code::OWNED => {
@@ -936,13 +1058,6 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
     let write_stream = c.try_clone_stream().unwrap_or_else(|e| die(e));
-    // Install SIGTERM/SIGHUP (and SIGWINCH for owners) before entering raw mode or spawning the
-    // output thread, so signals arriving right after startup are already handled cleanly.
-    let mut sigs = vec![signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP];
-    if opts.role == Role::Own {
-        sigs.push(signal_hook::consts::SIGWINCH);
-    }
-    let mut signals = signal_hook::iterator::Signals::new(&sigs).unwrap_or_else(|e| die(format!("signals: {e}")));
     if tty {
         let saved = termios::tcgetattr(std::io::stdin()).unwrap_or_else(|e| die(format!("tty: {e}")));
         let mut raw = saved.clone();
@@ -965,12 +1080,14 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         fallback_size,
         detaching: false,
         pending_detach: None,
+        detach_result: None,
     })));
     let name = id.to_owned();
     let target = target.clone();
 
-    // Signals: SIGWINCH follows window size; SIGTERM cleanly detaches (waiting for reply); SIGHUP
-    // cleanly detaches without waiting for a reply (1.8 sends resize-back first; 1.9 EOF restores).
+    // Signals: SIGWINCH follows window size; SIGTERM cleanly detaches (waiting for reply; a second
+    // SIGTERM aborts the wait); SIGHUP cleanly detaches without waiting (1.8 sends resize-back
+    // first and exits 1 unconfirmed; 1.9 EOF restores and exits 0).
     let sig_id = id.to_owned();
     let sig_role = opts.role;
     std::thread::spawn(move || {
@@ -992,12 +1109,12 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                         let wait_id = sig_id.clone();
                         std::thread::spawn(move || finish_detach_wait(&wait_id, kind, rx));
                     }
-                    DetachStart::AlreadyDetaching(_) => {}
+                    DetachStart::AlreadyDetaching(kind) => abort_detach_wait(&sig_id, kind),
                 },
                 signal_hook::consts::SIGHUP => match begin_detach(&sig_id, writer, state, false) {
                     DetachStart::Done { msg, code } => leave(&msg, code),
                     DetachStart::Wait { .. } | DetachStart::AlreadyDetaching(_) => {
-                        leave(&format!("[detached from {sig_id}]"), 0)
+                        unreachable!("begin_detach with wait_reply=false always returns Done")
                     }
                 },
                 _ => {}
@@ -1012,8 +1129,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         let mut instance = c.welcome.instance.clone();
         let mut cur_conn_id: u64 = 1;
         let mut cur_handle: u32 = sub.handle;
-        // Locked per write: leave() on the input or signal thread needs it too.
-        let out = std::io::stdout();
+        let mut out = std::io::stdout();
         let mut buf = Vec::with_capacity(64 * 1024);
         loop {
             let f = match c.next_frame() {
@@ -1031,6 +1147,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                                     "detached, but could not restore {cols}x{rows} ({why})"
                                 )),
                             };
+                            st.detach_result = Some(outcome.clone());
                             let _ = p.tx.send(outcome);
                             return;
                         }
@@ -1134,45 +1251,10 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                 }
                 ty::REPLY => {
                     if let Ok(head) = serde_json::from_slice::<ReplyHead>(&f.payload) {
-                        let matched = {
-                            let mut st = state.lock().unwrap();
-                            if st.pending_detach.as_ref().is_some_and(|p| p.conn_id == cur_conn_id && p.req == head.req)
-                            {
-                                st.pending_detach.take()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(p) = matched {
-                            let outcome = if head.ok {
-                                DetachOutcome::Clean
-                            } else {
-                                let err = serde_json::from_slice::<ReplyErr>(&f.payload).ok().map(|r| r.error);
-                                match p.kind {
-                                    DetachKind::TransientRelease => {
-                                        if err
-                                            .as_ref()
-                                            .is_some_and(|e| e.code == code::NOT_OWNER || e.code == code::BUSY)
-                                        {
-                                            DetachOutcome::Clean
-                                        } else {
-                                            let msg = err.map_or_else(
-                                                || "release refused".into(),
-                                                |e| format!("release failed: {e}"),
-                                            );
-                                            DetachOutcome::RestoreFailed(msg)
-                                        }
-                                    }
-                                    DetachKind::FallbackResize(cols, rows) => {
-                                        let why = err.map_or_else(|| "daemon refused resize".into(), |e| e.to_string());
-                                        DetachOutcome::RestoreFailed(format!(
-                                            "detached, but could not restore {cols}x{rows} ({why})"
-                                        ))
-                                    }
-                                }
-                            };
-                            let _ = p.tx.send(outcome);
-                        }
+                        let err = (!head.ok)
+                            .then(|| serde_json::from_slice::<ReplyErr>(&f.payload).ok().map(|r| r.error))
+                            .flatten();
+                        resolve_detach_reply(state, cur_conn_id, head.req, head.ok, err);
                     }
                 }
                 ty::EVENT => match serde_json::from_slice::<Event>(&f.payload) {
@@ -1204,11 +1286,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                 },
                 _ => {}
             }
-            let write_err = {
-                let mut o = out.lock();
-                if !buf.is_empty() { o.write_all(&buf).and_then(|()| o.flush()).err() } else { None }
-            };
-            if let Some(e) = write_err {
+            if let Err(e) = write_attached_stdout(&STDOUT_GATE, &LEAVING_STDOUT, &mut out, &buf) {
                 leave(&format!("g3d: stdout: {e}"), 1);
             }
         }
@@ -1564,7 +1642,84 @@ mod tests {
             fallback_size: fallback,
             detaching: false,
             pending_detach: None,
+            detach_result: None,
         }
+    }
+
+    /// Item 3: once a 1.8 fallback restore reply has confirmed, a racing second chord, stdin EOF,
+    /// second `SIGTERM`, or `SIGHUP` must still exit `0`; conversely, an unconfirmed 1.8 fallback
+    /// `SIGHUP` (sends resize without waiting) must exit `1` with the unconfirmed note.
+    #[test]
+    fn detach_exit_codes_confirmed_wins_and_unconfirmed_1_8_exits_1() {
+        // 1. Reply confirmed BEFORE a racing abort or SIGHUP -> every path exits 0.
+        let state = Mutex::new(make_state(false, Some((120, 35))));
+        let writer = Mutex::new((1u64, Vec::<u8>::new()));
+        let DetachStart::Wait { rx: _rx, .. } = begin_detach("t", &writer, &state, true) else {
+            panic!("expected Wait");
+        };
+        let req = state.lock().unwrap().pending_detach.as_ref().unwrap().req;
+        resolve_detach_reply(&state, 1, req, true, None);
+        // Racing second chord / stdin EOF / second SIGTERM (`wait_reply = true`):
+        match begin_detach("t", &writer, &state, true) {
+            DetachStart::Done { code, msg } => {
+                assert_eq!(code, 0, "confirmed restore must exit 0 on racing abort: {msg}");
+                assert!(msg.contains("[detached from t]"), "{msg}");
+            }
+            other => panic!("expected Done(0) after confirmed reply, got {:?}", std::mem::discriminant(&other)),
+        }
+        // Racing SIGHUP (`wait_reply = false`):
+        match begin_detach("t", &writer, &state, false) {
+            DetachStart::Done { code, .. } => assert_eq!(code, 0, "confirmed restore must exit 0 on racing SIGHUP"),
+            _ => panic!("expected Done(0) on racing SIGHUP"),
+        }
+
+        // 2. Fresh SIGHUP on 1.8 fallback: writes Resize(120, 35) first and exits 1 (unconfirmed).
+        let state = Mutex::new(make_state(false, Some((120, 35))));
+        let writer = Mutex::new((1u64, Vec::<u8>::new()));
+        match begin_detach("t", &writer, &state, false) {
+            DetachStart::Done { code, msg } => {
+                assert_eq!(code, 1, "unconfirmed 1.8 SIGHUP must exit 1: {msg}");
+                assert!(msg.contains("120x35") && msg.contains("not confirmed"), "{msg}");
+            }
+            _ => panic!("SIGHUP must never wait"),
+        }
+        let mut dec = FrameDecoder::default();
+        dec.feed(&writer.lock().unwrap().1);
+        let f = dec.next_frame().unwrap().expect("1.8 SIGHUP must write resize frame first");
+        let sent: Request = serde_json::from_slice(&f.payload).unwrap();
+        assert!(matches!(sent.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+
+        // 3. SIGHUP interrupting an in-progress unconfirmed 1.8 detach wait -> exits 1 unconfirmed.
+        let state = Mutex::new(make_state(false, Some((120, 35))));
+        let writer = Mutex::new((1u64, Vec::<u8>::new()));
+        let DetachStart::Wait { .. } = begin_detach("t", &writer, &state, true) else {
+            panic!("expected Wait");
+        };
+        match begin_detach("t", &writer, &state, false) {
+            DetachStart::Done { code, msg } => {
+                assert_eq!(code, 1, "SIGHUP during unconfirmed 1.8 wait must exit 1: {msg}");
+                assert!(msg.contains("120x35") && msg.contains("not confirmed"), "{msg}");
+            }
+            _ => panic!("SIGHUP must never wait"),
+        }
+    }
+
+    /// Item 6a: once `leave()` marks stdout as left, the output thread must write nothing more
+    /// after `RESET`.
+    #[test]
+    fn output_does_not_write_after_leave_starts() {
+        let gate = Mutex::new(false);
+        let leaving = AtomicBool::new(false);
+        let mut out = Vec::new();
+        write_attached_stdout(&gate, &leaving, &mut out, b"BEFORE").unwrap();
+        assert_eq!(out, b"BEFORE");
+
+        leaving.store(true, Ordering::SeqCst);
+        *gate.lock().unwrap() = true;
+        out.extend_from_slice(RESET);
+
+        write_attached_stdout(&gate, &leaving, &mut out, b"AFTER_RESET").unwrap();
+        assert!(out.ends_with(RESET), "output thread wrote bytes after RESET: {:?}", String::from_utf8_lossy(&out));
     }
 
     /// Output thread ending during a detach (by normal return OR by panic) must always take
@@ -1658,56 +1813,34 @@ mod tests {
             out
         };
 
-        // Case 1: `begin_detach` enters first and pauses inside `write_all`; concurrent SIGWINCH
-        // must wait on `state`, see `detaching == true`, and write nothing after (120, 35).
-        {
-            let entered = Arc::new(Barrier::new(2));
-            let release = Arc::new(Barrier::new(2));
-            let state = Arc::new(Mutex::new(make_state(false, Some((120, 35)))));
-            let writer = Arc::new(Mutex::new((
-                1u64,
-                GateWriter { buf: Vec::new(), gate: Some((Arc::clone(&entered), Arc::clone(&release))) },
-            )));
-            let st_d = Arc::clone(&state);
-            let w_d = Arc::clone(&writer);
-            let t_det = std::thread::spawn(move || {
-                assert!(matches!(begin_detach("t", &w_d, &st_d, true), DetachStart::Wait { .. }));
-            });
-            // Wait until `begin_detach` is inside `writer.write_all` (holding `state` + `writer`).
-            entered.wait();
-            let st_s = Arc::clone(&state);
-            let w_s = Arc::clone(&writer);
-            let t_sig = std::thread::spawn(move || send_sigwinch_resize(&w_s, &st_s, 50, 30));
-            release.wait();
-            t_det.join().unwrap();
-            assert!(!t_sig.join().unwrap(), "SIGWINCH must not write after begin_detach started");
-            assert_eq!(decode_resizes(&writer.lock().unwrap().1.buf), vec![(120, 35)]);
-        }
-
-        // Case 2: `send_sigwinch_resize` enters first and pauses inside `write_all`; concurrent
-        // `begin_detach` waits on `state`, so (50, 30) lands strictly BEFORE restore (120, 35).
-        {
-            let entered = Arc::new(Barrier::new(2));
-            let release = Arc::new(Barrier::new(2));
-            let state = Arc::new(Mutex::new(make_state(false, Some((120, 35)))));
-            let writer = Arc::new(Mutex::new((
-                1u64,
-                GateWriter { buf: Vec::new(), gate: Some((Arc::clone(&entered), Arc::clone(&release))) },
-            )));
-            let st_s = Arc::clone(&state);
-            let w_s = Arc::clone(&writer);
-            let t_sig = std::thread::spawn(move || send_sigwinch_resize(&w_s, &st_s, 50, 30));
-            entered.wait();
-            let st_d = Arc::clone(&state);
-            let w_d = Arc::clone(&writer);
-            let t_det = std::thread::spawn(move || {
-                assert!(matches!(begin_detach("t", &w_d, &st_d, true), DetachStart::Wait { .. }));
-            });
-            release.wait();
-            assert!(t_sig.join().unwrap());
-            t_det.join().unwrap();
-            assert_eq!(decode_resizes(&writer.lock().unwrap().1.buf), vec![(50, 30), (120, 35)]);
-        }
+        // `send_sigwinch_resize` enters first and pauses inside `write_all`: `state.try_lock()`
+        // MUST fail (`WouldBlock`) proving `state` stays held across the `writer` write (so no
+        // SIGWINCH resize can interleave after `begin_detach`), and a concurrent `begin_detach`
+        // waits on `state` so (50, 30) lands strictly BEFORE the fallback restore (120, 35).
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let state = Arc::new(Mutex::new(make_state(false, Some((120, 35)))));
+        let writer = Arc::new(Mutex::new((
+            1u64,
+            GateWriter { buf: Vec::new(), gate: Some((Arc::clone(&entered), Arc::clone(&release))) },
+        )));
+        let st_s = Arc::clone(&state);
+        let w_s = Arc::clone(&writer);
+        let t_sig = std::thread::spawn(move || send_sigwinch_resize(&w_s, &st_s, 50, 30));
+        entered.wait();
+        assert!(
+            matches!(state.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "send_sigwinch_resize must hold `state` across `writer.write_all`"
+        );
+        let st_d = Arc::clone(&state);
+        let w_d = Arc::clone(&writer);
+        let t_det = std::thread::spawn(move || {
+            assert!(matches!(begin_detach("t", &w_d, &st_d, true), DetachStart::Wait { .. }));
+        });
+        release.wait();
+        assert!(t_sig.join().unwrap());
+        t_det.join().unwrap();
+        assert_eq!(decode_resizes(&writer.lock().unwrap().1.buf), vec![(50, 30), (120, 35)]);
     }
 
     const PANIC_CHILD_ENV: &str = "G3D_UNIT_PANIC_CHILD_MODE";
@@ -1729,8 +1862,18 @@ mod tests {
 
         match mode.as_str() {
             "direct" => panic!("boom-in-raw-mode"),
-            "detach-1.8" | "detach-1.9" => {
-                let transient = mode == "detach-1.9";
+            "bg-panic-while-reading-stdin" => {
+                std::thread::spawn(|| {
+                    panic!("bg-thread-boom");
+                });
+                // Simulate main thread blocked reading stdin: the panic hook MUST end the process
+                // with exit code 101 rather than leaving it alive in cooked mode.
+                let mut buf = [0u8; 64];
+                let _ = std::io::stdin().read(&mut buf);
+                std::process::exit(0);
+            }
+            "detach-return-1.8" | "detach-return-1.9" => {
+                let transient = mode == "detach-return-1.9";
                 let fallback = (!transient).then_some((120, 35));
                 let state: &'static Mutex<AttachState> =
                     Box::leak(Box::new(Mutex::new(make_state(transient, fallback))));
@@ -1740,7 +1883,7 @@ mod tests {
                 };
                 std::thread::spawn(move || {
                     let _guard = OutputExitGuard(state);
-                    panic!("output-thread-boom");
+                    // Early return without resolving pending_detach.
                 });
                 finish_detach_wait("t", kind, rx);
             }
@@ -1751,10 +1894,12 @@ mod tests {
     /// Runs `panic_hook_child_helper` on a real raw-mode PTY (event-driven `poll(2)`, no sleeps)
     /// and verifies:
     /// 1. Direct panic restores cooked mode (`ICANON | ECHO`), emits `RESET`, prints queued
-    ///    notices BEFORE chaining to the default panic hook, and exits non-zero.
-    /// 2. Output-thread panic during clean detach (both 1.9 and 1.8 fallback) wakes `rx.recv()`
-    ///    immediately via `OutputExitGuard`, restores cooked mode, prints queued notices, and
-    ///    exits `0` (1.9) or `1` with `"output thread ended"` (1.8) without hanging.
+    ///    notices BEFORE chaining to the default panic hook, and exits `101`.
+    /// 2. Background-thread panic while the main thread is blocked reading stdin exits `101`
+    ///    immediately (never leaving the process alive), restores cooked mode, emits `RESET`, and
+    ///    prints queued notices + panic message.
+    /// 3. Output-thread early exit during clean detach (1.8 and 1.9) wakes `rx.recv()` immediately
+    ///    via `OutputExitGuard`, restores cooked mode, and exits `1` (1.8) or `0` (1.9).
     #[test]
     fn panic_hook_and_output_thread_panic_restore_raw_tty() {
         use rustix::fd::{AsFd, BorrowedFd};
@@ -1826,10 +1971,10 @@ mod tests {
             (status.code(), seen, modes)
         };
 
-        // 1. Direct panic while in raw mode.
+        // 1. Direct panic while in raw mode -> exits 101, cooked mode restored, notice before panic.
         let (code, seen, modes) = run_on_pty("direct");
         let text = String::from_utf8_lossy(&seen);
-        assert_ne!(code, Some(0), "panic must exit non-zero: {text:?}");
+        assert_eq!(code, Some(EXIT_PANIC), "panic must exit 101: {text:?}");
         assert!(
             modes.contains(LocalModes::ICANON | LocalModes::ECHO),
             "tty must be restored to cooked mode: {modes:?}"
@@ -1839,22 +1984,34 @@ mod tests {
         let panic_pos = text.find("boom-in-raw-mode").expect("default panic hook output missing");
         assert!(notice_pos < panic_pos, "queued notice must print before default panic hook:\n{text}");
 
-        // 2. Output-thread panic during 1.8 fallback clean detach: exits 1, no hang, tty restored.
-        let (code, seen, modes) = run_on_pty("detach-1.8");
+        // 2. Background-thread panic while main thread is blocked reading stdin -> exits 101
+        //    immediately (must NOT leave the process alive waiting on stdin!).
+        let (code, seen, modes) = run_on_pty("bg-panic-while-reading-stdin");
         let text = String::from_utf8_lossy(&seen);
-        assert_eq!(code, Some(1), "1.8 output-thread panic during detach must exit 1: {text:?}");
+        assert_eq!(code, Some(EXIT_PANIC), "background-thread panic must exit 101: {text:?}");
+        assert!(
+            modes.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "tty must be restored to cooked mode: {modes:?}"
+        );
+        assert!(seen.windows(RESET.len()).any(|w| w == RESET), "RESET must be written on background panic");
+        assert!(text.contains("transient lease ended (queued notice)"), "queued notice missing: {text:?}");
+        assert!(text.contains("bg-thread-boom"), "default panic hook output missing: {text:?}");
+
+        // 3. Output-thread early exit during 1.8 fallback clean detach: exits 1, no hang, tty restored.
+        let (code, seen, modes) = run_on_pty("detach-return-1.8");
+        let text = String::from_utf8_lossy(&seen);
+        assert_eq!(code, Some(1), "1.8 output-thread exit during detach must exit 1: {text:?}");
         assert!(
             modes.contains(LocalModes::ICANON | LocalModes::ECHO),
             "tty must be restored to cooked mode: {modes:?}"
         );
         assert!(text.contains("transient lease ended (queued notice)"), "queued notice missing: {text:?}");
-        assert!(text.contains("output-thread-boom"), "panic hook output missing: {text:?}");
         assert!(text.contains("output thread ended"), "restore-failed message missing: {text:?}");
 
-        // 3. Output-thread panic during 1.9 transient clean detach: exits 0, no hang, tty restored.
-        let (code, seen, modes) = run_on_pty("detach-1.9");
+        // 4. Output-thread early exit during 1.9 transient clean detach: exits 0, no hang, tty restored.
+        let (code, seen, modes) = run_on_pty("detach-return-1.9");
         let text = String::from_utf8_lossy(&seen);
-        assert_eq!(code, Some(0), "1.9 output-thread panic during detach must exit 0: {text:?}");
+        assert_eq!(code, Some(0), "1.9 output-thread exit during detach must exit 0: {text:?}");
         assert!(
             modes.contains(LocalModes::ICANON | LocalModes::ECHO),
             "tty must be restored to cooked mode: {modes:?}"

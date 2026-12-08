@@ -2721,17 +2721,21 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
 /// A stdout write error in `g3d attach`'s output thread must exit through `leave()` (restoring the
 /// tty if raw mode is active, printing any queued lease-ended notices, and reporting the stdout
 /// error on stderr) rather than calling `std::process::exit(1)` directly.
+///
+/// Uses a `UnixStream::pair()` whose peer end has `shutdown(Shutdown::Both)` called before spawn:
+/// `shutdown` acts on the kernel socket object (independent of fd refcounts), so every non-empty
+/// stdout write fails deterministically with `EPIPE` on every Unix even if a sibling parallel test
+/// forks while the test runs.
 #[test]
 fn attach_stdout_write_error_goes_through_leave() {
     use g3d_wire::frame::{self, ty};
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::mpsc;
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     let dir = mkdtemp("g3d-stdout-err");
     let sock = dir.join("termd-out.sock");
     let ln = UnixListener::bind(&sock).unwrap();
-    let (send_fail_tx, send_fail_rx) = mpsc::channel::<()>();
 
     let srv = std::thread::spawn(move || {
         let (mut s, _) = ln.accept().unwrap();
@@ -2764,44 +2768,36 @@ fn attach_stdout_write_error_goes_through_leave() {
             lease: Some("tok-out".into()),
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
-        s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY")).unwrap();
-        // Queue a lease-ended notice via `EVENT role { attach, reason: "upgrade" }`, then send a
-        // marker OUTPUT so the test knows the notice is queued before closing stdout.
+        // Empty REPAINT produces no stdout write, so `EVENT role` runs first and queues the
+        // lease-ended notice before the non-empty OUTPUT triggers a deterministic EPIPE on fd 1.
+        s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"")).unwrap();
         s.write_all(&frame::encode_json(
             ty::EVENT,
             7,
             &Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
         ))
         .unwrap();
-        s.write_all(&frame::encode_output(7, 6, b"QUEUED")).unwrap();
-
-        send_fail_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let _ = s.write_all(&frame::encode_output(7, 12, b"BROKEN_PIPE_TRIGGER"));
+        let _ = s.write_all(&frame::encode_output(7, 6, b"EPIPE_TRIGGER"));
+        // Keep the socket open until `g3d` exits on the stdout write error (no EOF race).
+        let mut b = [0u8; 64];
+        let _ = s.read(&mut b);
     });
 
+    let (peer, broken_stdout) = UnixStream::pair().unwrap();
+    peer.shutdown(Shutdown::Both).unwrap();
+    drop(peer);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
     scrub_attach_env(&mut cmd);
     cmd.arg("--socket")
         .arg(&sock)
         .args(["attach", "t", "--take", "--restore"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(broken_stdout)))
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
+    drop(cmd);
     let _stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
-
-    let mut seen = Vec::new();
-    let mut buf = [0u8; 256];
-    while !seen.windows(6).any(|w| w == b"QUEUED") {
-        let n = stdout.read(&mut buf).unwrap();
-        assert!(n > 0, "stdout ended before QUEUED");
-        seen.extend_from_slice(&buf[..n]);
-    }
-    // Close stdout read end, then have the daemon push another OUTPUT frame -> EPIPE on stdout.
-    drop(stdout);
-    send_fail_tx.send(()).unwrap();
 
     let mut err_text = String::new();
     stderr.read_to_string(&mut err_text).unwrap();
@@ -2822,7 +2818,8 @@ fn attach_stdout_write_error_goes_through_leave() {
 /// - 1.9 daemon: both `SIGTERM` (waits for `release` reply) and `SIGHUP` (exits without waiting;
 ///   connection EOF restores) restore size + prior owner, restore cooked tty mode, and exit `0`.
 /// - 1.8 fallback: `SIGTERM` sends restore resize and waits for its reply (`0` on ok, `1` on
-///   refusal); `SIGHUP` sends the restore resize first and exits `0` immediately without waiting.
+///   refusal, `1` unconfirmed on a second `SIGTERM`); `SIGHUP` sends the restore resize first and
+///   exits `1` (unconfirmed) immediately without waiting.
 /// - `SIGTERM` after a queued lease-ended notice prints the notice cleanly through `leave()`.
 #[test]
 fn attach_sigterm_and_sighup_clean_detach_through_leave() {
@@ -2900,6 +2897,8 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
     let ln = UnixListener::bind(&sock).unwrap();
     let (hup_rz_tx, hup_rz_rx) = mpsc::channel::<()>();
     let (hup_done_tx, hup_done_rx) = mpsc::channel::<()>();
+    let (term2_rz_tx, term2_rz_rx) = mpsc::channel::<()>();
+    let (term2_done_tx, term2_done_rx) = mpsc::channel::<()>();
 
     let srv = std::thread::spawn(move || {
         let welcome_18 = Welcome {
@@ -2978,14 +2977,24 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
             s.write_all(&frame::encode_json(ty::REPLY, 0, &err)).unwrap();
         }
 
-        // 2b: 1.8 SIGHUP -> g3d sends fallback Resize(120, 35) first and exits WITHOUT waiting
-        // for a reply (keep socket open with no reply until g3d has already exited!).
+        // 2b: 1.8 SIGHUP -> g3d sends fallback Resize(120, 35) first and exits 1 (unconfirmed)
+        // WITHOUT waiting for a reply (keep socket open with no reply until g3d has exited!).
         {
             let (mut s, mut dec) = handshake_18(&ln);
             let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
             assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
             hup_rz_tx.send(()).unwrap();
             hup_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        // 2b-ii: 1.8 hung daemon + double SIGTERM -> first sends Resize(120, 35), second aborts
+        // the wait and exits 1 (unconfirmed).
+        {
+            let (mut s, mut dec) = handshake_18(&ln);
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            term2_rz_tx.send(()).unwrap();
+            term2_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         }
 
         // 2c: 1.9 SIGTERM after queued notice prints queued notice via leave().
@@ -3059,7 +3068,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
     assert!(m2.contains(LocalModes::ICANON | LocalModes::ECHO));
     assert!(out2.contains("could not restore 120x35"), "expected restore-failed message: {out2:?}");
 
-    // 2b: 1.8 SIGHUP sends Resize(120, 35) first and exits 0 without waiting for a reply.
+    // 2b: 1.8 SIGHUP sends Resize(120, 35) first and exits 1 (unconfirmed) without waiting.
     let mut s3 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
         scrub_attach_env(cmd);
     });
@@ -3069,13 +3078,26 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
     let m3 = rustix::termios::tcgetattr(&s3.master).unwrap().local_modes;
     hup_rz_rx.recv_timeout(Duration::from_secs(5)).expect("1.8 SIGHUP must send fallback Resize(120, 35) before exit");
     hup_done_tx.send(()).unwrap();
-    assert_eq!(
-        st3.code(),
-        Some(0),
-        "1.8 SIGHUP must exit 0 without waiting for reply: {:?}",
-        String::from_utf8_lossy(&s3.seen)
-    );
+    let out3 = String::from_utf8_lossy(&s3.seen);
+    assert_eq!(st3.code(), Some(1), "1.8 SIGHUP unconfirmed must exit 1 without waiting for reply: {out3:?}");
+    assert!(out3.contains("120x35") && out3.contains("not confirmed"), "expected unconfirmed note: {out3:?}");
     assert!(m3.contains(LocalModes::ICANON | LocalModes::ECHO));
+
+    // 2b-ii: 1.8 hung daemon + second SIGTERM aborts wait and exits 1 (unconfirmed).
+    let mut s3b = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    s3b.expect_poll(b"READY", 5);
+    unsafe { libc::kill(s3b.child.id() as i32, libc::SIGTERM) };
+    term2_rz_rx.recv_timeout(Duration::from_secs(5)).expect("1.8 first SIGTERM must send Resize(120, 35)");
+    unsafe { libc::kill(s3b.child.id() as i32, libc::SIGTERM) };
+    let st3b = s3b.wait_exit_event(5);
+    let m3b = rustix::termios::tcgetattr(&s3b.master).unwrap().local_modes;
+    term2_done_tx.send(()).unwrap();
+    let out3b = String::from_utf8_lossy(&s3b.seen);
+    assert_eq!(st3b.code(), Some(1), "1.8 second SIGTERM unconfirmed must exit 1: {out3b:?}");
+    assert!(out3b.contains("120x35") && out3b.contains("not confirmed"), "expected unconfirmed note: {out3b:?}");
+    assert!(m3b.contains(LocalModes::ICANON | LocalModes::ECHO));
 
     // 2c: SIGTERM prints queued notice via leave().
     let mut s4 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
@@ -3093,4 +3115,178 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
 
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A blocked stdout (FIFO nobody reads, attached to a terminal flooding with `yes`) must never
+/// prevent `g3d attach` from exiting:
+/// - `SIGTERM` sends `release` (termd immediately restores the prior owner), and while the output
+///   thread stays blocked inside stdout `write_all` (unable to read the reply), a second `SIGTERM`
+///   aborts the wait and exits `0` immediately without waiting on stdout.
+/// - `SIGHUP` exits `0` immediately without waiting on stdout, and the closed socket triggers
+///   termd's immediate 1.9 EOF restore.
+#[test]
+fn attach_blocked_stdout_fifo_exits_on_double_sigterm_and_sighup() {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let d = Daemon::start();
+    let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
+    wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let _: CreateReply = wall
+        .request(Op::Create(Create {
+            id: "flood".into(),
+            argv: Some(vec!["yes".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    let sub_wall: SubscribeReply = wall
+        .request(Op::Subscribe(Subscribe {
+            id: "flood".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+
+    // Helper: wait for child stderr pipe to reach EOF using poll(2) (no sleeps, bounded timeout).
+    let wait_stderr_exit = |child: &mut Child,
+                            stderr: std::process::ChildStderr,
+                            label: &str|
+     -> (Option<i32>, String) {
+        rustix::fs::fcntl_setfl(stderr.as_fd(), rustix::fs::OFlags::NONBLOCK).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label}: g3d hung on blocked stdout FIFO; stderr so far: {:?}", String::from_utf8_lossy(&out));
+            }
+            let mut pfd = libc::pollfd { fd: stderr.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll stderr: {}", std::io::Error::last_os_error());
+            }
+            if rc == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label}: g3d hung on blocked stdout FIFO; stderr so far: {:?}", String::from_utf8_lossy(&out));
+            }
+            match rustix::io::read(&stderr, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::AGAIN)
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 =>
+                {
+                    break;
+                }
+                Err(rustix::io::Errno::AGAIN) => {}
+                Err(e) => panic!("read stderr: {e}"),
+            }
+        }
+        let st = child.wait().unwrap();
+        (st.code(), String::from_utf8_lossy(&out).into_owned())
+    };
+
+    // Opens a fresh named FIFO with its kernel buffer 100% pre-filled so the child's very first
+    // blocking write(1, ...) stalls immediately (zero sleeps). Returns (reader_held_open, writer).
+    let make_full_fifo = |name: &str| -> (OwnedFd, OwnedFd) {
+        let path = d.dir.join(name);
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let rd = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let wr = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let fill = [b'x'; 4096];
+        loop {
+            match rustix::io::write(&wr, &fill) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN) => break,
+                Ok(_) => {}
+                Err(e) => panic!("prefill fifo: {e}"),
+            }
+        }
+        // Switch write end back to blocking mode before handing it to `g3d` as stdout.
+        rustix::fs::fcntl_setfl(wr.as_fd(), rustix::fs::OFlags::empty()).unwrap();
+        (rd, wr)
+    };
+
+    // 1. SIGTERM, then second SIGTERM on a blocked FIFO stdout.
+    {
+        let (_fifo_rd, fifo_wr) = make_full_fifo("out-sigterm.fifo");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.arg("--socket")
+            .arg(&d.socket)
+            .args(["attach", "flood", "--take", "--restore"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(fifo_wr))
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let _stdin = child.stdin.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+
+        // Wait until g3d has subscribed and taken the transient lease from wall-a.
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
+
+        // First SIGTERM: g3d sends `release` to termd (which restores wall-a immediately!), while
+        // g3d's output thread is blocked on the full FIFO and cannot read the reply.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
+
+        // Second SIGTERM: aborts the wait and exits 0 immediately without waiting on stdout.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let (code, err_text) = wait_stderr_exit(&mut child, stderr, "double-SIGTERM");
+        assert_eq!(code, Some(0), "double SIGTERM on blocked 1.9 FIFO must exit 0; stderr: {err_text:?}");
+        assert!(err_text.contains("[detached from flood]"), "expected detach notice; stderr: {err_text:?}");
+    }
+
+    // 2. SIGHUP on a blocked FIFO stdout: exits 0 immediately and 1.9 EOF restores wall-a.
+    {
+        let (_fifo_rd, fifo_wr) = make_full_fifo("out-sighup.fifo");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.arg("--socket")
+            .arg(&d.socket)
+            .args(["attach", "flood", "--take", "--restore"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(fifo_wr))
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let _stdin = child.stdin.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
+        unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
+        let (code, err_text) = wait_stderr_exit(&mut child, stderr, "SIGHUP");
+        assert_eq!(code, Some(0), "SIGHUP on blocked 1.9 FIFO must exit 0; stderr: {err_text:?}");
+        assert!(err_text.contains("[detached from flood]"), "expected detach notice; stderr: {err_text:?}");
+        wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
+    }
 }

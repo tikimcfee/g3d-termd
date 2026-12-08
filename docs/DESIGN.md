@@ -2268,20 +2268,25 @@ can't draw (`cells`, not built).
     sends `release` on the current connection, and waits strictly on events — the matching `REPLY`,
     EOF/error on that connection, or the output thread exiting/panicking (enforced by a drop guard,
     no timer; if the output thread is blocked on a flow-controlled stdout, the reply arrives once
-    stdout drains). While waiting for the reply, `g3d` keeps reading stdin: if a daemon never
-    answers on an open connection, a second `Ctrl-\ Ctrl-\` (or stdin EOF) ends the wait on that
-    event — exiting `0` on 1.9 (since closing the connection triggers termd's EOF restore) and `1`
-    on the 1.8 fallback (saying the restore was not confirmed). On `SIGHUP` (terminal gone), `g3d`
-    exits through `leave()` without waiting for a reply (1.9 relies on connection EOF restore; the
-    1.8 fallback writes the restore resize first). If the connection dropped before or during
-    `release`, termd's immediate 1.9 EOF restore already restored the previous size and prior
-    owner, so `g3d` exits `0`. On `SIGKILL` or a dropped connection, termd's immediate EOF restore
-    handles restoration with nothing to do client-side. Against a 1.8 daemon (without
-    `transient_take`/`release`), `g3d` falls back to reading the pre-take size via `list` and
-    sending `resize` back on clean detach only; if that fallback `resize` cannot be confirmed
-    (disconnected, connection lost or output thread ended before `REPLY`, daemon refusal, or
-    aborted by a second detach chord / stdin EOF), `g3d` reports the failure on stderr and exits
-    `1`;
+    stdout drains). While waiting for the reply, `g3d` keeps reading stdin and listening for
+    signals: if a daemon never answers on an open connection (or the output thread is blocked on
+    stdout), a second `Ctrl-\ Ctrl-\`, stdin EOF, or a second `SIGTERM` ends the wait on that
+    event. On `SIGHUP` (terminal gone), `g3d` exits through `leave()` without waiting for a reply
+    (1.9 relies on connection EOF restore; the 1.8 fallback writes the restore resize first). Exit
+    codes across every way a detach wait ends are consistent:
+
+    | `--restore` mode | Detach outcome | Exit code |
+    |---|---|---|
+    | 1.9 transient lease | Confirmed (`ok`, `not_owner`, `busy`), including if confirmed just before a racing abort/`SIGHUP` | `0` |
+    | 1.9 transient lease | Refused (`too_large`, etc.) | `1` |
+    | 1.9 transient lease | Unconfirmed (drop/EOF, write error, output thread ended, 2nd chord, stdin EOF, 2nd `SIGTERM`, `SIGHUP`) — connection EOF restores | `0` |
+    | 1.8 fallback `resize` | Confirmed (`ok`), including if confirmed just before a racing abort/`SIGHUP` | `0` |
+    | 1.8 fallback `resize` | Refused, disconnected, write error, or unconfirmed (drop/EOF, output thread ended, 2nd chord, stdin EOF, 2nd `SIGTERM`, `SIGHUP` after sending resize) | `1` |
+
+    On `SIGKILL` or a dropped connection, termd's immediate 1.9 EOF restore handles restoration
+    with nothing to do client-side; against a 1.8 daemon (without `transient_take`/`release`),
+    `g3d` falls back to reading the pre-take size via `list` and sending `resize` back on clean
+    detach only;
   - `--if-vacant` passes `if_vacant: true`. When another client owns the terminal, `g3d` prints
     the owner info from `code::OWNED` (`client`, `conn`, `transient`/`durable`) and exits `4`
     without resizing or entering raw mode. Against a 1.8 daemon (without `take_if_vacant`), `g3d`
@@ -2303,9 +2308,12 @@ can't draw (`cells`, not built).
   once with one exiting message and no further reconnect (`g3d status --follow` does the same).
   They also exit `0` on clean detach (`Ctrl-\ Ctrl-\`, EOF, `SIGTERM`, `SIGHUP`, `watch` `Ctrl-C`)
   and when the terminal ends (`closed`, or `no_terminal` after a restart, `[<id> exited]`), all
-  routing through `leave()` (serialized so tty restoration, `RESET`, and queued notices finish
-  before process exit; stdout write errors also go through `leave()`, and a panic hook installed
-  while attached restores the tty and prints queued notices before chaining to the default hook);
+  routing through `leave()` (serialized via `LEAVING`: restores tty attributes first with
+  `tcsetattr(..., TCSANOW)` so a blocked stdout never stalls exit, writes `RESET` and notices only
+  via `try_lock` so `leave()` never waits on the output thread, and sets a stdout-leaving flag so
+  the output thread never writes after `RESET`; stdout write errors go through `leave()`, and a
+  panic hook installed while attached takes `LEAVING`, restores under the same non-blocking rules,
+  prints queued notices, chains to the default hook, and exits `101`);
   `attach --take`
   exits `3` when demoted because another client took ownership (`[another client took <id>; attach
   again]`), `4` when `--take --if-vacant` is refused because another client owns the terminal, `2`

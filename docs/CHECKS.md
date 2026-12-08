@@ -171,11 +171,15 @@ temporary directory.
   ending `attach`, `watch` and `status --follow` cleanly with exit 0 and no reconnect loop, plus a
   real-daemon `stop` ending `attach` via `closed`; ownership demotion exiting 3 vs clean detach 0;
   `--take --restore` clean detach `release` waiting event-driven (no timer) for its reply, EOF, or
-  output-thread exit/panic (`OutputExitGuard`), with a second `Ctrl-\ Ctrl-\` or stdin EOF aborting
-  a hung daemon wait (exit 0 on 1.9, exit 1 on 1.8 fallback), stdout write errors, panics (panic
-  hook), `SIGTERM` and `SIGHUP` (1.8 sending resize-back without waiting) all exiting through
-  `leave()` with cooked mode restored and queued notices printed, `SIGWINCH` vs 1.8 fallback
-  detach lock serialization, and `SIGKILL` immediate EOF restore of size and prior owner, `--take --if-vacant` exit 4 with
+  output-thread exit/panic (`OutputExitGuard`), with a second `Ctrl-\ Ctrl-\`, stdin EOF, or second
+  `SIGTERM` aborting a hung wait (consistent exit codes: confirmed always 0 even against a racing
+  abort/`SIGHUP`; unconfirmed 0 on 1.9, 1 on 1.8 across 2nd chord, stdin EOF, 2nd `SIGTERM`, and
+  `SIGHUP` after sending resize-back), blocked FIFO stdout under `yes` never stopping double-`SIGTERM`
+  or `SIGHUP` exit (non-blocking `try_lock` in `leave()` + no output after `RESET`), deterministic
+  `EPIPE` stdout write error (shutdown `UnixStream::pair`), panics on main or background thread exiting `101` via panic hook,
+  `SIGTERM` and `SIGHUP` all exiting through `leave()` with cooked mode restored and queued notices
+  printed, `SIGWINCH` vs 1.8 fallback detach lock serialization (holding `state` across `writer`),
+  and `SIGKILL` immediate EOF restore of size and prior owner, `--take --if-vacant` exit 4 with
   owner info vs taking when vacant, `--restore`/`--if-vacant` argument errors and 1.8 daemon
   fallbacks (including non-zero exit when fallback restore resize drops or is refused),
   same-generation reconnect `lease` recall, generation-change and planned + failed `g3d upgrade`

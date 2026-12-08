@@ -866,6 +866,21 @@ struct Waiting {
     syncs: Vec<PendingSync>,
 }
 
+/// Replies deferred by `take_ended_paste` until `Unsubscribe` / `Detach` finishes removing the
+/// subscriber and restoring any transient lease.
+struct EndedPaste {
+    waiting: Option<(Waiting, String)>,
+    dropped_syncs: Vec<PendingSync>,
+    other_syncs: Vec<PendingSync>,
+}
+
+/// Replies deferred by `take_cut_paste` until `TermOp::Cut` finishes mouse/lease cleanup and sets
+/// `self.cut = true`.
+struct CutPaste {
+    waiting: Option<(Waiting, String)>,
+    syncs: Vec<PendingSync>,
+}
+
 /// How often an owner thread samples its terminal's gauges (scrollback rows, memory) for the
 /// status document: on its own loop, which wakes at least this often anyway.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
@@ -1484,6 +1499,40 @@ impl Owner {
         true
     }
 
+    /// Publishes `subs` and `flow` once and then answers a batch of queued `sync` barriers.
+    fn reply_syncs_published(&mut self, syncs: &[PendingSync]) {
+        if syncs.is_empty() {
+            return;
+        }
+        self.publish_subs();
+        self.publish_flow();
+        let seq = self.seq;
+        for s in syncs {
+            crate::out::reply_ok(&s.out, s.req, &SyncReply { seq });
+        }
+    }
+
+    /// Publishes `subs` and `flow` once and then refuses a batch of queued `sync` barriers.
+    fn reply_syncs_err_published(&mut self, syncs: &[PendingSync], code: &str, message: &str) {
+        if syncs.is_empty() {
+            return;
+        }
+        self.publish_subs();
+        self.publish_flow();
+        for s in syncs {
+            crate::out::reply_err(&s.out, s.req, code, message);
+        }
+    }
+
+    /// Sends a reply on an end-of-life path (`finish` or `refuse`) where the terminal is closing
+    /// or already removed from the registry, so no live `status` entry remains to publish first.
+    fn reply_terminal_ended(out: &ConnOut, req: u64, res: Result<(), (&str, String)>) {
+        match res {
+            Ok(()) => crate::out::reply_ok(out, req, &Empty {}),
+            Err((code, msg)) => crate::out::reply_err(out, req, code, msg),
+        }
+    }
+
     /// Test hook (armed only under `test-hooks` + `G3D_TERMD_TEST_HOOKS=1`): when
     /// `G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE` exists, signals
     /// `G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE` and blocks reading one byte (or EOF) from the
@@ -2086,9 +2135,10 @@ impl Owner {
     }
 
     fn announce_size_cleared(&mut self, r: Resized, cleared: &[bool]) {
+        debug_assert_eq!(cleared.len(), self.subs.len());
         self.event_all(false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
         for i in 0..self.subs.len() {
-            let had_view = cleared.get(i).copied().unwrap_or(false) || self.subs[i].view.take().is_some();
+            let had_view = cleared.get(i).copied().unwrap_or(false);
             if had_view || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
                 self.push_live_repaint(i, 0);
             }
@@ -2306,7 +2356,7 @@ impl Owner {
             TermOp::Unsubscribe => match self.sub_index(conn) {
                 Some(i) => {
                     let was_owner = self.subs[i].role == Role::Own;
-                    self.end_paste_of(conn, "its writer unsubscribed", true);
+                    let ended_paste = self.take_ended_paste(conn, "its writer unsubscribed", true);
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
@@ -2323,6 +2373,7 @@ impl Owner {
                             );
                         }
                     }
+                    self.reply_ended_paste(ended_paste, true);
                     self.reply_ok_published(out, req, &Empty {});
                     true
                 }
@@ -2339,7 +2390,7 @@ impl Owner {
             TermOp::Detach => {
                 if let Some(i) = self.sub_index(conn) {
                     let was_owner = self.subs[i].role == Role::Own;
-                    self.end_paste_of(conn, "its writer's connection closed", false);
+                    let ended_paste = self.take_ended_paste(conn, "its writer's connection closed", false);
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
@@ -2356,6 +2407,7 @@ impl Owner {
                             );
                         }
                     }
+                    self.reply_ended_paste(ended_paste, false);
                 }
                 true
             }
@@ -2830,11 +2882,12 @@ impl Owner {
                 true
             }
             TermOp::Cut { snapshot } => {
-                self.cut_paste();
+                let cut_paste = self.take_cut_paste();
                 self.release_mouse_grab_on_cut();
                 self.flush_input();
                 self.restore_lease_on_cut();
                 self.cut = true;
+                self.reply_cut_paste(cut_paste);
                 let kind = if snapshot { blob::KIND_SNAPSHOT } else { blob::KIND_VT };
                 match self.save(kind, true) {
                     Ok(()) => true,
@@ -2982,10 +3035,7 @@ impl Owner {
             w.syncs
         };
         self.reply_ok_published(&w.out, w.req, &WrittenReply { written });
-        let seq = self.seq;
-        for s in syncs {
-            self.reply_ok_published(&s.out, s.req, &SyncReply { seq });
-        }
+        self.reply_syncs_published(&syncs);
         if let Some(d) = w.done {
             let _ = d.send(true);
         }
@@ -3043,82 +3093,84 @@ impl Owner {
 
     fn release_paste_with(&mut self, waiting_syncs: Vec<PendingSync>) {
         let syncs = self.finish_paste_state(waiting_syncs);
-        let seq = self.seq;
-        for s in syncs {
-            self.reply_ok_published(&s.out, s.req, &SyncReply { seq });
-        }
+        self.reply_syncs_published(&syncs);
     }
 
-    /// Removes any pending `sync` in `p.held` for a subscriber that is leaving (`reply`: send
-    /// `not_subscribed` on `unsubscribe`; drop silently on connection `Detach`).
-    fn drop_held_syncs_of(&mut self, conn: ConnId, reply: bool) {
-        let mut dropped = Vec::new();
+    /// Tears down a leaving subscriber's paste state and removes its held `sync`s without sending
+    /// replies yet, so `Unsubscribe` / `Detach` can remove the subscriber, clear `last_writer`,
+    /// and restore any transient lease before any error or `SyncReply` reaches the wire.
+    fn take_ended_paste(&mut self, conn: ConnId, why: &str, reply_syncs: bool) -> EndedPaste {
+        self.paste_over.retain(|(c, ..)| *c != conn);
+        let mut dropped_syncs = Vec::new();
         if let Some(p) = self.pasting.as_mut() {
             let mut idx = 0;
             while idx < p.held.len() {
                 if matches!(&p.held[idx], HeldItem::Sync(s) if s.conn == conn) {
                     if let Some(HeldItem::Sync(s)) = p.held.remove(idx)
-                        && reply
+                        && reply_syncs
                     {
-                        dropped.push(s);
+                        dropped_syncs.push(s);
                     }
                 } else {
                     idx += 1;
                 }
             }
         }
-        for s in dropped {
-            self.reply_err_published(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
+        if !self.pasting.as_ref().is_some_and(|p| p.conn == conn) {
+            return EndedPaste { waiting: None, dropped_syncs, other_syncs: Vec::new() };
         }
+        let waiting =
+            self.pasting.as_mut().and_then(|p| p.waiting.take()).map(|w| (w, format!("the paste ended: {why}")));
+        crate::log(&format!("terminal {}: a paste ended unfinished: {why}", self.tref.id));
+        let other_syncs = self.finish_paste_state(Vec::new());
+        EndedPaste { waiting, dropped_syncs, other_syncs }
     }
 
-    /// Cleans up a leaving subscriber's paste and pending `sync`s: if `conn` is the active paste's
-    /// writer, fails any waiting chunk first (`BAD_REQUEST`), fails/drops `conn`'s pending syncs,
-    /// closes the paste, and releases held bytes and other writers' pending syncs; otherwise only
-    /// fails/drops `conn`'s held syncs.
-    fn end_paste_of(&mut self, conn: ConnId, why: &str, reply_syncs: bool) {
-        self.paste_over.retain(|(c, ..)| *c != conn);
-        if !self.pasting.as_ref().is_some_and(|p| p.conn == conn) {
-            self.drop_held_syncs_of(conn, reply_syncs);
-            return;
-        }
-        if let Some(w) = self.pasting.as_mut().and_then(|p| p.waiting.take()) {
-            self.reply_err_published(&w.out, w.req, code::BAD_REQUEST, format!("the paste ended: {why}"));
+    fn reply_ended_paste(&mut self, ended: EndedPaste, reply_syncs: bool) {
+        if let Some((w, msg)) = ended.waiting {
+            self.reply_err_published(&w.out, w.req, code::BAD_REQUEST, msg);
             if reply_syncs {
-                for s in w.syncs {
-                    self.reply_err_published(&s.out, s.req, code::NOT_SUBSCRIBED, "subscription ended");
-                }
+                self.reply_syncs_err_published(&w.syncs, code::NOT_SUBSCRIBED, "subscription ended");
             }
             if let Some(d) = w.done {
                 let _ = d.send(false);
             }
         }
-        self.drop_held_syncs_of(conn, reply_syncs);
-        crate::log(&format!("terminal {}: a paste ended unfinished: {why}", self.tref.id));
-        self.release_paste();
-        self.flush_input();
+        if reply_syncs {
+            self.reply_syncs_err_published(&ended.dropped_syncs, code::NOT_SUBSCRIBED, "subscription ended");
+        }
+        self.reply_syncs_published(&ended.other_syncs);
     }
 
-    /// An upgrade's cut during a paste: the paste ends here, closed (its bytes so far, and what was
-    /// held behind it, ride the handoff); input is at most once, so its later chunks are refused
-    /// with `busy` until its last.
-    fn cut_paste(&mut self) {
-        let Some(conn) = self.pasting.as_ref().map(|p| p.conn) else { return };
+    /// An upgrade's cut during a paste: ends the paste and flushes its bytes and held input
+    /// (publishing `stats.paste = None`) without replying yet, so `TermOp::Cut` can finish mouse
+    /// and lease cleanup and set `self.cut = true` before `BUSY` / `SyncReply` reach the wire.
+    fn take_cut_paste(&mut self) -> Option<CutPaste> {
+        let conn = self.pasting.as_ref()?.conn;
         let why = format!("termd upgraded during the paste into {}; the rest of it is dropped", self.tref.id);
         let mut more = true;
         let mut waiting_syncs = Vec::new();
-        if let Some(w) = self.pasting.as_mut().and_then(|p| p.waiting.take()) {
+        let waiting = self.pasting.as_mut().and_then(|p| p.waiting.take()).map(|mut w| {
             more = !w.last;
-            self.reply_err_published(&w.out, w.req, code::BUSY, why.clone());
-            waiting_syncs = w.syncs;
+            waiting_syncs = std::mem::take(&mut w.syncs);
+            (w, why.clone())
+        });
+        if more {
+            self.paste_over.push((conn, code::BUSY, why));
+        }
+        let syncs = self.finish_paste_state(waiting_syncs);
+        Some(CutPaste { waiting, syncs })
+    }
+
+    fn reply_cut_paste(&mut self, cut: Option<CutPaste>) {
+        let Some(cut) = cut else { return };
+        if let Some((w, why)) = cut.waiting {
+            self.reply_err_published(&w.out, w.req, code::BUSY, why);
             if let Some(d) = w.done {
                 let _ = d.send(false);
             }
         }
-        if more {
-            self.paste_over.push((conn, code::BUSY, why));
-        }
-        self.release_paste_with(waiting_syncs);
+        self.reply_syncs_published(&cut.syncs);
     }
 
     /// (1.9, feature `mouse_grab`) Encodes and writes a `mouse` op using subscription `i`'s own
@@ -3612,14 +3664,17 @@ impl Owner {
         }
         if let Some(p) = self.pasting.take() {
             if let Some(w) = p.waiting {
-                crate::out::reply_err(
+                Self::reply_terminal_ended(
                     &w.out,
                     w.req,
-                    code::NO_TERMINAL,
-                    format!("terminal {} ended during the paste", self.tref.id),
+                    Err((code::NO_TERMINAL, format!("terminal {} ended during the paste", self.tref.id))),
                 );
                 for s in w.syncs {
-                    crate::out::reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                    Self::reply_terminal_ended(
+                        &s.out,
+                        s.req,
+                        Err((code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
+                    );
                 }
                 if let Some(d) = w.done {
                     let _ = d.send(false);
@@ -3627,7 +3682,11 @@ impl Owner {
             }
             for item in p.held {
                 if let HeldItem::Sync(s) = item {
-                    crate::out::reply_err(&s.out, s.req, code::NO_TERMINAL, format!("terminal {} ended", self.tref.id));
+                    Self::reply_terminal_ended(
+                        &s.out,
+                        s.req,
+                        Err((code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
+                    );
                 }
             }
         }
@@ -3643,7 +3702,7 @@ impl Owner {
         // and lists finds it gone, and a `create` reusing its id is announced after its `closed`.
         self.reg.feed.closed(&self.tref, || self.reg.remove(&self.tref));
         for (out, req) in self.kill_replies.drain(..) {
-            crate::out::reply_ok(&out, req, &Empty {});
+            Self::reply_terminal_ended(&out, req, Ok(()));
         }
         for d in self.pending_done.drain(..) {
             let _ = d.send(true);
@@ -3666,7 +3725,11 @@ impl Owner {
                 | TermOp::Cut { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
-            crate::out::reply_err(&cmd.out, cmd.req, code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id));
+            Self::reply_terminal_ended(
+                &cmd.out,
+                cmd.req,
+                Err((code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id))),
+            );
         }
         if let Some(d) = cmd.done {
             let _ = d.send(matches!(cmd.op, TermOp::Kill { .. }));
@@ -3742,5 +3805,115 @@ fn status_size(n: u64) -> String {
         n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{} MiB", n >> 20),
         n if n >= 1 << 10 && n % (1 << 10) == 0 => format!("{} KiB", n >> 10),
         n => format!("{n} B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every reply emitted by `owner.rs` must go through a `*_published` method on `Owner` (so
+    /// `stats.slow.subs` and `stats.slow.flow` are published ahead of the reply frame) or the
+    /// single end-of-life helper `reply_terminal_ended` (used only in `finish` / `refuse`).
+    #[test]
+    fn owner_replies_only_in_published_or_end_of_life_helpers() {
+        const ALLOWED: &[&str] = &[
+            "reply_ok_published",
+            "reply_err_published",
+            "reply_owned_published",
+            "reply_checked_published",
+            "reply_syncs_published",
+            "reply_syncs_err_published",
+            "reply_terminal_ended",
+        ];
+        let src = include_str!("owner.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().expect("test module marker");
+        let mut current_fn: Option<String> = None;
+        let mut fn_depth: Option<i32> = None;
+        let mut depth: i32 = 0;
+        let mut out_reply_hits = 0usize;
+        let mut ty_reply_hits = 0usize;
+
+        for (idx, line) in prod.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let code = trimmed.split("//").next().unwrap_or("");
+            if depth <= 1
+                && let Some(rest) = code
+                    .strip_prefix("fn ")
+                    .or_else(|| code.strip_prefix("pub fn "))
+                    .or_else(|| code.strip_prefix("pub(crate) fn "))
+                    .or_else(|| code.strip_prefix("async fn "))
+                    .or_else(|| code.strip_prefix("pub async fn "))
+            {
+                let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+                if !name.is_empty() {
+                    current_fn = Some(name.to_owned());
+                    fn_depth = Some(depth);
+                }
+            }
+            assert!(
+                !(code.contains("use ") && code.contains("out::") && code.contains("reply_")),
+                "owner.rs:{} must not import raw out::reply_* into scope: {trimmed}",
+                idx + 1
+            );
+            let has_out = code.contains("out::reply_");
+            let has_ty = code.contains("ty::REPLY");
+            if has_out || has_ty {
+                let who = current_fn.as_deref().unwrap_or("<top-level>");
+                assert!(
+                    ALLOWED.contains(&who),
+                    "owner.rs:{} calls raw reply outside allowed helpers (in fn `{who}`): {trimmed}",
+                    idx + 1
+                );
+                out_reply_hits += usize::from(has_out);
+                ty_reply_hits += usize::from(has_ty);
+            }
+            let mut in_str = false;
+            let mut in_char = false;
+            let mut esc = false;
+            let bytes = code.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if esc {
+                    esc = false;
+                } else if in_str {
+                    if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if in_char {
+                    if b == b'\\' {
+                        esc = true;
+                    } else if b == b'\'' {
+                        in_char = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'\''
+                            if bytes.get(i + 2) == Some(&b'\'')
+                                || (bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'')) =>
+                        {
+                            in_char = true;
+                        }
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if fn_depth == Some(depth) {
+                                current_fn = None;
+                                fn_depth = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+        }
+        assert!(out_reply_hits >= 5, "expected out::reply_ calls in allowed helpers, found {out_reply_hits}");
+        assert!(ty_reply_hits >= 2, "expected ty::REPLY uses in allowed helpers, found {ty_reply_hits}");
     }
 }

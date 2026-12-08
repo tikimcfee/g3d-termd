@@ -632,13 +632,25 @@ fn status_reflects_subs_writer_and_paste_before_reply() {
         80,
         10,
     );
-    // Wait deterministically for the scrollback and mouse tracking modes to land before arming.
+    // Arm right after `create` (which doesn't run `Owner::handle`) and step the setup
+    // Subscribe/Unsubscribe through the gate so arming never races a prior ungated op's
+    // trailing hook check.
+    gate.arm();
+
+    // Wait deterministically for the scrollback and mouse tracking modes to land.
     {
         let mut setup = d.client();
         let ss = subscribe(&mut setup, "t", Role::Watch, None);
+        gate.wait_entered(5);
+        gate.release_one();
         let mut seen = Seen::default();
-        read_until(&mut setup, &mut seen, 5, |s| contains(&s.bytes, b"READY"));
+        read_until(&mut setup, &mut seen, 5, |s| {
+            plain(&viewer(80, 10, &s.bytes)).contains("READY")
+                && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse && m.mouse_sgr))
+        });
         let _: Empty = setup.request(Op::Unsubscribe(HandleOnly { handle: ss.handle })).unwrap();
+        gate.wait_entered(5);
+        gate.release_one();
     }
 
     let term = |obs: &mut Client| -> StatusTerminal {
@@ -652,10 +664,6 @@ fn status_reflects_subs_writer_and_paste_before_reply() {
     }
     let a_conn = a.welcome.conn.unwrap();
     let c_conn = c.welcome.conn.unwrap();
-
-    // Arm the pre-publish gate: every client op on `t` now parks between its reply and the
-    // trailing `publish_subs()` in `Owner::handle`.
-    gate.arm();
 
     // 1. Subscribe (with initial viewport)
     let sa: SubscribeReply = a
@@ -919,11 +927,17 @@ fn status_flow_updates_before_reply_when_demoting_blocked_owner() {
         }
     }
 
+    // Arm before `taker`'s Subscribe (at this point `flow == "blocked"` already proved
+    // `stalled`'s Subscribe left `Owner::handle` and entered `Owner::run`'s PTY read loop)
+    // and step `taker`'s Subscribe through the gate so arming never races an earlier op.
+    gate.arm();
+
     let mut taker = d.client();
     let taker_conn = taker.welcome.conn.unwrap();
     let st: SubscribeReply = taker.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    gate.wait_entered(5);
+    gate.release_one();
 
-    gate.arm();
     let _: TakeReply = taker.request(Op::Take(Take { handle: st.handle, ..Default::default() })).unwrap();
     gate.wait_entered(5);
     let t = obs.request::<StatusReply>(Op::Status).unwrap().status.terminals.into_iter().find(|t| t.id == "t").unwrap();
@@ -939,15 +953,23 @@ fn status_flow_updates_before_reply_when_demoting_blocked_owner() {
 
 /// Publishing before replying must preserve wire frame ordering:
 /// - `view`: `REPLY` before `REPAINT` (`REPAINT_FLAG_VIEW`);
-/// - `take` (with resize while scrolled back): `REPLY` -> `EVENT owner` -> `EVENT size` -> `REPAINT`;
-/// - `release` (with restore resize while scrolled back): `REPLY` -> `EVENT owner` -> `EVENT size` -> `REPAINT`;
-/// - `key` (writer change): `REPLY` before `EVENT writer`.
+/// - `take` (transient, with resize while both subscribers are scrolled back):
+///   - taker: `REPLY` -> `EVENT owner` -> `EVENT size` -> `REPAINT(live)`;
+///   - demoted old owner: `EVENT role(attach)` -> `EVENT owner` -> `EVENT size` -> `REPAINT(live)`;
+/// - `key`, `mouse` (press), and `paste` (writer switches): `REPLY` before `EVENT writer`;
+/// - `release` (restoring pre-lease size and prior owner while both are scrolled back):
+///   - releaser: `REPLY` -> `EVENT owner` -> `EVENT size` -> `REPAINT(live)`;
+///   - reinstated prior owner: `EVENT role(own)` -> `EVENT owner` -> `EVENT size` -> `REPAINT(live)`.
 #[test]
-fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order() {
+fn take_view_release_and_writer_ops_preserve_wire_order() {
     let d = Daemon::start_with(&["--idle-exit", "0", "--snapshot-interval-ms", "0"]);
     let mut a = Client::connect(&d.socket, "wire-a").unwrap();
-    a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut b = Client::connect(&d.socket, "wire-b").unwrap();
+    for cli in [&mut a, &mut b] {
+        cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
     let a_conn = a.welcome.conn.unwrap();
+    let b_conn = b.welcome.conn.unwrap();
 
     create(
         &mut a,
@@ -955,20 +977,32 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
         &[
             "sh",
             "-c",
-            "stty raw -echo; i=1; while [ $i -le 40 ]; do printf 'line-%02d\\r\\n' $i; i=$((i+1)); done; \
+            "stty raw -echo; printf '\\033[?1002h\\033[?1006h'; \
+             i=1; while [ $i -le 40 ]; do printf 'line-%02d\\r\\n' $i; i=$((i+1)); done; \
              printf 'READY\\r\\n'; exec sleep 100",
         ],
         80,
         10,
     );
+    let sb = subscribe(&mut b, "t", Role::Own, None);
+    let mut seen_b = Seen::default();
+    read_until(&mut b, &mut seen_b, 5, |s| {
+        plain(&viewer(80, 10, &s.bytes)).contains("READY")
+            && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse && m.mouse_sgr))
+            && s.events.contains(&Event::Writer { writer: None })
+    });
+    assert!(b.take_backlog().is_empty());
+
     let sa = subscribe(&mut a, "t", Role::Attach, None);
-    let mut seen = Seen::default();
-    read_until(&mut a, &mut seen, 5, |s| {
-        contains(&s.bytes, b"READY") && s.events.contains(&Event::Writer { writer: None })
+    let mut seen_a = Seen::default();
+    read_until(&mut a, &mut seen_a, 5, |s| {
+        plain(&viewer(80, 10, &s.bytes)).contains("READY")
+            && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse && m.mouse_sgr))
+            && s.events.contains(&Event::Writer { writer: None })
     });
     assert!(a.take_backlog().is_empty());
 
-    // 1. `view` scrollback: REPLY -> REPAINT(VIEW).
+    // 1. `view` scrollback on `a`: REPLY -> REPAINT(VIEW). Also scroll `b` back for Take below.
     let req = a.send_request(Op::View(View { handle: sa.handle, delta: Some(5), live: None })).unwrap();
     let f0 = a.next_frame().unwrap();
     let f1 = a.next_frame().unwrap();
@@ -981,9 +1015,20 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
     let (rh, _) = g3d_wire::frame::parse_repaint(&f1.payload).unwrap();
     assert_eq!(rh.flags, g3d_wire::frame::REPAINT_FLAG_VIEW);
 
-    // 2. `take` with resize while scrolled back: REPLY -> EVENT owner -> EVENT size -> REPAINT(live).
+    let _: ViewReply = b.request(Op::View(View { handle: sb.handle, delta: Some(5), live: None })).unwrap();
+    assert_eq!(b.next_frame().unwrap().ty, ty::REPAINT);
+
+    // 2. `take` (transient, with resize while both `a` and `b` are scrolled back):
+    //    - taker `a`: REPLY -> EVENT owner -> EVENT size -> REPAINT(live)
+    //    - old owner `b`: EVENT role(attach) -> EVENT owner -> EVENT size -> REPAINT(live)
     let req = a
-        .send_request(Op::Take(Take { handle: sa.handle, cols: Some(90), rows: Some(12), ..Default::default() }))
+        .send_request(Op::Take(Take {
+            handle: sa.handle,
+            cols: Some(90),
+            rows: Some(12),
+            transient: Some(true),
+            ..Default::default()
+        }))
         .unwrap();
     let f0 = a.next_frame().unwrap();
     let f1 = a.next_frame().unwrap();
@@ -995,7 +1040,7 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
     assert_eq!(f1.ty, ty::EVENT, "EVENT owner must follow TakeReply");
     assert!(matches!(
         serde_json::from_slice::<Event>(&f1.payload).unwrap(),
-        Event::Owner { owner: Some(ref o), .. } if o.conn == a_conn
+        Event::Owner { owner: Some(ref o), .. } if o.conn == a_conn && o.transient
     ));
     assert_eq!(f2.ty, ty::EVENT, "EVENT size must follow EVENT owner");
     assert!(matches!(serde_json::from_slice::<Event>(&f2.payload).unwrap(), Event::Size { cols: 90, rows: 12, .. }));
@@ -1003,7 +1048,24 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
     let (rh, _) = g3d_wire::frame::parse_repaint(&f3.payload).unwrap();
     assert_eq!(rh.flags, 0);
 
-    // 3. `key` switching writer: REPLY -> EVENT writer.
+    let b0 = b.next_frame().unwrap();
+    let b1 = b.next_frame().unwrap();
+    let b2 = b.next_frame().unwrap();
+    let b3 = b.next_frame().unwrap();
+    assert_eq!(b0.ty, ty::EVENT, "old owner must hear EVENT role first on Take");
+    assert_eq!(serde_json::from_slice::<Event>(&b0.payload).unwrap(), Event::Role { role: Role::Attach, reason: None });
+    assert_eq!(b1.ty, ty::EVENT, "old owner must hear EVENT owner second on Take");
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&b1.payload).unwrap(),
+        Event::Owner { owner: Some(ref o), .. } if o.conn == a_conn && o.transient
+    ));
+    assert_eq!(b2.ty, ty::EVENT, "old owner must hear EVENT size third on Take");
+    assert!(matches!(serde_json::from_slice::<Event>(&b2.payload).unwrap(), Event::Size { cols: 90, rows: 12, .. }));
+    assert_eq!(b3.ty, ty::REPAINT, "old owner must hear live REPAINT fourth on Take");
+    let (rh, _) = g3d_wire::frame::parse_repaint(&b3.payload).unwrap();
+    assert_eq!(rh.flags, 0);
+
+    // 3. `key` switching writer to `a`: REPLY -> EVENT writer(a).
     let req = a
         .send_request(Op::Key(Key {
             handle: sa.handle,
@@ -1015,20 +1077,88 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
         .unwrap();
     let f0 = a.next_frame().unwrap();
     let f1 = a.next_frame().unwrap();
-    assert_eq!(f0.ty, ty::REPLY, "WrittenReply must precede EVENT writer");
+    assert_eq!(f0.ty, ty::REPLY, "Key WrittenReply must precede EVENT writer");
     let head: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
     assert_eq!((head.req, head.ok), (req, true));
-    assert_eq!(f1.ty, ty::EVENT, "EVENT writer must follow WrittenReply");
+    assert_eq!(f1.ty, ty::EVENT, "EVENT writer must follow Key WrittenReply");
     assert!(matches!(
         serde_json::from_slice::<Event>(&f1.payload).unwrap(),
         Event::Writer { writer: Some(ref w) } if w.conn == a_conn
     ));
+    // Drain `EVENT writer(a)` on `b`.
+    let bf = b.next_frame().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&bf.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == a_conn
+    ));
 
-    // 4. `release` with restore size while scrolled back: REPLY -> EVENT owner -> EVENT size -> REPAINT(live).
+    // 4. `mouse` press switching writer to `b`: REPLY -> EVENT writer(b).
+    let req = b
+        .send_request(Op::Mouse(Mouse {
+            handle: sb.handle,
+            action: MouseAction::Press,
+            button: MouseButton::Left,
+            col: 1.0,
+            row: 1.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    let f0 = b.next_frame().unwrap();
+    let f1 = b.next_frame().unwrap();
+    assert_eq!(f0.ty, ty::REPLY, "Mouse WrittenReply must precede EVENT writer");
+    let head: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
+    assert_eq!((head.req, head.ok), (req, true));
+    assert_eq!(f1.ty, ty::EVENT, "EVENT writer must follow Mouse WrittenReply");
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f1.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == b_conn
+    ));
+    let _: WrittenReply = b
+        .request(Op::Mouse(Mouse {
+            handle: sb.handle,
+            action: MouseAction::Release,
+            button: MouseButton::Left,
+            col: 1.0,
+            row: 1.0,
+            mods: vec![],
+        }))
+        .unwrap();
+    // Drain `EVENT writer(b)` on `a`.
+    let af = a.next_frame().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&af.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == b_conn
+    ));
+
+    // 5. `paste` switching writer back to `a`: REPLY -> EVENT writer(a).
+    let req = a
+        .send_request(Op::Paste(Paste { handle: sa.handle, text: "p".into(), allow_unsafe: None, more: None }))
+        .unwrap();
+    let f0 = a.next_frame().unwrap();
+    let f1 = a.next_frame().unwrap();
+    assert_eq!(f0.ty, ty::REPLY, "Paste WrittenReply must precede EVENT writer");
+    let head: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
+    assert_eq!((head.req, head.ok), (req, true));
+    assert_eq!(f1.ty, ty::EVENT, "EVENT writer must follow Paste WrittenReply");
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f1.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == a_conn
+    ));
+    let bf = b.next_frame().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&bf.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == a_conn
+    ));
+
+    // 6. `release` restoring pre-lease size (80x10) and prior owner `b` while both are scrolled back:
+    //    - releaser `a`: REPLY -> EVENT owner(b) -> EVENT size(80x10) -> REPAINT(live)
+    //    - reinstated owner `b`: EVENT role(own) -> EVENT owner(b) -> EVENT size(80x10) -> REPAINT(live)
     let _: ViewReply = a.request(Op::View(View { handle: sa.handle, delta: Some(5), live: None })).unwrap();
     assert_eq!(a.next_frame().unwrap().ty, ty::REPAINT);
-    let req =
-        a.send_request(Op::Release(Release { handle: sa.handle, restore: Some(Size { cols: 80, rows: 10 }) })).unwrap();
+    let _: ViewReply = b.request(Op::View(View { handle: sb.handle, delta: Some(5), live: None })).unwrap();
+    assert_eq!(b.next_frame().unwrap().ty, ty::REPAINT);
+
+    let req = a.send_request(Op::Release(Release { handle: sa.handle, restore: None })).unwrap();
     let f0 = a.next_frame().unwrap();
     let f1 = a.next_frame().unwrap();
     let f2 = a.next_frame().unwrap();
@@ -1037,10 +1167,147 @@ fn take_view_release_and_key_preserve_reply_before_event_and_repaint_wire_order(
     let head: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
     assert_eq!((head.req, head.ok), (req, true));
     assert_eq!(f1.ty, ty::EVENT, "EVENT owner must follow ReleaseReply");
-    assert!(matches!(serde_json::from_slice::<Event>(&f1.payload).unwrap(), Event::Owner { owner: None, .. }));
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f1.payload).unwrap(),
+        Event::Owner { owner: Some(ref o), .. } if o.conn == b_conn && !o.transient
+    ));
     assert_eq!(f2.ty, ty::EVENT, "EVENT size must follow EVENT owner");
     assert!(matches!(serde_json::from_slice::<Event>(&f2.payload).unwrap(), Event::Size { cols: 80, rows: 10, .. }));
     assert_eq!(f3.ty, ty::REPAINT, "live REPAINT for cleared scrollback must follow EVENT size");
     let (rh, _) = g3d_wire::frame::parse_repaint(&f3.payload).unwrap();
     assert_eq!(rh.flags, 0);
+
+    let b0 = b.next_frame().unwrap();
+    let b1 = b.next_frame().unwrap();
+    let b2 = b.next_frame().unwrap();
+    let b3 = b.next_frame().unwrap();
+    assert_eq!(b0.ty, ty::EVENT, "reinstated owner must hear EVENT role first on Release");
+    assert_eq!(serde_json::from_slice::<Event>(&b0.payload).unwrap(), Event::Role { role: Role::Own, reason: None });
+    assert_eq!(b1.ty, ty::EVENT, "reinstated owner must hear EVENT owner second on Release");
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&b1.payload).unwrap(),
+        Event::Owner { owner: Some(ref o), .. } if o.conn == b_conn && !o.transient
+    ));
+    assert_eq!(b2.ty, ty::EVENT, "reinstated owner must hear EVENT size third on Release");
+    assert!(matches!(serde_json::from_slice::<Event>(&b2.payload).unwrap(), Event::Size { cols: 80, rows: 10, .. }));
+    assert_eq!(b3.ty, ty::REPAINT, "reinstated owner must hear live REPAINT fourth on Release");
+    let (rh, _) = g3d_wire::frame::parse_repaint(&b3.payload).unwrap();
+    assert_eq!(rh.flags, 0);
+}
+
+/// `pump_paste` finishing paste state and flushing input before replying must still deliver
+/// `WrittenReply` ahead of queued `SyncReply`s (both the paster's own and another connection's
+/// held `sync`) and preserve exact PTY byte order.
+#[test]
+fn pump_paste_preserves_written_reply_before_own_and_other_conn_sync_replies() {
+    use std::io::Write;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--snapshot-interval-ms",
+        "0",
+        "--input-buffer",
+        "163840",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let fifo = d.dir.join("paste-go.fifo");
+    let out = d.dir.join("paste.out");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let mut fifo_fd = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+
+    const HALF: usize = 128 * 1024;
+    const TAIL: &[u8] = b"TAIL";
+    let total = HALF * 2 + TAIL.len();
+    let script = format!(
+        "stty raw -echo; printf 'READY\\n'; read _ < '{}'; exec head -c {total} > '{}'",
+        fifo.display(),
+        out.display()
+    );
+    let mut p = Client::connect(&d.socket, "paster").unwrap();
+    let mut other = Client::connect(&d.socket, "other").unwrap();
+    let mut sf = d.client();
+    for cli in [&mut p, &mut other] {
+        cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    create(&mut p, "t", &["sh", "-c", &script], 80, 24);
+    let sp = subscribe(&mut p, "t", Role::Attach, None);
+    let mut p_seen = Seen::default();
+    read_until(&mut p, &mut p_seen, 10, |s| plain(&viewer(80, 24, &s.bytes)).contains("READY"));
+    let so: SubscribeReply = other.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    follow(&mut sf, Some(20));
+
+    // Chunk 1 (128 KiB) leaves ~124 KiB in `self.input` (< 160 KiB `--input-buffer`, leaving room
+    // for `other`'s 4-byte `TAIL` in `p.held`), while chunk 2 (128 KiB) overflows 160 KiB and
+    // stalls in `p.waiting`.
+    let chunk_a = "A".repeat(HALF);
+    let chunk_b = "B".repeat(HALF);
+    let _: WrittenReply = p
+        .request(Op::Paste(Paste { handle: sp.handle, text: chunk_a.clone(), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    let paste_req = p
+        .send_request(Op::Paste(Paste {
+            handle: sp.handle,
+            text: chunk_b.clone(),
+            allow_unsafe: None,
+            more: Some(false),
+        }))
+        .unwrap();
+    let p_sync_req = p.send_request(Op::Sync(HandleOnly { handle: sp.handle })).unwrap();
+
+    // Confirm chunk 2 is stalled (`idle_since == None`).
+    loop {
+        let (_, doc) = next_status(&mut sf);
+        if doc.terminals.iter().any(|t| t.id == "t" && t.paste.as_ref().is_some_and(|p| p.idle_since.is_none())) {
+            break;
+        }
+    }
+
+    // Another connection queues held input + a `sync` behind the paste, then uses `Viewport`
+    // (a synchronous owner op) as a deterministic barrier proving both reached `p.held` while
+    // `other`'s `sync` has not answered yet.
+    other.input(so.handle, TAIL).unwrap();
+    let other_sync_req = other.send_request(Op::Sync(HandleOnly { handle: so.handle })).unwrap();
+    let _: Empty = other.request(Op::Viewport(Viewport { handle: so.handle, cols: 80, rows: 24 })).unwrap();
+    let other_early_sync = other.take_backlog().into_iter().any(|f| {
+        f.ty == ty::REPLY && serde_json::from_slice::<ReplyHead>(&f.payload).is_ok_and(|h| h.req == other_sync_req)
+    });
+    assert!(!other_early_sync, "other conn's sync must stay held while paste chunk is waiting");
+
+    // Unblock the program: `pump_paste` finishes chunk 2, flushes `chunk_b` + `TAIL`, replies
+    // `WrittenReply` ahead of `p_sync_req` and `other_sync_req`, and clears `status.paste`.
+    fifo_fd.write_all(b"\n").unwrap();
+    let mut p_replies = Vec::new();
+    while p_replies.len() < 2 {
+        let f = p.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            assert!(h.ok, "{h:?}");
+            p_replies.push(h.req);
+        } else {
+            p_seen.take(&f);
+        }
+    }
+    assert_eq!(p_replies, [paste_req, p_sync_req], "WrittenReply must precede paster's queued SyncReply");
+
+    loop {
+        let f = other.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            if h.req == other_sync_req {
+                assert!(h.ok, "{h:?}");
+                break;
+            }
+        }
+    }
+
+    read_until(&mut p, &mut p_seen, 10, |s| s.closed);
+    let got = std::fs::read(&out).unwrap();
+    assert_eq!(got.len(), total);
+    assert_eq!(&got[..HALF], chunk_a.as_bytes());
+    assert_eq!(&got[HALF..HALF * 2], chunk_b.as_bytes());
+    assert_eq!(&got[HALF * 2..], TAIL);
 }

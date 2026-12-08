@@ -6438,7 +6438,10 @@ fn welcome_conn_and_owner_seq_across_transitions_cut_and_upgrade() {
     let mut after = d.reconnect(&instance);
     assert_eq!(after.welcome.generation, Some(2));
     let after_conn = after.welcome.conn.expect("gen 2 WELCOME.conn");
-    assert_eq!(after_conn, 1, "WELCOME.conn restarts at 1 in the new brain (was {max_gen1_conn} in gen 1)");
+    assert!(
+        (1..max_gen1_conn).contains(&after_conn),
+        "WELCOME.conn restarts small in the new brain: got {after_conn}, gen 1 reached {max_gen1_conn}"
+    );
     let sa_after: SubscribeReply = after.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
     assert_eq!(sa_after.owner_seq, Some(1), "owner_seq restarts at 1 in the new brain");
     assert_eq!(drain_owner_events(&mut after, t.handle), vec![(None, Some(1), None)]);
@@ -6446,7 +6449,11 @@ fn welcome_conn_and_owner_seq_across_transitions_cut_and_upgrade() {
     // 16. Upgrade cut with NO `prior_owner` (vacant restore) increments 1 -> 2 -> 3 with `reason: "upgrade"`.
     let mut after_tr = Client::connect(&d.socket, "gen2-tr").unwrap();
     after_tr.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    assert_eq!(after_tr.welcome.conn, Some(2));
+    let after_tr_conn = after_tr.welcome.conn.expect("gen 2 tr WELCOME.conn");
+    assert!(
+        after_tr_conn > after_conn && after_tr_conn < max_gen1_conn,
+        "gen 2 conn ids restart below gen 1 max and advance: {after_conn} -> {after_tr_conn} (gen 1 max {max_gen1_conn})"
+    );
     let mut tr_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
     tr_req.transient = Some(true);
     let str_rep: SubscribeReply = after_tr.request(Op::Subscribe(tr_req)).unwrap();

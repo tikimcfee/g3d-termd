@@ -776,6 +776,9 @@ struct Owner {
     cut: bool,
     /// `kill` was asked at this time; `finish` follows the holder's `exited`.
     killing: Option<Instant>,
+    /// Set by `kill_all` (`reply: false`) when the namespace itself is ending, so `finish` still
+    /// runs during an upgrade cut without letting a user `kill` bypass `self.cut`.
+    leaving_kill: bool,
     kill_replies: Vec<(Arc<ConnOut>, u64)>,
     pending_done: Vec<oneshot::Sender<bool>>,
     /// Set when the terminal is finished: the thread exits after this iteration.
@@ -1147,6 +1150,7 @@ impl Owner {
             unconfirmed: VecDeque::new(),
             cut: false,
             killing: None,
+            leaving_kill: false,
             kill_replies: Vec::new(),
             pending_done: Vec::new(),
             done: false,
@@ -1293,7 +1297,7 @@ impl Owner {
             }
             self.resync_drained();
             if let Some(e) = self.exit
-                && (!self.cut || self.killing.is_some())
+                && (!self.cut || self.leaving_kill)
             {
                 // The program exited. Take what it left in the PTY, then close.
                 while !self.eof && !self.cut && self.read_once(&mut buf) == Some(true) {}
@@ -2623,6 +2627,8 @@ impl Owner {
                 }
                 if reply {
                     self.kill_replies.push((out.clone(), req));
+                } else {
+                    self.leaving_kill = true;
                 }
                 if self.killing.is_none() {
                     self.kill(signal);

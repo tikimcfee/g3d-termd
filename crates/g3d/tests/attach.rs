@@ -641,7 +641,8 @@ fn the_socket_path_does_not_depend_on_the_environment() {
 
 /// `g3d upgrade --holder` while the namespace ends under it (SIGTERM to the holder in the commit's
 /// drain): it says the namespace ended and fails, at once, rather than waiting out its window or
-/// claiming every terminal carried over.
+/// claiming every terminal carried over. Uses the daemon's commit-hold test hook: run with
+/// `--features g3d-termd/test-hooks`, as docs/CHECKS.md says.
 #[test]
 fn upgrade_says_so_when_the_namespace_ends_during_it() {
     use std::io::{Read, Write};
@@ -687,7 +688,11 @@ fn upgrade_says_so_when_the_namespace_ends_during_it() {
     // Wait event-driven on the FIFO seam so SIGTERM lands deterministically during commit.
     let mut pfds = [rustix::event::PollFd::new(&entered, rustix::event::PollFlags::IN)];
     let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
-    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "no commit");
+    assert_eq!(
+        rustix::event::poll(&mut pfds, Some(&ts)).unwrap(),
+        1,
+        "no commit (run with `--features g3d-termd/test-hooks`)"
+    );
     let mut mark = [0u8; 7];
     entered.read_exact(&mut mark).unwrap();
     assert_eq!(&mark, b"commit\n");

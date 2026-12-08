@@ -903,6 +903,16 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         pasting: HashMap::new(),
     };
     srv.outs.lock().unwrap().insert(c.id, OutEntry { out: out.clone(), client: String::new() });
+    struct OutsGuard<'a> {
+        srv: &'a Server,
+        id: u64,
+    }
+    impl Drop for OutsGuard<'_> {
+        fn drop(&mut self) {
+            self.srv.outs.lock().unwrap().remove(&self.id);
+        }
+    }
+    let _outs_guard = OutsGuard { srv, id: c.id };
     let mut dec = FrameDecoder::default();
     let mut buf = vec![0u8; 64 * 1024];
     'conn: loop {
@@ -937,7 +947,10 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         }
     }
     drop(rd);
-    srv.outs.lock().unwrap().remove(&c.id);
+    // Mark `close_after_drain` now so a racing `upgrade` or `end_namespace` drains any queued
+    // replies without appending `ERROR restart` / `ERROR exiting` behind them, and keep `c.id`
+    // in `srv.outs` (via `_outs_guard`) until `writer` finishes.
+    out.close_after_drain();
     srv.hub.conn_closed(c.id);
     srv.reg.feed.unfollow(c.id);
     if c.passive {
@@ -948,7 +961,6 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
             owner::detach(t, c.id);
         }
     }
-    out.close_after_drain();
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
 }
 
@@ -1542,6 +1554,25 @@ mod tests {
         let out = sanitize_client(&with_bidi);
         assert_eq!(out.len(), 128);
         assert_eq!(out, format!("[31m{}tail", "x".repeat(120)));
+    }
+
+    #[tokio::test]
+    async fn flush_persists_when_writer_finishes_with_no_receivers() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let (_rd, wr) = server.into_split();
+        let out = ConnOut::new();
+        // Writer finishes completely before any receiver subscribes to `flushed`.
+        out.frame_and_close_after_drain(b"stop-reply".to_vec());
+        out.run_writer(wr).await;
+        assert!(out.written_out(), "written_out must persist even with zero watch receivers");
+        assert!(
+            wait_flushed_or_stalled_for(&out, Duration::from_millis(50)).await,
+            "wait_flushed_or_stalled must return true immediately without hitting the stall cap"
+        );
+        out.wait_flushed().await;
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"stop-reply");
     }
 
     #[tokio::test]

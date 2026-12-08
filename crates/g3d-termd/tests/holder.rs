@@ -306,6 +306,7 @@ fn holder_exits(d: &mut Daemon, secs: u64) -> bool {
     false
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn sigterm_during_a_holder_upgrades_commit_ends_the_namespace() {
     let mut d = Daemon::start_env(

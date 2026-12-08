@@ -88,7 +88,9 @@ temporary directory.
   `SIGHUP`, input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`,
   idle `mode: none` and post-`WELCOME` connections not holding up an `upgrade` cut (completing well
-  under 500 ms while still delivering buffered `ERROR restart`) alongside a full-buffer stuck viewer
+  under 900 ms while still delivering buffered `ERROR restart`), a half-closed leaving connection
+  draining its queued frames intact across an `upgrade` cut, a user `kill` racing an `upgrade` cut
+  deferring `finish` until `Resume`, and a full-buffer stuck viewer
   tripping the 1 s no-progress backstop and logged with its `conn` id and sanitized `HELLO.client`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,

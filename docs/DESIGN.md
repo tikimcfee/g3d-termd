@@ -205,9 +205,11 @@ exact and says `ready`, or `upgrade_abort` with the reason. After `commit` the o
 queues `ERROR restart` and marks `close_after_drain` behind everything already queued to each
 connection (so a subscriber's stream ends exactly at the cut), waits event-driven on each writer's
 `watch` flush notification (`SHUT_WR` sent, with `conn_task` exiting its read loop on flush instead
-of waiting for the peer to close, and a transport-only 1 s no-progress backstop that restarts
-whenever bytes move and logs any socket that stops draining with its `conn` id and sanitized
-`HELLO.client`), and exits; the holder sends the candidate
+of waiting for the peer to close, leaving connections staying in `outs` until their writer finishes,
+and a transport-only 1 s no-progress backstop `DRAIN_STALL_CAP` that restarts whenever bytes move
+and logs any socket that stops draining with its `conn` id and sanitized `HELLO.client`; there is
+no overall cap, so a reader trickling bytes faster than once a second holds `Committing` until it
+finishes), and exits; the holder sends the candidate
 `go` once it has reaped the old one. `end_namespace` uses the same event-driven flush drain. `commit` is the point of no return: a candidate that dies
 after it is not a failed upgrade (the old brain has handed over and exits anyway) but a crash of
 the next brain, which the holder restarts from the handoff blobs (every terminal exact); the log

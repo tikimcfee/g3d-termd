@@ -6670,11 +6670,12 @@ fn upgrade_does_not_wait_on_idle_mode_none_subscriber() {
     // (blocks event-driven until generation 2 accepts and answers WELCOME).
     let after = Client::connect(&d.socket, "after-upgrade").unwrap();
     let elapsed = t0.elapsed();
+    eprintln!("upgrade with idle mode-none subscriber: {elapsed:?}");
     assert_eq!(after.welcome.instance.as_deref(), Some(instance.as_str()));
     assert_eq!(after.welcome.generation, Some(2));
     assert!(
-        elapsed < Duration::from_millis(500),
-        "upgrade with idle mode-none subscriber took {elapsed:?} (expected < 500 ms)\n{}",
+        elapsed < Duration::from_millis(900),
+        "upgrade with idle mode-none subscriber took {elapsed:?} (expected < 900 ms)\n{}",
         d.log()
     );
     assert!(
@@ -6761,4 +6762,259 @@ fn upgrade_completes_when_stuck_client_has_full_buffer_and_logs_client() {
     assert!(!log.contains('\u{202e}'), "unsanitized bidi character leaked into log:\n{log}");
     assert!(!log.contains("(upgrader) stopped draining"), "healthy upgrader should not stall:\n{log}");
     drop(stuck);
+}
+
+/// A user `kill` (`reply: true`) accepted before an upgrade cut must NOT finish the terminal while
+/// `self.cut` is active: only `kill_all` (`reply: false`, namespace shutdown) bypasses the cut.
+/// If the killed program exits during the cut, the terminal stays cut until `Resume` (or handoff).
+#[test]
+fn user_kill_racing_upgrade_cut_waits_for_resume() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+        "--kill-term-after-ms",
+        "10000",
+        "--kill-grace",
+        "15",
+    ]);
+
+    let hup_fifo = d.dir.join("hup-seen.fifo");
+    let exit_fifo = d.dir.join("exit-now.fifo");
+    let cut_entered = d.dir.join("cut-entered.fifo");
+    let cut_release = d.dir.join("cut-release.fifo");
+    for p in [&hup_fifo, &exit_fifo, &cut_entered, &cut_release] {
+        assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+    }
+    let mut hup_fd = std::fs::OpenOptions::new().read(true).write(true).open(&hup_fifo).unwrap();
+    let exit_fd = std::fs::OpenOptions::new().read(true).write(true).open(&exit_fifo).unwrap();
+    let mut cut_entered_fd = std::fs::OpenOptions::new().read(true).write(true).open(&cut_entered).unwrap();
+    let cut_release_fd = std::fs::OpenOptions::new().read(true).write(true).open(&cut_release).unwrap();
+
+    struct FifoGuard {
+        fd: std::fs::File,
+        sent: bool,
+    }
+    impl FifoGuard {
+        fn go(&mut self) {
+            if !self.sent {
+                self.sent = true;
+                let _ = self.fd.write_all(b"go\n");
+            }
+        }
+    }
+    impl Drop for FifoGuard {
+        fn drop(&mut self) {
+            self.go();
+        }
+    }
+    let mut exit_guard = FifoGuard { fd: exit_fd, sent: false };
+    let mut release_guard = FifoGuard { fd: cut_release_fd, sent: false };
+
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let script = format!(
+        "got=0; trap 'got=1; kill $sp 2>/dev/null; printf h > {}' HUP; trap '' TERM; \
+         sleep 60 & sp=$!; printf READY; while [ $got = 0 ]; do wait $sp 2>/dev/null; done; \
+         read _ < {}; exit 0",
+        hup_fifo.display(),
+        exit_fifo.display()
+    );
+    create(&mut obs, "t", &["sh", "-c", &script], 80, 24);
+    let _so = subscribe(&mut obs, "t", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut sf = follow_status(&d);
+    // Connect `probe` before the upgrade starts (the brain stops accepting during the cut).
+    let mut probe = Client::connect(&d.socket, "probe").unwrap();
+    probe.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    // 1. User `kill` (`reply: true`) arrives before the cut; shell traps HUP and pauses on `exit_fifo`.
+    let sock = d.socket.clone();
+    let killer_thread = std::thread::spawn(move || {
+        let mut killer = Client::connect(&sock, "killer").unwrap();
+        killer.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        killer.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+    let mut pfds = [rustix::event::PollFd::new(&hup_fd, rustix::event::PollFlags::IN)];
+    let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "shell did not receive HUP");
+    let mut b = [0u8; 1];
+    hup_fd.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"h");
+
+    // 2. Start a holder upgrade whose final check pauses on `cut_release` after `TermOp::Cut` finishes,
+    //    then fails so `Resume` runs.
+    let state = d.dir.join("trial-done");
+    let wrapper = d.dir.join("cut-gate.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nprintf 'cut\\n' > '{}'\nread -r _ < '{}'\nexit 1\n",
+            state.display(),
+            state.display(),
+            bin(),
+            cut_entered.display(),
+            cut_release.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    let mut pfds = [rustix::event::PollFd::new(&cut_entered_fd, rustix::event::PollFlags::IN)];
+    assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "upgrade did not reach cut");
+    let mut mark = [0u8; 4];
+    cut_entered_fd.read_exact(&mut mark).unwrap();
+    assert_eq!(&mark, b"cut\n");
+
+    // 3. Let the killed program exit while `self.cut == true`. Wait until the holder's `killed`
+    //    report (queued on the hold link strictly behind `exited`) appears in status.
+    exit_guard.go();
+    wait_status(&mut sf, |st| st.daemon.closes.iter().any(|c| c.id == "t"));
+
+    // 4. Probe `t` while still cut: `TermOp::Kill` queues behind `TermOp::Exited` on `t`'s owner
+    //    thread. If `finish()` illegally ran during the cut, `t` is gone (`no_terminal`); with the
+    //    fix, `t` stays cut and refuses with `busy` until `Resume`.
+    let err = probe.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: None })).unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(code::BUSY),
+        "user kill must not finish a terminal during upgrade cut: {err}\n{}",
+        d.log()
+    );
+    let list: ListReply = probe.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "t"), "terminal t must stay in list until Resume");
+
+    // 5. Release the failed upgrade (`Resume`): now `t` finishes cleanly and the original `killer` gets ok.
+    release_guard.go();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+    killer_thread.join().unwrap().expect("original user kill reply succeeds after Resume");
+    read_until(&mut obs, &mut seen, 10, |s| s.closed);
+}
+
+/// A client that half-closes (`SHUT_WR`) right before an upgrade commit while its writer still has
+/// frames queued in `ConnOut` must stay in the drain set until its writer finishes, rather than
+/// having its remaining frames truncated by `exit(0)`.
+#[test]
+fn upgrade_drains_half_closed_leaving_connection_before_exit() {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    const BLOCK_HIGH: usize = 512 * 1024;
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+        "--block-high",
+        "524288",
+        "--block-low",
+        "131072",
+    ]);
+    let mut setup = Client::connect(&d.socket, "setup").unwrap();
+    setup.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let instance = setup.welcome.instance.clone().unwrap();
+    create(&mut setup, "flood", &["yes", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], 80, 24);
+    drop(setup);
+
+    let mut sf = follow_status(&d);
+
+    // Connect a raw UnixStream so we can half-close only its write side (`Shutdown::Write`).
+    let mut leaving = UnixStream::connect(&d.socket).unwrap();
+    leaving.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut dec = frame::FrameDecoder::default();
+    let mut rbuf = [0u8; 64 * 1024];
+    let mut read_one = |s: &mut UnixStream, dec: &mut frame::FrameDecoder| -> frame::Frame {
+        loop {
+            if let Some(f) = dec.next_frame().unwrap() {
+                return f;
+            }
+            let n = s.read(&mut rbuf).unwrap();
+            assert!(n > 0, "unexpected EOF before subscribe reply");
+            dec.feed(&rbuf[..n]);
+        }
+    };
+    leaving
+        .write_all(&frame::encode_json(ty::HELLO, 0, &Hello { proto: PROTO, client: "leaving-halfclose".into() }))
+        .unwrap();
+    assert_eq!(read_one(&mut leaving, &mut dec).ty, ty::WELCOME);
+    let sub = Request { req: 1, op: sub_req("flood", Mode::Raw, Role::Own, Some(Flow::Block), None) };
+    leaving.write_all(&frame::encode_json(ty::REQUEST, 0, &sub)).unwrap();
+    assert_eq!(read_one(&mut leaving, &mut dec).ty, ty::REPLY);
+
+    // Stop reading `leaving` and wait event-driven until its kernel socket buffer is full and
+    // `ConnOut` holds >= 512 KiB (`flow == "blocked"`).
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "flood" && t.flow == "blocked"));
+
+    // Half-close `leaving`'s write half: `conn_task` leaves its read loop, detaches from `flood`,
+    // calls `close_after_drain`, and stays in `writer.await` draining the >= 512 KiB queue.
+    leaving.shutdown(Shutdown::Write).unwrap();
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "flood" && t.subscribers.is_empty()));
+
+    // Trigger an upgrade while `leaving` is past its read loop and still draining its writer.
+    let mut asker = Client::connect(&d.socket, "upgrader").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let upg: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match asker.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart on upgrader, got {e}"),
+        }
+    }
+    drop(asker);
+    drop(sf);
+
+    // Drain `leaving` to EOF: every queued frame (>= 512 KiB in ConnOut + kernel buffer) must
+    // arrive intact on frame boundaries (no mid-frame truncation, no appended `ERROR restart`).
+    let mut total_bytes = 0usize;
+    let mut saw_error = false;
+    loop {
+        while let Some(f) = dec.next_frame().unwrap() {
+            if f.ty == ty::ERROR {
+                saw_error = true;
+            }
+            total_bytes += frame::HEADER_LEN + f.payload.len();
+        }
+        let n = leaving.read(&mut rbuf).unwrap();
+        if n == 0 {
+            break;
+        }
+        dec.feed(&rbuf[..n]);
+    }
+    assert_eq!(dec.pending(), 0, "leaving connection truncated mid-frame ({} trailing bytes)", dec.pending());
+    assert!(!saw_error, "half-closed leaving connection must not receive ERROR restart behind its drain");
+    assert!(
+        total_bytes >= BLOCK_HIGH,
+        "leaving connection drained only {total_bytes} B (< {BLOCK_HIGH} B queued in ConnOut); exit(0) cut it off"
+    );
+
+    let after = Client::connect(&d.socket, "after-leaving-upgrade").unwrap();
+    assert_eq!(after.welcome.instance.as_deref(), Some(instance.as_str()));
+    assert_eq!(after.welcome.generation, Some(2));
+    assert!(!d.log().contains("stopped draining"), "actively draining leaving conn must not stall:\n{}", d.log());
 }

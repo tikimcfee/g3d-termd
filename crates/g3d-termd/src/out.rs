@@ -310,7 +310,7 @@ impl ConnOut {
         struct FlushGuard<'a>(&'a watch::Sender<bool>);
         impl Drop for FlushGuard<'_> {
             fn drop(&mut self) {
-                let _ = self.0.send(true);
+                let _ = self.0.send_replace(true);
             }
         }
         let _guard = FlushGuard(&self.flushed);
@@ -388,7 +388,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingWriter<
             && n > 0
         {
             self.written = self.written.saturating_add(n as u64);
-            let _ = self.progress.send(self.written);
+            let _ = self.progress.send_replace(self.written);
         }
         res
     }

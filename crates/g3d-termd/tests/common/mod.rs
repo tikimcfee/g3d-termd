@@ -257,6 +257,7 @@ pub fn subscribe(c: &mut Client, id: &str, role: Role, flow: Option<Flow>) -> Su
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
     }))
     .unwrap()
 }
@@ -304,7 +305,7 @@ impl Seen {
                 let ev: Event = serde_json::from_slice(&f.payload).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 self.trace.push(v["ev"].as_str().unwrap_or("?").to_owned());
-                if ev == Event::Closed {
+                if matches!(ev, Event::Closed { .. }) {
                     self.closed = true;
                 }
                 self.events.push(ev);
@@ -374,6 +375,7 @@ pub fn sub_req(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Optio
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
     })
 }
 

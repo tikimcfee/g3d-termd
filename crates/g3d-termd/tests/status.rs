@@ -679,6 +679,7 @@ fn status_reflects_subs_writer_and_paste_before_reply() {
             transient: None,
             lease: None,
             viewport: Some(Size { cols: 100, rows: 30 }),
+            state_events: None,
         }))
         .unwrap();
     gate.wait_entered(5);
@@ -1443,6 +1444,7 @@ fn cut_with_transient_lease_and_open_paste_sends_busy_and_sync_before_upgrade_ev
             transient: Some(true),
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap();
     let mut seen_w = Seen::default();

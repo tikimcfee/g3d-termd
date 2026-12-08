@@ -6,14 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 9];
+pub const PROTO: [u32; 2] = [1, 10];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
-/// (1.7), `terminals_follow` (1.8), and `take_if_vacant`, `release`, `transient_take`,
-/// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9).
-pub const DAEMON_FEATURES: [&str; 22] = [
+/// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
+/// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9), and
+/// `state_table` (1.10).
+pub const DAEMON_FEATURES: [&str; 23] = [
     "raw",
     "view",
     "capture",
@@ -36,6 +37,7 @@ pub const DAEMON_FEATURES: [&str; 22] = [
     "owner_meta",
     "writer_meta",
     "mouse_grab",
+    "state_table",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -996,6 +998,10 @@ pub struct Subscribe {
     /// (1.9, feature `viewport`) Initial advisory viewport hint (never resizes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Size>,
+    /// (1.10, feature `state_table`) Opt into atomic `EVENT state` snapshots on this handle
+    /// (replaces `owner`, `role`, `size`, `writer`, `modes`, `title` and `pwd` events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_events: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1441,10 +1447,60 @@ pub struct Modes {
     pub focus: bool,
 }
 
+/// (1.10, feature `state_table`) Per-subscriber slice of [`StateEvent`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateYou {
+    pub conn: u64,
+    pub role: Role,
+    pub transient: bool,
+    /// Present only when this subscriber holds the active transient lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Size>,
+    pub suspended: bool,
+}
+
+/// (1.10, feature `state_table`) Closed set of notable transition reasons on [`Event::State`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateReason {
+    Upgrade,
+    Take,
+    Release,
+    Recall,
+    Exit,
+    #[serde(other)]
+    Unknown,
+}
+
+/// (1.10, feature `state_table`) Authoritative per-terminal state snapshot (`EVENT state`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateEvent {
+    pub ver: u64,
+    pub generation: u64,
+    pub created_at: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub modes: Modes,
+    pub title: String,
+    pub pwd: String,
+    #[serde(default)]
+    pub owner: Option<OwnerInfo>,
+    #[serde(default)]
+    pub last_writer: Option<WriterInfo>,
+    pub you: StateYou,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<StateReason>,
+}
+
 /// An `EVENT` payload. Unknown events decode as `Unknown` and are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
+    /// (1.10, feature `state_table`) Authoritative per-terminal state snapshot for handles that
+    /// opted in with `subscribe { state_events: true }`.
+    State(Box<StateEvent>),
     Size {
         cols: u16,
         rows: u16,
@@ -1495,8 +1551,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal: Option<String>,
         seq: u64,
+        /// (1.10, feature `state_table`) Final `state_ver` for `state_events: true` handles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ver: Option<u64>,
     },
-    Closed,
+    Closed {
+        /// (1.10, feature `state_table`) Final `state_ver` for `state_events: true` handles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ver: Option<u64>,
+    },
     Error {
         code: String,
         message: String,

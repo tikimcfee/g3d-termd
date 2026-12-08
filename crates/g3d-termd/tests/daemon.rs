@@ -42,7 +42,6 @@ fn handshake_refuses_another_major() {
     let c = d.client();
     assert_eq!(c.welcome.proto, PROTO);
     assert_eq!(c.welcome.features, DAEMON_FEATURES);
-    assert_eq!(c.welcome.proto, [1, 9]);
     // 1.1: the namespace's identity, the brain's generation, the holder.
     assert_eq!(c.welcome.instance.as_ref().map(String::len), Some(16));
     assert_eq!(c.welcome.generation, Some(1));
@@ -128,9 +127,10 @@ fn a_program_that_exits_leaves_exit_then_closed() {
     read_until(&mut c, &mut seen, 10, |s| s.closed);
     assert!(contains(&seen.output, b"bye"));
     let n = seen.events.len();
-    assert_eq!(seen.events[n - 1], Event::Closed);
+    assert_eq!(seen.events[n - 1], Event::Closed { ver: None });
     match &seen.events[n - 2] {
-        Event::Exit { code, signal, seq } => {
+        Event::Exit { code, signal, seq, ver } => {
+            assert_eq!(*ver, None);
             assert_eq!((*code, signal.as_deref()), (Some(3), None));
             assert_eq!(*seq, seen.next_seq.unwrap());
         }
@@ -392,6 +392,7 @@ fn resize_event_seq_is_exact() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -443,6 +444,7 @@ fn take_moves_ownership_and_demotes_the_old_owner() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap();
     assert_eq!((sa.cols, sa.rows), (90, 20));
@@ -604,6 +606,7 @@ fn history_rows_land_in_the_viewers_scrollback() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -695,6 +698,7 @@ fn blocking_owner_sees_every_byte_of_a_flood() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap();
     let mut seen = Seen::default();
@@ -868,6 +872,7 @@ fn flood_in_several_terminals_stays_bounded() {
                 transient: None,
                 lease: None,
                 viewport: None,
+                state_events: None,
             }))
             .unwrap();
         let mut seen = Seen::default();
@@ -2494,6 +2499,7 @@ fn sub_1_9(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Option<(u
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
     }
 }
 
@@ -3584,7 +3590,7 @@ fn protocol_1_8_client_compatibility() {
     let wf = next_frame(&mut sock);
     assert_eq!(wf.ty, ty::WELCOME);
     let w: Welcome = serde_json::from_slice(&wf.payload).unwrap();
-    assert_eq!(w.proto, [1, 9]);
+    assert_eq!(w.proto, PROTO);
 
     // 1.8 `subscribe` as attach: reply has no 1.9-only fields (`transient`, `generation`, `lease`).
     sock.write_all(&frame::encode(
@@ -4903,7 +4909,7 @@ fn event_writer_edges_exclusions_and_clears() {
     read_until(&mut obs, &mut t_seen, 5, |s| s.closed);
     let w_pos = t_seen.events.iter().position(|e| *e == Event::Writer { writer: None }).expect("writer null on close");
     let e_pos = t_seen.events.iter().position(|e| matches!(e, Event::Exit { .. })).unwrap();
-    let c_pos = t_seen.events.iter().position(|e| *e == Event::Closed).unwrap();
+    let c_pos = t_seen.events.iter().position(|e| *e == Event::Closed { ver: None }).unwrap();
     assert!(w_pos < e_pos && e_pos < c_pos, "Writer(None) < Exit < Closed: {:?}", t_seen.events);
 }
 
@@ -6591,7 +6597,7 @@ fn protocol_1_9_old_shape_decoding_and_1_8_client_compat() {
     let wf = next(&mut s);
     assert_eq!(wf.ty, ty::WELCOME);
     let ow: OldWelcome = serde_json::from_slice(&wf.payload).unwrap();
-    assert_eq!(ow.proto, [1, 9]);
+    assert_eq!(ow.proto, PROTO);
     assert!(ow.max_frame > 0);
     // Live WELCOME actually carries `conn`.
     let nw: Welcome = serde_json::from_slice(&wf.payload).unwrap();

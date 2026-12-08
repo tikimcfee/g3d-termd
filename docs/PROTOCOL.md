@@ -1,4 +1,4 @@
-# The termd wire, version 1.9
+# The termd wire, version 1.10
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -33,8 +33,10 @@ code `no_lease`, feature `lease_recall`), releasing ownership in place
 input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live owner metadata and
 `owner` events (`owner_meta`), per-connection `WELCOME.conn`, per-terminal monotonic `owner_seq`
 (and cut `reason: "upgrade"` on `EVENT owner`), edge-triggered `writer` events and `last_writer`
-(`writer_meta`), and timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). The
-daemon speaks all of 1.9 and announces `proto` `[1, 9]`.
+(`writer_meta`), and timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). What
+is marked **(1.10)** is new in 1.10: atomic per-terminal `EVENT state` snapshots ordered by a
+non-dense monotonic `state_ver` (`subscribe.state_events`, feature `state_table`, with final `ver`
+on `exit` and `closed`). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
 
 ## At a glance
 
@@ -202,10 +204,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 9], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 10], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -224,7 +226,7 @@ The daemon replies `WELCOME`:
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
   `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
-  `mouse_grab` (1.9), `cells` (packed cells, reserved).
+  `mouse_grab` (1.9), `state_table` (1.10), `cells` (packed cells, reserved).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -464,6 +466,7 @@ says what each step reached.
 | `transient` | `false` | (1.9, feature `transient_take`) with `role: "own"`: take a timerless transient lease instead of durable ownership (see [`take`](#take)) |
 | `lease` | none | (1.9, feature `transient_take`) with `role: "own"` and `transient: true`: a recall token returned by an earlier transient lease in the same `WELCOME.generation` |
 | `viewport` | none | (1.9, feature `viewport`) initial advisory viewer size `{"cols": C, "rows": R}` (1 to 4096 each), shown in `status`; never resizes the PTY |
+| `state_events` | `false` | (1.10, feature `state_table`) opt into atomic `EVENT state` snapshots on this handle; replaces `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events |
 
 Roles:
 
@@ -488,11 +491,13 @@ Reply, then frames, in this order:
    terminal's per-brain monotonic ownership sequence, starting at 1, incremented before the reply
    when `role` is `"own"` and unchanged for `"attach"`/`"watch"`), and when `role` is `"own"`,
    `transient`, `generation`, and (when `transient` is `true`) `lease`.
-2. With `mode: "raw"`, one `REPAINT` at that `seq`.
-3. The terminal's state as events, so a client learns it without waiting for a change:
-   `modes`, then `title` if the program set one, then `pwd` if it reported one, then (1.9) `owner`
-   and `writer` (`null` when vacant / none).
-4. `OUTPUT` from that `seq` on, and events as they happen.
+2. (1.10) With `state_events: true`: one `EVENT state` at the terminal's current `ver` (strictly
+   ahead of `REPAINT`), then with `mode: "raw"` one `REPAINT` at that `seq` (and none of the seven
+   legacy per-field events). Otherwise (1.9 and earlier): with `mode: "raw"`, one `REPAINT` at that
+   `seq`, followed by the terminal's state as legacy events (`modes`, then `title` if the program
+   set one, then `pwd` if it reported one, then (1.9) `owner` and `writer` (`null` when vacant /
+   none)).
+3. `OUTPUT` from that `seq` on, and events as they happen.
 
 One connection holds at most one subscription per terminal. To switch modes,
 `unsubscribe` and subscribe again. To become the owner, use `take`.
@@ -1114,7 +1119,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 9],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 10],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1399,6 +1404,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 
 | `ev` | fields | when |
 |---|---|---|
+| `state` | `ver`, `generation`, `created_at`, `cols`, `rows`, `modes`, `title`, `pwd`, `owner` (`OwnerInfo` or `null`), `last_writer` (`WriterInfo` or `null`), `you` (`{"conn", "role", "transient", "lease"?, "viewport"?, "suspended"}`), optional `reason` | (1.10, feature `state_table`) atomic per-terminal state snapshot for handles that subscribed with `state_events: true`, replacing `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on that handle (`bell`, `lagged`, `exit`, `closed`, and `error` still flow). `ver` starts at 1 per terminal per brain (resets on brain restart/upgrade) and increments strictly monotonically on every state mutation; pair with `(WELCOME.instance, generation)` and apply iff `(generation, ver) > seen_ver`. Terminal-wide changes (`cols`/`rows`, `owner`, `last_writer`, `modes`, `title`, `pwd`, `exit`) emit to every opted-in subscriber; per-subscriber `you`-only changes (`viewport`, and `suspended` when supported) also increment `ver` but emit only to the affected subscriber, so `ver` is non-dense for any given subscriber. `you.lease` is present only on the active transient lessee's own event. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the new state (including on `subscribe`, `resize`, and lag resync). `reason` is a closed enum when present: `"upgrade"`, `"take"`, `"release"`, `"recall"`, or `"exit"` (unknown future values must be ignored by clients) |
 | `size` | `cols`, `rows`, `seq` | the owner resized; bytes from `seq` on are at the new size |
 | `title` | `title` | the program set its title (OSC 0 or 2); also sent when you subscribe |
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (1000, 1002 or 1003) |
@@ -1408,8 +1414,8 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `owner` | `owner` (`{"conn", "client", "transient"}` or `null`), `owner_seq`, optional `reason` | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync (without incrementing `owner_seq`). `owner_seq` is per terminal instance, starting at 1 per brain, and increments once per observable ownership transition before the reply or event reporting it (unchanged on no-op self re-take and `resize`). Because both `WELCOME.conn` and `owner_seq` restart in a new brain, and a terminal `id` that exits and is recreated with `create` starts again at 1 in the same `WELCOME.generation`, clients compare `(WELCOME.generation, owner_seq)` only within one subscription of one terminal and reset it on `closed` or `exit`, or on a new `subscribe`. Lossy streams (such as `watch`) can drop `owner` events while lagging and then receive the current state on resync, so `owner_seq` may skip values or repeat the latest one; clients treat an equal `owner_seq` as idempotent and never require contiguity. `reason` is `"upgrade"` only when a transient lease ends at an upgrade cut, and omitted otherwise |
 | `writer` | `writer` (`{"conn", "client"}` or `null`) | (1.9, feature `writer_meta`) edge-triggered last interactive writer: sent when a different connection writes (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; not focus-only `\x1b[I`/`\x1b[O`, wheel, or daemon query replies), and as `null` when that writer unsubscribes, disconnects or the terminal closes (before `exit`/`closed`); no decay timer and no rate limit; also sent as current state (`WriterInfo` or `null`) on subscribe and after a lag resync |
 | `lagged` | `dropped` (bytes), `seq` | you fell behind and were resynced (see [Flow control](#flow-control)) |
-| `exit` | `code` or `signal`, `seq` | the program exited; `seq` is the end of its output. `code` is its exit status; `signal`, the name of the signal that ended it, without `SIG` (`"HUP"`). Only the one that applies is present; the other is absent, not `null`. Both are absent if termd couldn't learn the status |
-| `closed` | | the terminal is gone; the handle is dead. Always last |
+| `exit` | `code` or `signal`, `seq`, optional `ver` | the program exited; `seq` is the end of its output. `code` is its exit status; `signal`, the name of the signal that ended it, without `SIG` (`"HUP"`). Only the one that applies is present; the other is absent, not `null`. Both are absent if termd couldn't learn the status. (1.10) Carries the terminal's final `ver` for `state_events: true` handles (omitted otherwise) |
+| `closed` | optional `ver` | the terminal is gone; the handle is dead. Always last. (1.10) Carries the terminal's final `ver` for `state_events: true` handles (omitted otherwise) |
 | `error` | `code`, `message` | something with no reply went wrong: an `INPUT` refused (`not_subscribed`, `read_only`, `no_terminal`, or `input_full` when the program's input buffer is full), or the terminal failed inside termd (`panic`; `exit` and `closed` follow) |
 | `status` | the status document | (1.1) on stream 0, to a connection that asked with `status_follow` |
 | `upgrade_failed` | `message` | (1.1) on stream 0, to the connection that asked for an `upgrade` that did not happen |
@@ -1440,6 +1446,14 @@ subscribe).
 {"ev": "writer", "writer": {"conn": 12, "client": "example-client/1.0"}}
 {"ev": "writer", "writer": null}
 {"ev": "role", "role": "attach", "reason": "upgrade"}
+```
+
+(1.10) `state`, `exit` (with `ver`), and `closed` (with `ver`) event payloads for a `state_events: true` handle (one per line):
+
+```json
+{"ev": "state", "ver": 4, "generation": 2, "created_at": 1794480000123, "cols": 120, "rows": 40, "modes": {"alt": false, "mouse": false, "mouse_sgr": false, "bracketed_paste": true, "app_cursor": false, "focus": false}, "title": "vim", "pwd": "/srv/src", "owner": {"conn": 12, "client": "example-client/1.0", "transient": true}, "last_writer": {"conn": 12, "client": "example-client/1.0"}, "you": {"conn": 12, "role": "own", "transient": true, "lease": "0123456789abcdef0123456789abcdef", "viewport": {"cols": 120, "rows": 40}, "suspended": false}, "reason": "take"}
+{"ev": "exit", "code": 0, "seq": 18211, "ver": 5}
+{"ev": "closed", "ver": 5}
 ```
 
 Clients must ignore events they don't know.
@@ -1474,17 +1488,22 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
 
 - **`flow: "lossy"`** (the default for `watch` and `attach`): when a frame would take a
   subscriber's queue past 4 MiB, the subscriber **lags**. termd drops its queued `OUTPUT`,
-  `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer` and `bell` frames (never `role`,
-  `lagged`, `exit`, `closed` or `error`) and queues nothing more for it until it has read everything
-  still on its way. Then it **resyncs**, in this order:
+  `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
+  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) final `exit`-reason
+  `state`) and queues nothing more for it until it has read everything still on its way. Then it
+  **resyncs**, in this order:
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
      `OUTPUT` you got (0 for `mode: "none"` and for a subscriber scrolled back with `view`,
      which get no output);
-  2. with `mode: "raw"`, a `REPAINT` at that `seq` (a view repaint if you are scrolled
-     back); with `mode: "none"`, a `size` event;
-  3. the state events, as at subscribe: `modes`, then `title` and `pwd` when set, then (1.9) `owner`
-     and `writer`.
+  2. (1.10) for `state_events: true` handles: one `EVENT state` at the current `ver` (no `ver`
+     increment), strictly ahead of (with `mode: "raw"`) a `REPAINT` at that `seq` (a view repaint
+     if you are scrolled back). Because resync restates the full snapshot at the current `ver`,
+     dropping intermediate routine `EVENT state` frames during lag loses no state.
+  3. for legacy (`state_events: false`) handles: with `mode: "raw"`, a `REPAINT` at that `seq` (a
+     view repaint if you are scrolled back); with `mode: "none"`, a `size` event; then the state
+     events, as at subscribe: `modes`, then `title` and `pwd` when set, then (1.9) `owner` and
+     `writer`.
 
   Your screen and state are right again; only the dropped bytes' scrollback is missing
   from your emulator. Each lag ends in exactly one `lagged`. A subscriber that keeps
@@ -1780,6 +1799,16 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.10**: atomic per-terminal `EVENT state` snapshots opted into per handle with
+  `subscribe.state_events` (feature `state_table`), ordered by a non-dense per-terminal monotonic
+  `state_ver` (starting at 1 per brain, paired with `(WELCOME.instance, generation)`). Replaces
+  `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on opted-in handles while keeping
+  `bell`, `lagged`, `exit` (with final `ver`), `closed` (with final `ver`), and `error`. Terminal-wide
+  mutations emit to all opted-in subscribers; `you`-only mutations (`viewport`) bump `ver` and emit
+  only to the affected subscriber. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the
+  new state (including `subscribe`, `resize`, and lag resync). Closed `reason` enum (`upgrade`,
+  `take`, `release`, `recall`, `exit`). Additive: 1.9 and earlier clients never set `state_events`
+  and receive the exact 1.9 event stream and `owner_seq` unchanged.
 - **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked
   before resizing, refusing with `owned` and `error.owner`, feature `take_if_vacant`); timerless
   transient leases (`transient` and `lease` on `subscribe` as `own` and `take`, returning `cols`,

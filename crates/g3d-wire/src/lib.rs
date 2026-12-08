@@ -178,6 +178,7 @@ mod tests {
                 transient: Some(true),
                 lease: Some("deadbeef".into()),
                 viewport: Some(Size { cols: 80, rows: 24 }),
+                state_events: Some(true),
             }),
             Op::Unsubscribe(HandleOnly { handle: 3 }),
             Op::Take(Take { handle: 3, ..Default::default() }),
@@ -320,6 +321,48 @@ mod tests {
     #[test]
     fn every_event_round_trips() {
         let evs = vec![
+            Event::State(Box::new(StateEvent {
+                ver: 4,
+                generation: 2,
+                created_at: 1_794_480_000_123,
+                cols: 120,
+                rows: 40,
+                modes: Modes { bracketed_paste: true, ..Default::default() },
+                title: "vim".into(),
+                pwd: "/srv/src".into(),
+                owner: Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: true }),
+                last_writer: Some(WriterInfo { conn: 12, client: "example-client/1.0".into() }),
+                you: StateYou {
+                    conn: 12,
+                    role: Role::Own,
+                    transient: true,
+                    lease: Some("0123456789abcdef".into()),
+                    viewport: Some(Size { cols: 120, rows: 40 }),
+                    suspended: false,
+                },
+                reason: Some(StateReason::Take),
+            })),
+            Event::State(Box::new(StateEvent {
+                ver: 5,
+                generation: 2,
+                created_at: 1_794_480_000_123,
+                cols: 80,
+                rows: 24,
+                modes: Modes::default(),
+                title: String::new(),
+                pwd: String::new(),
+                owner: None,
+                last_writer: None,
+                you: StateYou {
+                    conn: 13,
+                    role: Role::Watch,
+                    transient: false,
+                    lease: None,
+                    viewport: None,
+                    suspended: true,
+                },
+                reason: None,
+            })),
             Event::Size { cols: 1, rows: 2, seq: 3 },
             Event::Title { title: "t".into() },
             Event::Modes(Modes { alt: true, mouse: true, ..Default::default() }),
@@ -338,9 +381,10 @@ mod tests {
             Event::Writer { writer: Some(WriterInfo { conn: 12, client: "example-client/1.0".into() }) },
             Event::Writer { writer: None },
             Event::Lagged { dropped: 9, seq: 10 },
-            Event::Exit { code: Some(0), signal: None, seq: 11 },
-            Event::Exit { code: None, signal: Some("HUP".into()), seq: 11 },
-            Event::Closed,
+            Event::Exit { code: Some(0), signal: None, seq: 11, ver: None },
+            Event::Exit { code: None, signal: Some("HUP".into()), seq: 11, ver: Some(5) },
+            Event::Closed { ver: None },
+            Event::Closed { ver: Some(5) },
             Event::Error { code: code::READ_ONLY.into(), message: "m".into() },
             Event::Terminal(TerminalChange::Exited {
                 id: "t".into(),
@@ -445,7 +489,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 9]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 10]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -565,6 +609,47 @@ mod tests {
             serde_json::to_string(&Event::Role { role: Role::Attach, reason: Some("upgrade".into()) }).unwrap(),
             r#"{"ev":"role","role":"attach","reason":"upgrade"}"#
         );
+    }
+
+    /// (1.10) PROTOCOL.md's `EVENT state`, `exit` (with `ver`), and `closed` (with `ver`) examples
+    /// round-trip through the wire types field for field, unknown `StateReason` values decode as
+    /// `Unknown`, and 1.9 `exit`/`closed` payloads without `ver` decode cleanly.
+    #[test]
+    fn protocol_md_1_10_examples_are_wire_types() {
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let block = |head: &str| {
+            let start = spec.find(&format!("```json\n{head}")).unwrap_or_else(|| panic!("no example {head}")) + 8;
+            &spec[start..start + spec[start..].find("\n```").unwrap()]
+        };
+
+        let ev_lines: Vec<&str> = block(r#"{"ev": "state", "ver": 4"#).lines().collect();
+        assert_eq!(ev_lines.len(), 3, "{ev_lines:?}");
+        for l in &ev_lines {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let ev: Event = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
+        }
+
+        // All closed StateReason variants and future unknown values decode cleanly.
+        for (wire, want) in [
+            ("upgrade", StateReason::Upgrade),
+            ("take", StateReason::Take),
+            ("release", StateReason::Release),
+            ("recall", StateReason::Recall),
+            ("exit", StateReason::Exit),
+            ("from_the_future", StateReason::Unknown),
+        ] {
+            let r: StateReason = serde_json::from_str(&format!(r#""{wire}""#)).unwrap();
+            assert_eq!(r, want, "{wire}");
+        }
+
+        // 1.9 exit/closed without `ver` decode with `ver: None` and serialize without `"ver"`.
+        let old_exit: Event = serde_json::from_str(r#"{"ev":"exit","code":0,"seq":11}"#).unwrap();
+        assert_eq!(old_exit, Event::Exit { code: Some(0), signal: None, seq: 11, ver: None });
+        assert_eq!(serde_json::to_string(&old_exit).unwrap(), r#"{"ev":"exit","code":0,"seq":11}"#);
+        let old_closed: Event = serde_json::from_str(r#"{"ev":"closed"}"#).unwrap();
+        assert_eq!(old_closed, Event::Closed { ver: None });
+        assert_eq!(serde_json::to_string(&old_closed).unwrap(), r#"{"ev":"closed"}"#);
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

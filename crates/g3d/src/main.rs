@@ -503,6 +503,7 @@ fn writer(target: &Target, id: &str, feature: Option<&str>) -> (Client, u32) {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
         }))
         .unwrap_or_else(|e| die(e));
     (c, sub.handle)
@@ -827,6 +828,7 @@ fn subscribe(
         transient: transient.then_some(true),
         lease,
         viewport: None,
+        state_events: None,
     }))
 }
 
@@ -1259,7 +1261,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     }
                 }
                 ty::EVENT => match serde_json::from_slice::<Event>(&f.payload) {
-                    Ok(Event::Closed) => {
+                    Ok(Event::Closed { .. }) => {
                         leave(&format!("[{name} exited]"), 0);
                     }
                     Ok(Event::Role { role: Role::Attach, reason }) if reason.as_deref() == Some("upgrade") => {

@@ -688,6 +688,9 @@ struct Sub {
     /// (1.9, feature `mouse_grab`) Per-connection mouse encoder (keeps this connection's own
     /// `last_cell` deduplication state so two pointers don't clobber each other).
     mouse: Option<Mouse>,
+    /// (1.10, feature `state_table`) Opted into atomic `EVENT state` snapshots (replaces legacy
+    /// `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events).
+    state_events: bool,
 }
 
 /// (1.9, feature `mouse_grab`) Timerless pointer drag grab: tracks the connection holding one or
@@ -798,6 +801,12 @@ struct Owner {
     /// (1.9) Per-terminal monotonic ownership sequence, starting at 1 per brain and incremented
     /// once on every observable ownership transition before the reply or `EVENT owner` reporting it.
     owner_seq: u64,
+    /// Terminal identity timestamp (`Meta.created_at`).
+    created_at: u64,
+    /// (1.10, feature `state_table`) Per-terminal monotonic state version starting at 1 per brain,
+    /// incremented once per state transition (non-dense for any given subscriber because `you`-only
+    /// changes emit only to the affected subscriber).
+    state_ver: u64,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1168,6 +1177,8 @@ impl Owner {
             cut_released: Vec::new(),
             mouse_reset: mouse::MouseResetScanner::new(),
             owner_seq: 1,
+            created_at: meta.created_at,
+            state_ver: 1,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
@@ -1637,6 +1648,9 @@ impl Owner {
         self.last_output = Instant::now();
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
         self.compress_pending = true;
+        // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
+        // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
+        let legacy = self.apply_effects();
         for i in 0..self.subs.len() {
             let s = &self.subs[i];
             if s.mode != Mode::Raw || s.view.is_some() {
@@ -1646,7 +1660,7 @@ impl Owner {
             self.send(i, false, head, Some(chunk.clone()), Some(self.seq));
         }
         self.flush_replies();
-        self.emit_effects();
+        self.emit_legacy_effects(legacy);
     }
 
     fn flush_replies(&mut self) {
@@ -1702,23 +1716,33 @@ impl Owner {
         }
     }
 
-    fn emit_effects(&mut self) {
+    /// Applies emulator effects (`title`, `bell`, `pwd`, `modes`) to `Owner` and `TermRef`,
+    /// bumps `state_ver` and emits `EVENT state` (strictly ahead of `OUTPUT` for 1.10 handles),
+    /// and returns the legacy events (`title`, `bell`, `pwd`, `modes`) to emit after `OUTPUT`.
+    fn apply_effects(&mut self) -> (Option<String>, bool, Option<String>, Option<Modes>) {
+        let mut title_ev = None;
+        let mut state_changed = false;
         if self.fx.title.take() {
             let t = repaint::clean_title(self.term.title().unwrap_or(b""));
             if t != self.title {
                 self.title = t.clone();
-                self.event_all(false, &Event::Title { title: t });
+                title_ev = Some(t);
+                state_changed = true;
             }
         }
         // One `bell` for however many BELs this read held: a bell is a nudge, not a count.
-        if self.fx.bells.replace(0) > 0 {
-            self.event_all(false, &Event::Bell);
-        }
+        let bell = self.fx.bells.replace(0) > 0;
+        let mut pwd_ev = None;
         if self.fx.pwd.take() {
-            self.pwd = String::from_utf8_lossy(self.term.pwd().unwrap_or(b"")).into_owned();
+            let p = String::from_utf8_lossy(self.term.pwd().unwrap_or(b"")).into_owned();
+            if p != self.pwd {
+                state_changed = true;
+            }
+            self.pwd = p;
             self.tref.stats.slow.lock().unwrap().pwd.clone_from(&self.pwd);
-            self.event_all(false, &Event::Pwd { pwd: self.pwd.clone() });
+            pwd_ev = Some(self.pwd.clone());
         }
+        let mut modes_ev = None;
         let m = self.current_modes();
         if m != self.modes {
             if !m.mouse {
@@ -1726,12 +1750,38 @@ impl Owner {
                 self.cut_released.clear();
             }
             self.modes = m;
-            self.event_all(false, &Event::Modes(m));
+            modes_ev = Some(m);
+            state_changed = true;
         }
-        let mut info = self.tref.info.lock().unwrap();
-        info.seq = self.seq;
-        info.alt = self.modes.alt;
-        info.title.clone_from(&self.title);
+        {
+            let mut info = self.tref.info.lock().unwrap();
+            info.seq = self.seq;
+            info.alt = self.modes.alt;
+            info.title.clone_from(&self.title);
+        }
+        if state_changed {
+            self.state_ver += 1;
+            self.emit_state_all(false, None);
+        }
+        (title_ev, bell, pwd_ev, modes_ev)
+    }
+
+    fn emit_legacy_effects(
+        &mut self,
+        (title_ev, bell, pwd_ev, modes_ev): (Option<String>, bool, Option<String>, Option<Modes>),
+    ) {
+        if let Some(title) = title_ev {
+            self.legacy_event_all(false, &Event::Title { title });
+        }
+        if bell {
+            self.event_all(false, &Event::Bell);
+        }
+        if let Some(pwd) = pwd_ev {
+            self.legacy_event_all(false, &Event::Pwd { pwd });
+        }
+        if let Some(m) = modes_ev {
+            self.legacy_event_all(false, &Event::Modes(m));
+        }
     }
 
     /// Queues a frame for subscription `i` under its flow (PROTOCOL.md, "Flow control").
@@ -1792,16 +1842,27 @@ impl Owner {
                 ),
             );
             self.event_to(i, true, &Event::Lagged { dropped, seq: self.seq });
-            if self.subs[i].mode == Mode::Raw {
-                match self.view_top(i) {
-                    Some(top) => self.push_view_repaint(i, top),
-                    None => self.push_live_repaint(i, 0),
+            if self.subs[i].state_events {
+                // (1.10) Restate current `EVENT state` strictly ahead of `REPAINT` (no ver bump).
+                self.emit_state_to(i, false, None);
+                if self.subs[i].mode == Mode::Raw {
+                    match self.view_top(i) {
+                        Some(top) => self.push_view_repaint(i, top),
+                        None => self.push_live_repaint(i, 0),
+                    }
                 }
             } else {
-                let (cols, rows) = self.cols_rows();
-                self.event_to(i, false, &Event::Size { cols, rows, seq: self.seq });
+                if self.subs[i].mode == Mode::Raw {
+                    match self.view_top(i) {
+                        Some(top) => self.push_view_repaint(i, top),
+                        None => self.push_live_repaint(i, 0),
+                    }
+                } else {
+                    let (cols, rows) = self.cols_rows();
+                    self.event_to(i, false, &Event::Size { cols, rows, seq: self.seq });
+                }
+                self.send_state(i);
             }
-            self.send_state(i);
         }
     }
 
@@ -1827,6 +1888,67 @@ impl Owner {
         self.event_to(i, false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: None });
         let writer = self.last_writer.clone();
         self.event_to(i, false, &Event::Writer { writer });
+    }
+
+    fn state_event_for(&self, i: usize, reason: Option<StateReason>) -> Event {
+        let s = &self.subs[i];
+        let (cols, rows) = self.cols_rows();
+        let transient = self.lease.as_ref().is_some_and(|l| l.owner == s.conn);
+        let lease = self.lease.as_ref().filter(|l| l.owner == s.conn).map(|l| l.token.clone());
+        Event::State(Box::new(StateEvent {
+            ver: self.state_ver,
+            generation: self.reg.hold.welcome.generation,
+            created_at: self.created_at,
+            cols,
+            rows,
+            modes: self.modes,
+            title: self.title.clone(),
+            pwd: self.pwd.clone(),
+            owner: self.current_owner(),
+            last_writer: self.last_writer.clone(),
+            you: StateYou { conn: s.conn, role: s.role, transient, lease, viewport: s.viewport, suspended: false },
+            reason,
+        }))
+    }
+
+    fn emit_state_to(&mut self, i: usize, keep: bool, reason: Option<StateReason>) {
+        if !self.subs[i].state_events {
+            return;
+        }
+        let ev = self.state_event_for(i, reason);
+        self.event_to(i, keep, &ev);
+    }
+
+    fn emit_state_range(&mut self, range: std::ops::Range<usize>, keep: bool, reason: Option<StateReason>) {
+        for i in range {
+            if self.subs[i].state_events {
+                self.emit_state_to(i, keep, reason);
+            }
+        }
+    }
+
+    fn emit_state_all(&mut self, keep: bool, reason: Option<StateReason>) {
+        self.emit_state_range(0..self.subs.len(), keep, reason);
+    }
+
+    fn legacy_event_to(&mut self, i: usize, keep: bool, ev: &Event) {
+        if !self.subs[i].state_events {
+            self.event_to(i, keep, ev);
+        }
+    }
+
+    fn legacy_event_range(&mut self, range: std::ops::Range<usize>, keep: bool, ev: &Event) {
+        let mut bytes = None;
+        for i in range {
+            if !self.subs[i].state_events {
+                let b = bytes.get_or_insert_with(|| frame::encode_json(ty::EVENT, self.tref.handle, ev));
+                self.send(i, keep, b.clone(), None, None);
+            }
+        }
+    }
+
+    fn legacy_event_all(&mut self, keep: bool, ev: &Event) {
+        self.legacy_event_range(0..self.subs.len(), keep, ev);
     }
 
     fn event_to(&mut self, i: usize, keep: bool, ev: &Event) {
@@ -1885,21 +2007,34 @@ impl Owner {
         Some(w)
     }
 
+    /// Emits `EVENT writer` (1.9) and `EVENT state` (1.10) after `record_writer` returned a new
+    /// writer.
+    fn emit_writer_changed(&mut self, w: WriterInfo) {
+        self.state_ver += 1;
+        self.legacy_event_all(false, &Event::Writer { writer: Some(w) });
+        self.emit_state_all(false, None);
+    }
+
     /// (1.9, feature `writer_meta`) Records subscription `i` as the most recent interactive writer,
-    /// emitting edge-triggered `EVENT writer` only when the writer's `conn` changes.
+    /// emitting edge-triggered `EVENT writer` (1.9) / `EVENT state` (1.10) only when the writer's
+    /// `conn` changes.
     fn note_writer(&mut self, i: usize) {
         if let Some(w) = self.record_writer(i) {
-            self.event_all(false, &Event::Writer { writer: Some(w) });
+            self.emit_writer_changed(w);
         }
     }
 
-    /// Clears `last_writer` if it belonged to `conn` (on `unsubscribe` or `Detach`) and emits
-    /// `EVENT writer` with `null` to remaining subscribers.
-    fn clear_last_writer_of(&mut self, conn: ConnId) {
+    /// Clears `last_writer` if it belonged to `conn` (on `unsubscribe` or `Detach`), emits
+    /// `EVENT writer` with `null` to legacy subscribers, and returns whether `last_writer` changed
+    /// so the caller can coalesce any `EVENT state` bump with ownership teardown.
+    fn clear_last_writer_of_inner(&mut self, conn: ConnId) -> bool {
         if self.last_writer.as_ref().is_some_and(|w| w.conn == conn) {
             self.last_writer = None;
             self.tref.stats.slow.lock().unwrap().last_writer = None;
-            self.event_all(false, &Event::Writer { writer: None });
+            self.legacy_event_all(false, &Event::Writer { writer: None });
+            true
+        } else {
+            false
         }
     }
 
@@ -1972,7 +2107,7 @@ impl Owner {
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
-        self.event_to(j, true, &Event::Role { role: Role::Own, reason: None });
+        self.legacy_event_to(j, true, &Event::Role { role: Role::Own, reason: None });
     }
 
     /// Timerless immediate restore when a transient lessee leaves via `unsubscribe` or EOF.
@@ -1996,8 +2131,10 @@ impl Owner {
         });
         self.update_counts();
         self.owner_seq += 1;
+        self.state_ver += 1;
         let owner = self.current_owner();
-        self.event_all(false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: None });
+        self.legacy_event_all(false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: None });
+        self.emit_state_all(false, Some(StateReason::Release));
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -2039,8 +2176,13 @@ impl Owner {
         }
         self.update_counts();
         self.owner_seq += 1;
+        self.state_ver += 1;
         let owner = self.current_owner();
-        self.event_all(false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: Some("upgrade".into()) });
+        self.legacy_event_all(
+            false,
+            &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: Some("upgrade".into()) },
+        );
+        self.emit_state_all(false, Some(StateReason::Upgrade));
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -2056,7 +2198,7 @@ impl Owner {
                 s.role = Role::Attach;
                 s.flow = Flow::Lossy;
                 s.shared.paused.store(false, SeqCst);
-                self.event_to(j, true, &Event::Role { role: Role::Attach, reason: reason.map(str::to_owned) });
+                self.legacy_event_to(j, true, &Event::Role { role: Role::Attach, reason: reason.map(str::to_owned) });
             }
         }
     }
@@ -2148,10 +2290,14 @@ impl Owner {
     }
 
     fn announce_size_cleared(&mut self, r: Resized, cleared: &[bool]) {
-        debug_assert_eq!(cleared.len(), self.subs.len());
-        self.event_all(false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
-        for i in 0..self.subs.len() {
-            let had_view = cleared.get(i).copied().unwrap_or(false);
+        self.announce_size_cleared_range(0..self.subs.len(), r, cleared);
+    }
+
+    fn announce_size_cleared_range(&mut self, range: std::ops::Range<usize>, r: Resized, cleared: &[bool]) {
+        debug_assert_eq!(cleared.len(), range.end - range.start);
+        self.legacy_event_range(range.clone(), false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
+        for (offset, i) in range.enumerate() {
+            let had_view = cleared.get(offset).copied().unwrap_or(false);
             if had_view || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
                 self.push_live_repaint(i, 0);
             }
@@ -2284,9 +2430,12 @@ impl Owner {
                         return false;
                     }
                 };
-                // The old owner hears `role`, then existing subscribers hear `owner`, then `size`.
-                // The new subscriber joins after the resize: its reply, repaint and `send_state`
-                // carry the new size and owner.
+                // The old owner hears `role`, then existing subscribers hear `owner`, then `size`
+                // (or, for `state_events: true` handles, one `EVENT state` strictly before any
+                // resize `REPAINT`). The new subscriber joins after the resize: its reply,
+                // initial `EVENT state` / `REPAINT`, and `send_state` carry the new size and owner.
+                let state_events = s.state_events == Some(true);
+                let old_len = self.subs.len();
                 if s.role == Role::Own {
                     if transient {
                         let (token, pre_lease_size, prior_owner) = if is_recall {
@@ -2307,18 +2456,9 @@ impl Owner {
                         self.demote_owners(None, None);
                     }
                     self.owner_seq += 1;
-                    let new_owner = OwnerInfo { conn, client: client.clone(), transient };
-                    // Publish `TermInfo.owner` before queuing `EVENT owner` so a subscriber that
-                    // calls `list` upon receiving the event sees the new owner.
-                    self.tref.info.lock().unwrap().owner = Some(new_owner.clone());
-                    self.event_all(
-                        false,
-                        &Event::Owner { owner: Some(new_owner), owner_seq: Some(self.owner_seq), reason: None },
-                    );
+                    self.state_ver += 1;
                 }
-                if let Some(r) = resized {
-                    self.announce_size(r);
-                }
+                let cleared_views = resized.as_ref().map(|_| self.clear_views());
                 self.subs.push(Sub {
                     conn,
                     client,
@@ -2333,9 +2473,25 @@ impl Owner {
                     sent_end: self.seq,
                     lag: None,
                     mouse: None,
+                    state_events,
                 });
-                let i = self.subs.len() - 1;
+                let i = old_len;
+                // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
+                // calls `list` upon receiving the event sees the new owner.
                 self.update_counts();
+                if s.role == Role::Own {
+                    let new_owner = self.current_owner();
+                    self.legacy_event_range(
+                        0..i,
+                        false,
+                        &Event::Owner { owner: new_owner, owner_seq: Some(self.owner_seq), reason: None },
+                    );
+                    let reason = Some(if is_recall { StateReason::Recall } else { StateReason::Take });
+                    self.emit_state_range(0..i, false, reason);
+                }
+                if let (Some(r), Some(cleared)) = (resized, cleared_views) {
+                    self.announce_size_cleared_range(0..i, r, &cleared);
+                }
                 let (cols, rows) = self.cols_rows();
                 let (reply_transient, reply_gen, reply_lease) = if s.role == Role::Own {
                     match &self.lease {
@@ -2360,10 +2516,17 @@ impl Owner {
                         owner_seq: Some(self.owner_seq),
                     },
                 );
-                if s.mode == Mode::Raw {
-                    self.push_live_repaint(i, s.history_rows.unwrap_or(0));
+                if state_events {
+                    self.emit_state_to(i, false, None);
+                    if s.mode == Mode::Raw {
+                        self.push_live_repaint(i, s.history_rows.unwrap_or(0));
+                    }
+                } else {
+                    if s.mode == Mode::Raw {
+                        self.push_live_repaint(i, s.history_rows.unwrap_or(0));
+                    }
+                    self.send_state(i);
                 }
-                self.send_state(i);
                 true
             }
             TermOp::Unsubscribe => match self.sub_index(conn) {
@@ -2379,17 +2542,22 @@ impl Owner {
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
-                    self.clear_last_writer_of(conn);
+                    let writer_cleared = self.clear_last_writer_of_inner(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
                     } else {
                         self.update_counts();
                         if was_owner {
                             self.owner_seq += 1;
-                            self.event_all(
+                            self.state_ver += 1;
+                            self.legacy_event_all(
                                 false,
                                 &Event::Owner { owner: None, owner_seq: Some(self.owner_seq), reason: None },
                             );
+                            self.emit_state_all(false, Some(StateReason::Release));
+                        } else if writer_cleared {
+                            self.state_ver += 1;
+                            self.emit_state_all(false, None);
                         }
                     }
                     self.reply_ended_paste_own(ended_paste, true);
@@ -2416,17 +2584,22 @@ impl Owner {
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
-                    self.clear_last_writer_of(conn);
+                    let writer_cleared = self.clear_last_writer_of_inner(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
                     } else {
                         self.update_counts();
                         if was_owner {
                             self.owner_seq += 1;
-                            self.event_all(
+                            self.state_ver += 1;
+                            self.legacy_event_all(
                                 false,
                                 &Event::Owner { owner: None, owner_seq: Some(self.owner_seq), reason: None },
                             );
+                            self.emit_state_all(false, Some(StateReason::Release));
+                        } else if writer_cleared {
+                            self.state_ver += 1;
+                            self.emit_state_all(false, None);
                         }
                     }
                     self.reply_ended_paste_own(ended_paste, false);
@@ -2543,8 +2716,12 @@ impl Owner {
                 self.update_counts();
                 let after_owner = self.current_owner();
                 let owner_changed = after_owner != before_owner;
+                let state_changed = owner_changed || resized.is_some();
                 if owner_changed {
                     self.owner_seq += 1;
+                }
+                if state_changed {
+                    self.state_ver += 1;
                 }
                 let (cols, rows) = self.cols_rows();
                 let (reply_transient, reply_lease) = match &self.lease {
@@ -2566,10 +2743,15 @@ impl Owner {
                     },
                 );
                 if owner_changed {
-                    self.event_all(
+                    self.legacy_event_all(
                         false,
                         &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
                     );
+                }
+                if state_changed {
+                    let reason =
+                        owner_changed.then_some(if is_recall { StateReason::Recall } else { StateReason::Take });
+                    self.emit_state_all(false, reason);
                 }
                 if let (Some(r), Some(cleared)) = (resized, cleared_views) {
                     self.announce_size_cleared(r, &cleared);
@@ -2631,6 +2813,7 @@ impl Owner {
                 }
                 self.update_counts();
                 self.owner_seq += 1;
+                self.state_ver += 1;
                 let after_owner = self.current_owner();
                 let cleared_views = resized.as_ref().map(|_| self.clear_views());
                 self.reply_ok_published(
@@ -2638,10 +2821,11 @@ impl Owner {
                     req,
                     &ReleaseReply { role: Role::Attach, cols, rows, owner_seq: Some(self.owner_seq) },
                 );
-                self.event_all(
+                self.legacy_event_all(
                     false,
                     &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
                 );
+                self.emit_state_all(false, Some(StateReason::Release));
                 if let (Some(r), Some(cleared)) = (resized, cleared_views) {
                     self.announce_size_cleared(r, &cleared);
                 }
@@ -2661,8 +2845,14 @@ impl Owner {
                     self.reply_err_published(out, req, code::BAD_REQUEST, "viewport cols and rows must be 1 to 4096");
                     return false;
                 }
-                self.subs[i].viewport = Some(Size { cols, rows });
+                let new_vp = Some(Size { cols, rows });
+                let changed = self.subs[i].viewport != new_vp;
+                self.subs[i].viewport = new_vp;
                 self.reply_ok_published(out, req, &Empty {});
+                if changed {
+                    self.state_ver += 1;
+                    self.emit_state_to(i, false, None);
+                }
                 true
             }
             TermOp::Sync => {
@@ -2729,7 +2919,10 @@ impl Owner {
                         // transient lease's `pre_lease_size` and `prior_owner` stay intact.
                         self.last_lease = None;
                         if let Some(r) = resized {
-                            self.announce_size(r);
+                            self.state_ver += 1;
+                            let cleared = self.clear_views();
+                            self.emit_state_all(false, None);
+                            self.announce_size_cleared(r, &cleared);
                         }
                         self.reply_ok_published(out, req, &Empty {});
                         true
@@ -2864,7 +3057,7 @@ impl Owner {
                         let writer_ev = self.record_writer(i);
                         self.reply_ok_published(out, req, &WrittenReply { written: bytes.len() as u64 });
                         if let Some(w) = writer_ev {
-                            self.event_all(false, &Event::Writer { writer: Some(w) });
+                            self.emit_writer_changed(w);
                         }
                         true
                     }
@@ -3009,7 +3202,7 @@ impl Owner {
                 self.pump_paste();
                 self.publish_input();
                 if let Some(w) = writer_ev {
-                    self.event_all(false, &Event::Writer { writer: Some(w) });
+                    self.emit_writer_changed(w);
                 }
                 true
             }
@@ -3366,7 +3559,7 @@ impl Owner {
         }
         self.reply_ok_published(out, req, &WrittenReply { written: bytes.len() as u64 });
         if let Some(w) = writer_ev {
-            self.event_all(false, &Event::Writer { writer: Some(w) });
+            self.emit_writer_changed(w);
         }
         true
     }
@@ -3665,12 +3858,10 @@ impl Owner {
                 self.event_to(i, true, &Event::Lagged { dropped, seq: self.seq });
             }
         }
-        self.lease = None;
-        self.last_lease = None;
         self.mouse_grab = None;
         if self.last_writer.take().is_some() {
             self.tref.stats.slow.lock().unwrap().last_writer = None;
-            self.event_all(false, &Event::Writer { writer: None });
+            self.legacy_event_all(false, &Event::Writer { writer: None });
         }
         if let Some(p) = self.pasting.take() {
             if let Some(w) = p.waiting {
@@ -3701,8 +3892,15 @@ impl Owner {
             }
         }
         self.reg.feed.exited(&self.tref, code, signal.clone(), self.seq);
-        self.event_all(true, &Event::Exit { code, signal, seq: self.seq });
-        self.event_all(true, &Event::Closed);
+        self.state_ver += 1;
+        self.emit_state_all(true, Some(StateReason::Exit));
+        self.lease = None;
+        self.last_lease = None;
+        for i in 0..self.subs.len() {
+            let ver = self.subs[i].state_events.then_some(self.state_ver);
+            self.event_to(i, true, &Event::Exit { code, signal: signal.clone(), seq: self.seq, ver });
+            self.event_to(i, true, &Event::Closed { ver });
+        }
         self.subs.clear();
         // The holder lets go first: a `create` that reuses the id can come the moment the terminal
         // leaves the registry, and its spawn, behind this on the link, must find the id free (it

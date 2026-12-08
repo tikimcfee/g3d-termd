@@ -5650,7 +5650,7 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     // Wall A owns durably at 120x35.
     let mut wall = Client::connect(&d.socket, "wall-a").unwrap();
     wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let _sw: SubscribeReply = wall.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
+    let sw: SubscribeReply = wall.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
     read_until(&mut obs, &mut obs_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a"))
     });
@@ -5749,6 +5749,26 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     read_until(&mut obs, &mut obs_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
+    let _ = obs.take_backlog();
+
+    // 4b. A transient owner recalling its own active token gets `no_lease` and touches nothing.
+    assert_eq!(
+        b2.request::<TakeReply>(Op::Take(Take {
+            handle: sb2.handle,
+            cols: Some(60),
+            rows: Some(25),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok1.clone()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::NO_LEASE)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (48, 28));
+    assert_eq!(owner_client(&mut obs), Some(("mux-b2".into(), true)));
+    assert_no_events(&mut obs, "transient owner recalling own active token");
 
     // 5. After explicit `release`: `last_lease` is cleared, so `recall: true` with `tok1` refuses
     //    `no_lease` without resizing or emitting events (pre_lease_size 120x35 + wall-a preserved!).
@@ -5759,6 +5779,24 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
     let _ = obs.take_backlog();
+    // 5a. A durable owner sending `recall: true` gets `bad_request` and touches nothing.
+    assert_eq!(
+        wall.request::<TakeReply>(Op::Take(Take {
+            handle: sw.handle,
+            cols: Some(60),
+            rows: Some(25),
+            if_vacant: None,
+            transient: Some(true),
+            lease: Some(tok1.clone()),
+            recall: Some(true),
+        }))
+        .unwrap_err()
+        .code(),
+        Some(code::BAD_REQUEST)
+    );
+    assert_eq!(term_size(&mut obs, "t"), (120, 35));
+    assert_eq!(owner_client(&mut obs), Some(("wall-a".into(), false)));
+    assert_no_events(&mut obs, "durable owner sending recall: true");
     assert_eq!(
         b2.request::<TakeReply>(Op::Take(Take {
             handle: sb2.handle,

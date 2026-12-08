@@ -510,7 +510,7 @@ Makes this connection's `attach` subscription the owner (a `watch` subscription 
 | `if_vacant` | `false` | (1.9, feature `take_if_vacant`) checked **before** resizing: if another connection owns the terminal, refuse with `owned` and `error.owner` (`{"conn", "client", "transient"}`) without touching the PTY size. Passes if this connection already owns the terminal, if ownership is vacant, or if `lease` recalls a matching same-generation `last_lease` when only automatic EOF reinstatement happened since |
 | `transient` | `false` | (1.9, feature `transient_take`) take a timerless transient lease instead of durable ownership. A transient take by the current durable owner is `bad_request` |
 | `lease` | none | (1.9, feature `transient_take`) requires `transient: true`; a recall token from an earlier transient lease in this `WELCOME.generation` |
-| `recall` | `false` | (1.9, feature `lease_recall`) requires `transient: true` and `lease` (`bad_request` otherwise). Re-grant only if `lease` matches the saved same-generation `last_lease` (same rules as ordinary recall, including passing `if_vacant: true` after an automatic EOF reinstatement); otherwise refuse with `no_lease` without resizing, changing ownership, or emitting events |
+| `recall` | `false` | (1.9, feature `lease_recall`) requires `transient: true` and `lease` (`bad_request` otherwise; a durable owner sending `recall: true` also gets `bad_request`). Re-grant only if `lease` matches the saved same-generation `last_lease` (same rules as ordinary recall, including passing `if_vacant: true` after an automatic EOF reinstatement); otherwise — including a transient owner recalling its own active token — refuse with `no_lease`. Every refusal leaves size, ownership, lease state, and events untouched |
 
 Reply:
 
@@ -554,8 +554,10 @@ or a transient lease (`transient: true`), with zero timers:
   `release`, terminal close, or brain `generation` change. Without `recall: true`, a stale or
   non-matching `lease` does not recall (`owned` under `if_vacant: true` if owned; otherwise a fresh
   transient lease). With `recall: true` (feature `lease_recall`), a stale or non-matching `lease`
-  always refuses with `no_lease` and touches nothing (no resize, no owner change, no events), so an
-  automatic reconnect recall never takes afresh after another viewer took or resized the terminal.
+  (including a transient owner recalling its own active token) refuses with `no_lease`, and a
+  durable owner sending `recall: true` refuses with `bad_request`; both touch nothing (no resize,
+  no owner or lease change, no events), so an automatic reconnect recall never takes afresh after
+  another viewer took or resized the terminal.
 - **Brain `upgrade`:** at the upgrade cut (`generation` `G` → `G+1`), termd restores
   `pre_lease_size` before handing the terminal over and drops all lease state.
 

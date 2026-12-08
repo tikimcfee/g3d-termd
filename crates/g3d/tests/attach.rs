@@ -3290,3 +3290,46 @@ fn attach_blocked_stdout_fifo_exits_on_double_sigterm_and_sighup() {
         wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     }
 }
+
+/// Attaching (without `--take`) from a tty smaller than the terminal warns on stderr without
+/// sleeping and queues the same warning so `leave()` reprints it after leaving raw mode (the
+/// initial `REPAINT` may cover the first copy).
+#[test]
+fn attach_small_tty_warns_without_sleeping_and_reprints_after_exit() {
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "creator").unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "big".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+            cols: 120,
+            rows: 35,
+            ..Default::default()
+        }))
+        .unwrap();
+    drop(c);
+
+    let mut a = Outer::spawn_with(&d.socket, &["attach", "big"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    a.expect_poll(b"READY", 5);
+    a.type_(b"\x1c\x1c");
+    assert_eq!(a.wait_exit_event(5).code(), Some(0));
+
+    let out = String::from_utf8_lossy(&a.seen);
+    let warn = "g3d: big is 120x35 and this window is 48x28: lines will wrap wrong.";
+    let detach = "[detached from big]";
+    let reset = "\x1b[H\x1b[2J";
+
+    let first_warn = out.find(warn).unwrap_or_else(|| panic!("initial small-tty warning missing: {out:?}"));
+    let ready_pos = out.find("READY").unwrap_or_else(|| panic!("READY missing: {out:?}"));
+    assert!(first_warn < ready_pos, "initial warning must print before REPAINT: {out:?}");
+
+    let last_reset = out.rfind(reset).unwrap_or_else(|| panic!("leave() RESET missing: {out:?}"));
+    let after_reset = &out[last_reset + reset.len()..];
+    let second_warn = after_reset.find(warn).unwrap_or_else(|| {
+        panic!("leave() must reprint queued small-tty warning after cooked mode restore: {after_reset:?}")
+    });
+    let detach_pos = after_reset.find(detach).unwrap_or_else(|| panic!("detach notice missing: {after_reset:?}"));
+    assert!(second_warn < detach_pos, "reprinted warning must precede detach notice: {after_reset:?}");
+}

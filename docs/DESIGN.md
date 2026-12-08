@@ -2257,7 +2257,9 @@ can't draw (`cells`, not built).
   end synchronized output (`CSI ? 2026 l`), leave the alternate screen, soft-reset, clear, and
   restore the tty;
 - by default (`attach`), the terminal keeps its size (its owner's). If the local tty is smaller
-  than the terminal, `g3d` says so on stderr before attaching and suggests `--take`. Raw bytes
+  than the terminal, `g3d` says so on stderr before attaching (without sleeping) and queues the
+  warning so `leave()` prints it again after cooked mode is restored (since the first `REPAINT`
+  may cover it), suggesting `--take`. Raw bytes
   can't be clipped, so a smaller window shows broken wrapping. `--take` makes this tty
   the owner: its `SIGWINCH` resizes the terminal for everyone, and other viewers follow
   the `size` events. Two flags refine `--take` (either without `--take` is a CLI argument error,

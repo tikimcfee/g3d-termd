@@ -177,6 +177,7 @@ temporary directory.
   `SIGHUP` after sending resize-back), blocked FIFO stdout under `yes` never stopping double-`SIGTERM`
   or `SIGHUP` exit (non-blocking `try_lock` in `leave()` + no output after `RESET`), deterministic
   `EPIPE` stdout write error (shutdown `UnixStream::pair`), panics on main or background thread exiting `101` via panic hook,
+  small-tty attach warning without sleeping and reprinting via `leave()` after exit,
   `SIGTERM` and `SIGHUP` all exiting through `leave()` with cooked mode restored and queued notices
   printed, `SIGWINCH` vs 1.8 fallback detach lock serialization (holding `state` across `writer`),
   and `SIGKILL` immediate EOF restore of size and prior owner, `--take --if-vacant` exit 4 with

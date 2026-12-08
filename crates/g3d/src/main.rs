@@ -1050,12 +1050,13 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         && let Some((lc, lr)) = local_size()
         && (lc < sub.cols || lr < sub.rows)
     {
-        eprintln!(
+        let warn = format!(
             "g3d: {id} is {}x{} and this window is {lc}x{lr}: lines will wrap wrong. \
-                     Enlarge the window, or attach with --take to make the terminal this size.",
+             Enlarge the window, or attach with --take to make the terminal this size.",
             sub.cols, sub.rows
         );
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        eprintln!("{warn}");
+        queue_notice(warn);
     }
     let write_stream = c.try_clone_stream().unwrap_or_else(|e| die(e));
     if tty {

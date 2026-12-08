@@ -5,7 +5,7 @@
 use crate::env;
 use crate::fds;
 use crate::hold::{self, Hold, Told};
-use crate::out::{ConnOut, reply_err, reply_ok};
+use crate::out::{ConnOut, reply_err, reply_ok, reply_wire_err};
 use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef};
 use crate::status::{self, Hub};
 use g3d_wire::frame::{self, Frame, FrameDecoder, FrameError, ty};
@@ -366,6 +366,7 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
             paste_timeout: Duration::from_millis(args.paste_timeout_ms),
             env: env_policy.clone(),
             terminals_follow_queue: args.terminals_follow_queue,
+            ended_ring: args.ended_ring,
         },
         start.hold.clone(),
         start.marks.clone(),
@@ -1215,18 +1216,50 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             }
         }
         Op::Subscribe(s) => {
-            if let Some(t) = by_id(srv, c, req, &s.id) {
-                if c.subs.contains_key(&t.handle) {
-                    reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
-                } else if to_owner(
-                    c,
-                    &t,
+            let last_created_at = s.last_created_at;
+            let Some(t) = srv.reg.by_id(&s.id) else {
+                let msg = format!("no terminal {:?}", s.id);
+                match srv.reg.lookup_ended(&s.id, last_created_at) {
+                    Some(ended) => reply_wire_err(&c.out, req, WireError::no_terminal_ended(msg, ended)),
+                    None => reply_err(&c.out, req, code::NO_TERMINAL, msg),
+                }
+                return Flow::Continue;
+            };
+            if c.subs.contains_key(&t.handle) {
+                reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let cmd = Cmd {
+                    conn: c.id,
+                    out: c.out.clone(),
                     req,
-                    TermOp::Subscribe { sub: Box::new(s), client: c.client.clone(), conn_suspended: c.conn_suspended },
-                )
-                .await
-                {
-                    c.subs.insert(t.handle, t);
+                    op: TermOp::Subscribe {
+                        sub: Box::new(s),
+                        client: c.client.clone(),
+                        conn_suspended: c.conn_suspended,
+                    },
+                    done: Some(tx),
+                };
+                if t.send(cmd).is_err() {
+                    let msg = format!("terminal {} is gone", t.id);
+                    match srv.reg.lookup_ended(&t.id, last_created_at) {
+                        Some(ended) => reply_wire_err(&c.out, req, WireError::no_terminal_ended(msg, ended)),
+                        None => reply_err(&c.out, req, code::NO_TERMINAL, msg),
+                    }
+                } else {
+                    match rx.await {
+                        Ok(true) => {
+                            c.subs.insert(t.handle, t);
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            let msg = format!("terminal {} failed while handling the request", t.id);
+                            match srv.reg.lookup_ended(&t.id, last_created_at) {
+                                Some(ended) => reply_wire_err(&c.out, req, WireError::no_terminal_ended(msg, ended)),
+                                None => reply_err(&c.out, req, code::NO_TERMINAL, msg),
+                            }
+                        }
+                    }
                 }
             }
         }

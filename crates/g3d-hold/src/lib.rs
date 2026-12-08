@@ -189,7 +189,14 @@ pub fn set_soft_nofile(soft: libc::rlim_t) {
 /// 2.3: the holder answers each `snapshot` with `snapshot_kept` or `snapshot_lost` (it had no
 /// descriptor for it), to a brain whose `hello` says 2.3 or later; a brain of 2.3 under an
 /// older holder hears neither and takes a screen it sent as saved, as every brain did before.
-pub const HOLD: [u64; 2] = [2, 3];
+/// 2.4: the holder retains a bounded in-memory ring of recent terminal closes (`--ended-ring`,
+/// default [`ENDED_RING_DEFAULT`]), keyed by `(id, created_at)` and carried across holder re-execs
+/// in record format 1.1; `welcome` carries `ended`, `exited` carries `at_ms`, and `term` carries
+/// `ended_at` for brains speaking 2.4 or later.
+pub const HOLD: [u64; 2] = [2, 4];
+
+/// Default maximum number of ended terminals kept in the holder's in-memory close ring.
+pub const ENDED_RING_DEFAULT: usize = 256;
 
 /// Bytes per terminal in the `seq_marks` page: one little-endian `u64`, the terminal's `seq`
 /// after the brain's latest read.

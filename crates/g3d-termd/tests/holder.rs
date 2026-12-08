@@ -206,7 +206,12 @@ fn a_candidate_that_reads_another_record_format_is_refused() {
             break message;
         }
     };
-    assert!(msg.contains("holder record format 1.0; this build reads 2.x"), "{msg}");
+    let want = format!(
+        "holder record format {}.{}; this build reads 2.x",
+        g3d_hold::record::FORMAT[0],
+        g3d_hold::record::FORMAT[1]
+    );
+    assert!(msg.contains(&want), "{msg}");
     assert!(alive(r.pid));
     assert_eq!(status(&mut c).daemon.holder.upgrades, 0);
     assert_eq!(c.welcome.generation, Some(1));

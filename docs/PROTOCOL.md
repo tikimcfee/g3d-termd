@@ -36,8 +36,10 @@ input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live 
 (`writer_meta`), and timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). What
 is marked **(1.10)** is new in 1.10: atomic per-terminal `EVENT state` snapshots ordered by a
 non-dense monotonic `state_ver` (`subscribe.state_events`, feature `state_table`, with final `ver`
-on `exit` and `closed`), and per-handle / connection-wide delivery suspension (`suspend`,
-`subscribe.suspended`, feature `suspend`). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
+on `exit` and `closed`), per-handle / connection-wide delivery suspension (`suspend`,
+`subscribe.suspended`, feature `suspend`), and identity-keyed offline close reporting
+(`subscribe.last_created_at` and `error.ended` on `no_terminal`, backed by a bounded in-memory
+holder close ring). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
 
 ## At a glance
 
@@ -268,7 +270,7 @@ Error codes, the same for every op:
 | `bad_request` | a field is missing (other than `req`), has the wrong type, or is out of range |
 | `unknown_op` | the daemon does not know this `op` (an older daemon) |
 | `unsupported` | the op is known but a mode or feature it names is not available |
-| `no_terminal` | no live terminal has this `id` or `handle` |
+| `no_terminal` | no live terminal has this `id` or `handle`. (1.10) On `subscribe` with `last_created_at`, `error.ended` (`{"at_ms", "exit"?}`) is attached iff the holder's bounded in-memory close ring (256 entries by default, `--ended-ring`, oldest evicted, surviving brain restarts/upgrades and `upgrade --holder`, nothing written to disk) holds an entry matching `(id, last_created_at)` |
 | `exists` | `create` with `if_exists: "error"` named a live terminal |
 | `not_subscribed` | the op needs a subscription this connection does not hold |
 | `already_subscribed` | this connection already subscribes to that terminal |
@@ -469,6 +471,7 @@ says what each step reached.
 | `viewport` | none | (1.9, feature `viewport`) initial advisory viewer size `{"cols": C, "rows": R}` (1 to 4096 each), shown in `status`; never resizes the PTY |
 | `state_events` | `false` | (1.10, feature `state_table`) opt into atomic `EVENT state` snapshots on this handle; replaces `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events |
 | `suspended` | `false` | (1.10, feature `suspend`) start this subscription suspended (see [`suspend`](#suspend-110)). With `state_events: true`, one initial `EVENT state` (`you.suspended: true`) still follows `REPLY` with no `REPAINT`; otherwise nothing follows `REPLY` until unsuspended |
+| `last_created_at` | none | (1.10) terminal identity (`created_at`) last observed by this client for `id`. If `subscribe` fails with `no_terminal`, `error.ended` (`{"at_ms", "exit"?}`) is populated only when the bounded close ring has an entry matching `(id, last_created_at)` (reused ids never report an earlier terminal's end; omitting `last_created_at`, e.g. for a viewer that never observed `created_at`, yields a plain `no_terminal` without `ended`). A terminal restored from a pre-1.10 record lacking `created_at` is assigned one at restore (persisted in the holder record) |
 
 Roles:
 
@@ -504,6 +507,12 @@ Reply, then frames, in this order:
 
 One connection holds at most one subscription per terminal. To switch modes,
 `unsubscribe` and subscribe again. To become the owner, use `take`.
+
+(1.10) `no_terminal` reply with `error.ended` when `subscribe { id, last_created_at }` matches the close ring:
+
+```json
+{"req": 27, "ok": false, "error": {"code": "no_terminal", "message": "no terminal \"t1\"", "ended": {"at_ms": 1794519127500, "exit": {"code": 0}}}}
+```
 
 ### `unsubscribe`
 
@@ -1850,9 +1859,14 @@ writes, and send keystrokes as `INPUT`.
   per-handle and connection-wide (`all: true`) `suspend` and `subscribe.suspended` (feature
   `suspend`): orthogonal handle/connection flags, zero routine frames while suspended (including
   deferred `EVENT state`), lossy flow control while preserving `role` and `lease`, and one keep
-  `EVENT state` + `REPAINT` on unsuspend. Additive: 1.9 and earlier clients never set
-  `state_events` or `suspended`, never send `suspend`, and receive the exact 1.9 event stream and
-  `owner_seq` unchanged.
+  `EVENT state` + `REPAINT` on unsuspend. Also adds `subscribe.last_created_at` and optional
+  `WireError.ended` (`{"at_ms", "exit"?}`) on `no_terminal`, backed by a holder-retained bounded
+  in-memory close ring (default 256, `--ended-ring`, nothing on disk) keyed by `(id, created_at)`
+  for both natural exits and kills, surviving brain crash/upgrade and `upgrade --holder` (hold 2.4,
+  holder record 1.1; monotonic `created_at` allocator; pre-1.10 restored records lacking
+  `created_at` receive one at restore; omitted `last_created_at` returns plain `no_terminal`).
+  Additive: 1.9 and earlier clients never set `state_events`, `suspended`, or `last_created_at`,
+  never send `suspend`, and receive the exact 1.9 event stream and `owner_seq` unchanged.
 - **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked
   before resizing, refusing with `owned` and `error.owner`, feature `take_if_vacant`); timerless
   transient leases (`transient` and `lease` on `subscribe` as `own` and `take`, returning `cols`,

@@ -38,6 +38,34 @@ pub struct Welcome {
     /// (hold 2.2) Times the holder has re-exec'd, and why its last re-exec failed if it did.
     pub upgrades: u64,
     pub upgrade_failed: Option<String>,
+    /// (hold 2.4) Bounded recent-close ring seeded from the holder (empty from an older holder).
+    pub ended: Vec<Ended>,
+}
+
+/// (hold 2.4) One recently ended terminal seeded from `welcome.ended`.
+#[derive(Clone, Debug)]
+pub struct Ended {
+    pub id: String,
+    pub created_at: u64,
+    pub at_ms: u64,
+    pub exit: Option<g3d_wire::ExitStatus>,
+}
+
+impl Ended {
+    pub fn from_msg(m: &Value) -> Option<Self> {
+        let id = m.get("id")?.as_str()?.to_owned();
+        let created_at = m.get("created_at")?.as_u64()?;
+        let at_ms = m.get("at_ms")?.as_u64()?;
+        let exit = m.get("exit").and_then(|v| {
+            if v.is_null() {
+                return None;
+            }
+            let e = Exit::from_msg(v);
+            (e.code.is_some() || e.signal.is_some())
+                .then(|| g3d_wire::ExitStatus { code: e.code, signal: e.signal.map(crate::spawn::signal_name) })
+        });
+        Some(Ended { id, created_at, at_ms, exit })
+    }
 }
 
 /// What a terminal whose program ended left running, as the holder reports it (`leftover`).
@@ -80,6 +108,8 @@ pub struct Held {
 pub struct Exit {
     pub code: Option<i32>,
     pub signal: Option<i32>,
+    /// (hold 2.4) Epoch ms when the holder reaped the program, if reported.
+    pub at_ms: Option<u64>,
 }
 
 impl Exit {
@@ -87,6 +117,7 @@ impl Exit {
         Exit {
             code: m.get("code").and_then(Value::as_i64).map(|c| c as i32),
             signal: m.get("signal").and_then(Value::as_i64).map(|s| s as i32),
+            at_ms: m.get("at_ms").and_then(Value::as_u64),
         }
     }
 }
@@ -253,6 +284,11 @@ pub fn start(fd: i32, engine: &str) -> Start {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Leftover::from_msg).collect())
             .unwrap_or_default(),
+        ended: w
+            .get("ended")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Ended::from_msg).collect())
+            .unwrap_or_default(),
     };
     let mut fds = fds.into_iter();
     let listener = fds.next().expect("listener");
@@ -266,13 +302,21 @@ pub fn start(fd: i32, engine: &str) -> Start {
                 let mut fds = fds.into_iter();
                 let Some(master) = fds.next() else { fail("a term without its master fd") };
                 let u = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let ended_at = m.get("ended_at").and_then(Value::as_u64);
+                let exit = m.get("exit").map(|e| {
+                    let mut ex = Exit::from_msg(e);
+                    if ex.at_ms.is_none() {
+                        ex.at_ms = ended_at;
+                    }
+                    ex
+                });
                 terms.push(Held {
                     handle: u("handle") as u32,
                     slot: u("slot") as u32,
                     id: m.get("id").and_then(Value::as_str).unwrap_or("").to_owned(),
                     pid: u("pid") as u32,
                     meta: m.get("meta").cloned().unwrap_or(Value::Null),
-                    exit: m.get("exit").map(Exit::from_msg),
+                    exit,
                     master,
                     blobs: fds.collect(),
                 });

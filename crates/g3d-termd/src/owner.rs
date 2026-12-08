@@ -102,6 +102,14 @@ pub struct Config {
     /// (1.8) A `terminals_follow`er whose unwritten terminal events would pass this many bytes is
     /// lagged (`--terminals-follow-queue`).
     pub terminals_follow_queue: usize,
+    /// (1.10) Maximum number of recent terminal closes retained in memory for `WireError.ended`.
+    pub ended_ring: usize,
+}
+
+struct EndedEntry {
+    id: String,
+    created_at: u64,
+    info: EndedInfo,
 }
 
 /// Every live terminal, by id and by handle.
@@ -118,6 +126,11 @@ pub struct Registry {
     pub errors: Arc<Errors>,
     /// (1.8) The set of terminals as `terminals_follow`ers are told it.
     pub feed: Feed,
+    /// (1.10) Monotonic watermark for allocating distinct `created_at` values even on sub-ms id reuse.
+    next_created_at: AtomicU64,
+    /// (1.10) Bounded in-memory close ring mirrored from `hold.welcome.ended` and updated in
+    /// `Owner::finish()`, keyed by `(id, created_at)` (oldest first).
+    ended: Mutex<VecDeque<EndedEntry>>,
 }
 
 struct RegInner {
@@ -127,6 +140,22 @@ struct RegInner {
 
 impl Registry {
     pub fn new(cfg: Config, hold: Arc<Hold>, marks: Arc<Marks>, errors: Arc<Errors>) -> Arc<Self> {
+        let mut max_created = 0u64;
+        let mut ended = VecDeque::new();
+        for e in &hold.welcome.ended {
+            max_created = max_created.max(e.created_at);
+            if cfg.ended_ring > 0 && e.created_at > 0 {
+                ended.retain(|x: &EndedEntry| !(x.id == e.id && x.created_at == e.created_at));
+                ended.push_back(EndedEntry {
+                    id: e.id.clone(),
+                    created_at: e.created_at,
+                    info: EndedInfo { at_ms: e.at_ms, exit: e.exit.clone() },
+                });
+                while ended.len() > cfg.ended_ring {
+                    ended.pop_front();
+                }
+            }
+        }
         Arc::new(Registry {
             errors,
             feed: Feed::new(cfg.terminals_follow_queue),
@@ -136,7 +165,48 @@ impl Registry {
             marks,
             go: Arc::new((Mutex::new(false), Condvar::new())),
             upgrading: AtomicBool::new(false),
+            next_created_at: AtomicU64::new(max_created),
+            ended: Mutex::new(ended),
         })
+    }
+
+    /// Allocates a strictly monotonic positive `created_at` timestamp (epoch ms, bumped on sub-ms
+    /// ties so reused ids within the same millisecond never share a `(id, created_at)` identity).
+    pub fn alloc_created_at(&self) -> u64 {
+        let now = ms_since_epoch().max(1);
+        let mut prev = self.next_created_at.load(SeqCst);
+        loop {
+            let next = now.max(prev.saturating_add(1));
+            match self.next_created_at.compare_exchange_weak(prev, next, SeqCst, SeqCst) {
+                Ok(_) => return next,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    /// Records a restored terminal's `created_at` so future allocations stay strictly greater.
+    pub fn observe_created_at(&self, v: u64) {
+        self.next_created_at.fetch_max(v, SeqCst);
+    }
+
+    /// Inserts an ended terminal into the bounded close ring keyed by `(id, created_at)`.
+    pub fn record_ended(&self, id: String, created_at: u64, info: EndedInfo) {
+        if self.cfg.ended_ring == 0 || created_at == 0 {
+            return;
+        }
+        let mut ring = self.ended.lock().unwrap();
+        ring.retain(|e| !(e.id == id && e.created_at == created_at));
+        ring.push_back(EndedEntry { id, created_at, info });
+        while ring.len() > self.cfg.ended_ring {
+            ring.pop_front();
+        }
+    }
+
+    /// Looks up exact `(id, last_created_at)` in the close ring. Returns `None` when
+    /// `last_created_at` is absent/zero or does not match an entry for `id`.
+    pub fn lookup_ended(&self, id: &str, last_created_at: Option<u64>) -> Option<EndedInfo> {
+        let want = last_created_at.filter(|&v| v > 0)?;
+        self.ended.lock().unwrap().iter().rev().find(|e| e.id == id && e.created_at == want).map(|e| e.info.clone())
     }
 
     /// Lets every restored owner thread start reading its PTY.
@@ -444,6 +514,7 @@ pub struct Meta {
     /// Its `TERM`, which its emulator's terminfo answers match.
     #[serde(default = "default_term")]
     pub term: String,
+    #[serde(default)]
     pub created_at: u64,
     pub scrollback: u64,
     pub colors: Colors,
@@ -500,7 +571,7 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
         cwd: plan.cwd.clone(),
         login: plan.login,
         term: reg.cfg.env.settings.term.clone(),
-        created_at: ms_since_epoch(),
+        created_at: reg.alloc_created_at(),
         scrollback: spec.scrollback,
         colors: spec.colors.clone(),
         cell_px: spec.cell_px,
@@ -547,7 +618,7 @@ pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResu
     let mut waits = Vec::new();
     for mut h in held {
         let id = h.id.clone();
-        let meta: Meta = match serde_json::from_value(h.meta.clone()) {
+        let mut meta: Meta = match serde_json::from_value(h.meta.clone()) {
             Ok(m) => m,
             Err(e) => {
                 crate::log(&format!("terminal {id}: the holder's record is unreadable ({e}); hanging it up"));
@@ -555,6 +626,11 @@ pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResu
                 continue;
             }
         };
+        if meta.created_at == 0 {
+            meta.created_at = reg.alloc_created_at();
+        } else {
+            reg.observe_created_at(meta.created_at);
+        }
         let exit = h.exit;
         // Moved, not duplicated: a brain restoring many terminals near its open-file limit has
         // no descriptors to spend on second copies of their saved screens.
@@ -1560,10 +1636,10 @@ impl Owner {
 
     /// Sends a reply on an end-of-life path (`finish` or `refuse`) where the terminal is closing
     /// or already removed from the registry, so no live `status` entry remains to publish first.
-    fn reply_terminal_ended(out: &ConnOut, req: u64, res: Result<(), (&str, String)>) {
+    fn reply_terminal_ended(out: &ConnOut, req: u64, res: Result<(), WireError>) {
         match res {
             Ok(()) => crate::out::reply_ok(out, req, &Empty {}),
-            Err((code, msg)) => crate::out::reply_err(out, req, code, msg),
+            Err(err) => crate::out::reply_wire_err(out, req, err),
         }
     }
 
@@ -3985,6 +4061,11 @@ impl Owner {
         self.master = None;
         let code = exit.and_then(|e| e.code);
         let signal = exit.and_then(|e| e.signal).map(spawn::signal_name);
+        let at_ms = exit.and_then(|e| e.at_ms).unwrap_or_else(ms_since_epoch);
+        let exit_status = (code.is_some() || signal.is_some()).then(|| ExitStatus { code, signal: signal.clone() });
+        // Record in the close ring BEFORE removing from the registry and BEFORE refusing queued
+        // commands so there is zero race window where `subscribe` misses `WireError.ended`.
+        self.reg.record_ended(self.tref.id.clone(), self.created_at, EndedInfo { at_ms, exit: exit_status });
         let mut how = match (code, &signal) {
             (Some(c), _) => format!("code {c}"),
             (None, Some(s)) => format!("signal {s}"),
@@ -4008,13 +4089,13 @@ impl Owner {
                 Self::reply_terminal_ended(
                     &w.out,
                     w.req,
-                    Err((code::NO_TERMINAL, format!("terminal {} ended during the paste", self.tref.id))),
+                    Err(WireError::new(code::NO_TERMINAL, format!("terminal {} ended during the paste", self.tref.id))),
                 );
                 for s in w.syncs {
                     Self::reply_terminal_ended(
                         &s.out,
                         s.req,
-                        Err((code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
+                        Err(WireError::new(code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
                     );
                 }
                 if let Some(d) = w.done {
@@ -4026,7 +4107,7 @@ impl Owner {
                     Self::reply_terminal_ended(
                         &s.out,
                         s.req,
-                        Err((code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
+                        Err(WireError::new(code::NO_TERMINAL, format!("terminal {} ended", self.tref.id))),
                     );
                 }
             }
@@ -4074,11 +4155,15 @@ impl Owner {
                 | TermOp::SuspendConn { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
-            Self::reply_terminal_ended(
-                &cmd.out,
-                cmd.req,
-                Err((code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id))),
-            );
+            let msg = format!("terminal {} is gone", self.tref.id);
+            let err = match &cmd.op {
+                TermOp::Subscribe { sub, .. } => match self.reg.lookup_ended(&self.tref.id, sub.last_created_at) {
+                    Some(ended) => WireError::no_terminal_ended(msg, ended),
+                    None => WireError::new(code::NO_TERMINAL, msg),
+                },
+                _ => WireError::new(code::NO_TERMINAL, msg),
+            };
+            Self::reply_terminal_ended(&cmd.out, cmd.req, Err(err));
         }
         if let Some(d) = cmd.done {
             let _ = d.send(matches!(cmd.op, TermOp::Kill { .. }));

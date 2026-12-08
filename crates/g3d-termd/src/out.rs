@@ -418,5 +418,10 @@ pub fn reply_ok<T: Serialize>(out: &ConnOut, req: u64, body: &T) {
 /// Owner threads must not call this directly; use `Owner::reply_err_published` so any partial
 /// state change is published before the reply reaches the socket.
 pub fn reply_err(out: &ConnOut, req: u64, code: &str, message: impl Into<String>) {
-    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::new(code, message) }));
+    reply_wire_err(out, req, WireError::new(code, message));
+}
+
+/// Encodes and queues a structured error `REPLY` frame on `out` (e.g. `no_terminal` with `ended`).
+pub fn reply_wire_err(out: &ConnOut, req: u64, error: WireError) {
+    out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error }));
 }

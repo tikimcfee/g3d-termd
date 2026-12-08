@@ -108,6 +108,18 @@ pub struct Size {
     pub rows: u16,
 }
 
+/// (1.10) Terminal close metadata carried on `WireError.ended` when `subscribe` hits
+/// `no_terminal` and `(id, last_created_at)` matches an entry in the holder-retained close ring.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedInfo {
+    /// Epoch milliseconds when the terminal ended (holder reap time, or brain finish time under
+    /// an older pre-2.4 holder).
+    pub at_ms: u64,
+    /// Process exit status (`code` or `signal`), absent if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitStatus>,
+}
+
 /// An `ERROR` frame's payload, and a failed `REPLY`'s `error`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireError {
@@ -116,15 +128,23 @@ pub struct WireError {
     /// (1.9, feature `take_if_vacant`) With `code: "owned"`: the current owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<OwnerInfo>,
+    /// (1.10) With `code: "no_terminal"` on `subscribe { id, last_created_at }`: present only when
+    /// the bounded recent-close ring holds an entry matching `(id, last_created_at)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Box<EndedInfo>>,
 }
 
 impl WireError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_owned(), message: message.into(), owner: None }
+        Self { code: code.to_owned(), message: message.into(), owner: None, ended: None }
     }
 
     pub fn owned(message: impl Into<String>, owner: OwnerInfo) -> Self {
-        Self { code: code::OWNED.to_owned(), message: message.into(), owner: Some(owner) }
+        Self { code: code::OWNED.to_owned(), message: message.into(), owner: Some(owner), ended: None }
+    }
+
+    pub fn no_terminal_ended(message: impl Into<String>, ended: EndedInfo) -> Self {
+        Self { code: code::NO_TERMINAL.to_owned(), message: message.into(), owner: None, ended: Some(Box::new(ended)) }
     }
 }
 
@@ -1015,6 +1035,11 @@ pub struct Subscribe {
     /// `EVENT state` with `you.suspended: true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended: Option<bool>,
+    /// (1.10) Terminal identity (`created_at`) last seen by this client for `id`. When `subscribe`
+    /// fails with `no_terminal`, `error.ended` is attached only if `(id, last_created_at)` matches
+    /// an entry in the bounded recent-close ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

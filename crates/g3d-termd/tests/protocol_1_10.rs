@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Daemon, Seen, contains, create, read_until, stalled_client, sub_req};
+use common::{Daemon, Seen, bin, contains, create, read_until, stalled_client, sub_req};
 use g3d::{Client, ClientError};
 use g3d_wire::frame::ty;
 use g3d_wire::msg::*;
@@ -25,6 +25,7 @@ fn sub_1_10(id: &str, mode: Mode, role: Role, size: Option<(u16, u16)>) -> Subsc
         viewport: None,
         state_events: Some(true),
         suspended: None,
+        last_created_at: None,
     }
 }
 
@@ -930,4 +931,320 @@ fn suspend_all_orthogonal_subscribe_suspended_reinstatement_and_exit() {
         other => panic!("expected Exit with ver, got {other:?}"),
     };
     assert_eq!(end1.events[1], Event::Closed { ver: Some(exit_ver) });
+}
+
+fn sub_ended_err(c: &mut Client, id: &str, last_created_at: Option<u64>) -> WireError {
+    let mut s = sub_1_10(id, Mode::None, Role::Watch, None);
+    s.last_created_at = last_created_at;
+    match c.request::<SubscribeReply>(Op::Subscribe(s)).unwrap_err() {
+        ClientError::Wire(w) => w,
+        other => panic!("expected WireError, got {other:?}"),
+    }
+}
+
+fn wait_term_closed(tf: &mut Client, id: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "timed out waiting for terminal {id:?} to close");
+        let f = tf.next_frame().unwrap();
+        if f.ty == ty::EVENT
+            && f.stream == 0
+            && let Ok(Event::Terminal(TerminalChange::Closed { id: cid, .. })) =
+                serde_json::from_slice::<Event>(&f.payload)
+            && cid == id
+        {
+            return;
+        }
+    }
+}
+
+fn reconnect_gen(sock: &std::path::Path, name: &str, want_gen: u64) -> Client {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "timed out waiting for generation {want_gen}");
+        match Client::connect(sock, name) {
+            Ok(c) if c.welcome.generation == Some(want_gen) => {
+                c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+                return c;
+            }
+            Ok(_) | Err(_) => std::thread::yield_now(),
+        }
+    }
+}
+
+/// (1.10, A4) Bounded close ring keyed by `(id, created_at)` records both natural exits and kills,
+/// distinguishes reused ids, omits `ended` when `last_created_at` is absent or mismatched, and
+/// evicts oldest entries past `--ended-ring`.
+#[test]
+fn ended_ring_natural_exit_kill_id_reuse_and_eviction() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--ended-ring", "3"]);
+    let mut c = Client::connect(&d.socket, "ring-client").unwrap();
+    let mut tf = Client::connect(&d.socket, "ring-follow").unwrap();
+    for cli in [&mut c, &mut tf] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: TerminalsFollowReply = tf.request(Op::TerminalsFollow).unwrap();
+
+    // 1. Natural exit with code 42.
+    create(&mut c, "t", &["sh", "-c", "exit 42"], 80, 24);
+    let created_1 = {
+        let mut got = None;
+        let until = Instant::now() + Duration::from_secs(10);
+        while got.is_none() {
+            assert!(Instant::now() < until, "no created event for t@1");
+            let f = tf.next_frame().unwrap();
+            if f.ty == ty::EVENT
+                && f.stream == 0
+                && let Ok(Event::Terminal(TerminalChange::Created(ti))) = serde_json::from_slice::<Event>(&f.payload)
+                && ti.id == "t"
+            {
+                got = Some(ti.created_at);
+            }
+        }
+        got.unwrap()
+    };
+    assert!(created_1 > 0);
+    wait_term_closed(&mut tf, "t");
+
+    let e1 = sub_ended_err(&mut c, "t", Some(created_1));
+    assert_eq!(e1.code, code::NO_TERMINAL);
+    let info1 = *e1.ended.expect("exact (id, created_at) must return ended");
+    assert!(info1.at_ms > 0);
+    assert_eq!(info1.exit, Some(ExitStatus { code: Some(42), signal: None }));
+
+    // Omitted or mismatched `last_created_at` returns plain `no_terminal` without `ended`.
+    let e_omit = sub_ended_err(&mut c, "t", None);
+    assert_eq!((e_omit.code.as_str(), e_omit.ended), (code::NO_TERMINAL, None));
+    let e_wrong = sub_ended_err(&mut c, "t", Some(created_1 + 777));
+    assert_eq!((e_wrong.code.as_str(), e_wrong.ended), (code::NO_TERMINAL, None));
+
+    // 2. Reuse the exact same `id: "t"` and end it with `kill(KILL)`: monotonic `created_at` > created_1.
+    create(&mut c, "t", &["sleep", "100"], 80, 24);
+    let created_2 = c.request::<ListReply>(Op::List).unwrap().terminals[0].created_at;
+    assert!(created_2 > created_1, "reused id must get strictly greater created_at ({created_2} vs {created_1})");
+    let _: Empty = c.request(Op::Kill(Kill { id: "t".into(), signal: Some("KILL".into()) })).unwrap();
+    wait_term_closed(&mut tf, "t");
+
+    let e2 = sub_ended_err(&mut c, "t", Some(created_2));
+    assert_eq!(e2.code, code::NO_TERMINAL);
+    let info2 = *e2.ended.expect("kill must be recorded in close ring");
+    assert!(info2.at_ms >= info1.at_ms);
+    assert_eq!(info2.exit, Some(ExitStatus { code: None, signal: Some("KILL".into()) }));
+    // Earlier identity `(t, created_1)` still resolves to its own exit status (code 42), not t@2's!
+    assert_eq!(sub_ended_err(&mut c, "t", Some(created_1)).ended.as_deref(), Some(&info1));
+
+    // 3. Eviction with `--ended-ring 3`: add e3 (ring size 3), then e4 (evicts oldest t@1).
+    let run_exit = |c: &mut Client, tf: &mut Client, id: &str, code_n: i32| -> u64 {
+        create(c, id, &["sh", "-c", &format!("exit {code_n}")], 80, 24);
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut created = None;
+        let mut closed = false;
+        while !(created.is_some() && closed) {
+            assert!(Instant::now() < until, "timed out on {id}");
+            let f = tf.next_frame().unwrap();
+            if f.ty == ty::EVENT && f.stream == 0 {
+                match serde_json::from_slice::<Event>(&f.payload) {
+                    Ok(Event::Terminal(TerminalChange::Created(ti))) if ti.id == id => created = Some(ti.created_at),
+                    Ok(Event::Terminal(TerminalChange::Closed { id: cid, .. })) if cid == id => closed = true,
+                    _ => {}
+                }
+            }
+        }
+        created.unwrap()
+    };
+    let created_3 = run_exit(&mut c, &mut tf, "e3", 3);
+    let created_4 = run_exit(&mut c, &mut tf, "e4", 4);
+
+    assert_eq!(sub_ended_err(&mut c, "t", Some(created_1)).ended, None, "oldest entry must be evicted past ring cap 3");
+    assert_eq!(sub_ended_err(&mut c, "t", Some(created_2)).ended.as_deref(), Some(&info2));
+    assert_eq!(
+        sub_ended_err(&mut c, "e3", Some(created_3)).ended.and_then(|e| e.exit),
+        Some(ExitStatus { code: Some(3), signal: None })
+    );
+    assert_eq!(
+        sub_ended_err(&mut c, "e4", Some(created_4)).ended.and_then(|e| e.exit),
+        Some(ExitStatus { code: Some(4), signal: None })
+    );
+}
+
+/// (1.10, A4) The holder-retained close ring survives brain crash (`SIGKILL`), brain-only
+/// `g3d upgrade`, and `g3d upgrade --holder` (record format 1.1).
+#[test]
+fn ended_ring_survives_brain_crash_upgrade_and_holder_upgrade() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--upgrade-deadline", "30"]);
+    let mut c = Client::connect(&d.socket, "ring-persist").unwrap();
+    let mut tf = Client::connect(&d.socket, "ring-persist-tf").unwrap();
+    for cli in [&mut c, &mut tf] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: TerminalsFollowReply = tf.request(Op::TerminalsFollow).unwrap();
+    let gen1 = c.welcome.generation.unwrap();
+
+    create(&mut c, "nat", &["sh", "-c", "exit 5"], 80, 24);
+    let mut nat_created = None;
+    let mut nat_closed = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(nat_created.is_some() && nat_closed) {
+        assert!(Instant::now() < until);
+        let f = tf.next_frame().unwrap();
+        if f.ty == ty::EVENT && f.stream == 0 {
+            match serde_json::from_slice::<Event>(&f.payload) {
+                Ok(Event::Terminal(TerminalChange::Created(ti))) if ti.id == "nat" => nat_created = Some(ti.created_at),
+                Ok(Event::Terminal(TerminalChange::Closed { id, .. })) if id == "nat" => nat_closed = true,
+                _ => {}
+            }
+        }
+    }
+    let nat_created = nat_created.unwrap();
+
+    create(&mut c, "kld", &["sleep", "100"], 80, 24);
+    let kld_created = c.request::<ListReply>(Op::List).unwrap().terminals[0].created_at;
+    let _: Empty = c.request(Op::Kill(Kill { id: "kld".into(), signal: Some("TERM".into()) })).unwrap();
+    wait_term_closed(&mut tf, "kld");
+
+    let want_nat = sub_ended_err(&mut c, "nat", Some(nat_created)).ended.expect("nat ended");
+    let want_kld = sub_ended_err(&mut c, "kld", Some(kld_created)).ended.expect("kld ended");
+    assert_eq!(want_nat.exit, Some(ExitStatus { code: Some(5), signal: None }));
+    assert_eq!(want_kld.exit, Some(ExitStatus { code: None, signal: Some("TERM".into()) }));
+
+    // 1. Brain crash (`SIGKILL` brain pid, holder stays alive).
+    let brain_pid = c.welcome.pid.expect("brain pid");
+    drop(c);
+    drop(tf);
+    // SAFETY: killing our own scratch brain child process.
+    unsafe { libc::kill(brain_pid as i32, libc::SIGKILL) };
+    let mut c2 = reconnect_gen(&d.socket, "after-crash", gen1 + 1);
+    assert_eq!(sub_ended_err(&mut c2, "nat", Some(nat_created)).ended, Some(want_nat.clone()));
+    assert_eq!(sub_ended_err(&mut c2, "kld", Some(kld_created)).ended, Some(want_kld.clone()));
+
+    // 2. Brain-only `upgrade` (without `--holder`).
+    let _: UpgradeReply = c2.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    drop(c2);
+    let mut c3 = reconnect_gen(&d.socket, "after-brain-upg", gen1 + 2);
+    assert_eq!(sub_ended_err(&mut c3, "nat", Some(nat_created)).ended, Some(want_nat.clone()));
+    assert_eq!(sub_ended_err(&mut c3, "kld", Some(kld_created)).ended, Some(want_kld.clone()));
+
+    // 3. Holder upgrade (`upgrade --holder`, record format 1.1).
+    let next = d.dir.join("g3d-termd-next");
+    std::fs::copy(bin(), &next).unwrap();
+    let _: UpgradeReply =
+        c3.request(Op::Upgrade(Upgrade { binary: Some(next.display().to_string()), holder: Some(true) })).unwrap();
+    drop(c3);
+    let mut c4 = reconnect_gen(&d.socket, "after-holder-upg", gen1 + 3);
+    let st4 = c4.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st4.daemon.holder.upgrades, 1);
+    assert_eq!(st4.daemon.holder.hold, g3d_hold::HOLD);
+    assert_eq!(sub_ended_err(&mut c4, "nat", Some(nat_created)).ended, Some(want_nat));
+    assert_eq!(sub_ended_err(&mut c4, "kld", Some(kld_created)).ended, Some(want_kld));
+}
+
+/// (1.10, Addition (1)) A terminal restored from a pre-1.10 holder record that lacks `created_at`
+/// in `meta` is assigned a positive `created_at` at restore, persists it in the holder record
+/// across subsequent upgrades, and works cleanly with both `last_created_at` and omitted
+/// `last_created_at`.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn pre_1_10_missing_created_at_assigned_and_persisted_on_restore() {
+    let d = Daemon::start_env(
+        &["--idle-exit", "0", "--upgrade-deadline", "30"],
+        &[("G3D_TERMD_TEST_STRIP_CREATED_AT_FILE", "strip-created-at")],
+    );
+    let strip_file = d.dir.join("strip-created-at");
+    std::fs::write(&strip_file, "").unwrap();
+    let mut c = Client::connect(&d.socket, "legacy-meta").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let gen1 = c.welcome.generation.unwrap();
+    create(&mut c, "old", &["sleep", "100"], 80, 24);
+    // Remove the strip gate so the resumed holder restores the pre-1.10 record without `created_at`
+    // and assigns + persists one.
+    std::fs::remove_file(&strip_file).unwrap();
+
+    let next1 = d.dir.join("g3d-termd-r1");
+    std::fs::copy(bin(), &next1).unwrap();
+    let _: UpgradeReply =
+        c.request(Op::Upgrade(Upgrade { binary: Some(next1.display().to_string()), holder: Some(true) })).unwrap();
+    drop(c);
+
+    let mut c2 = reconnect_gen(&d.socket, "after-r1", gen1 + 1);
+    let s2: SubscribeReply = c2.request(Op::Subscribe(sub_1_10("old", Mode::None, Role::Watch, None))).unwrap();
+    let init = drain_states(&mut c2, s2.handle);
+    let assigned = init[0].created_at;
+    assert!(assigned > 0, "restored pre-1.10 terminal must be assigned a positive created_at");
+
+    // A second holder upgrade must preserve the exact same persisted `created_at`.
+    let next2 = d.dir.join("g3d-termd-r2");
+    std::fs::copy(bin(), &next2).unwrap();
+    let _: UpgradeReply =
+        c2.request(Op::Upgrade(Upgrade { binary: Some(next2.display().to_string()), holder: Some(true) })).unwrap();
+    drop(c2);
+
+    let mut c3 = reconnect_gen(&d.socket, "after-r2", gen1 + 2);
+    let s3: SubscribeReply = c3.request(Op::Subscribe(sub_1_10("old", Mode::None, Role::Watch, None))).unwrap();
+    let init3 = drain_states(&mut c3, s3.handle);
+    assert_eq!(init3[0].created_at, assigned, "assigned created_at must persist in holder record across upgrades");
+    let _: Empty = c3.request(Op::Unsubscribe(HandleOnly { handle: s3.handle })).unwrap();
+
+    let mut tf = Client::connect(&d.socket, "tf-r2").unwrap();
+    tf.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: TerminalsFollowReply = tf.request(Op::TerminalsFollow).unwrap();
+    let _: Empty = c3.request(Op::Kill(Kill { id: "old".into(), signal: Some("KILL".into()) })).unwrap();
+    wait_term_closed(&mut tf, "old");
+
+    // Viewer with `assigned` gets `WireError.ended`; viewer that never saw `created_at` omits it
+    // and gets plain `no_terminal`.
+    assert_eq!(
+        sub_ended_err(&mut c3, "old", Some(assigned)).ended.and_then(|e| e.exit),
+        Some(ExitStatus { code: None, signal: Some("KILL".into()) })
+    );
+    assert_eq!(sub_ended_err(&mut c3, "old", None).ended, None);
+}
+
+/// (1.10, Addition (2)) Mixed-version brain-only `g3d upgrade` (without `--holder`) from a
+/// simulated 1.9 / hold-2.3 holder works cleanly: terminals survive, 1.10 `EVENT state` and
+/// `Op::Suspend` work, and closes under the upgraded 1.10 brain still populate `WireError.ended`
+/// in the brain's ring (falling back to brain finish time when `exited` lacks `at_ms`).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn mixed_version_brain_only_upgrade_from_1_9_hold_2_3_holder() {
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--upgrade-deadline", "30"], |cmd, _| {
+        cmd.env("G3D_TERMD_TEST_HOLD_2_3", "1");
+    });
+    let mut c = Client::connect(&d.socket, "mixed-1").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let gen1 = c.welcome.generation.unwrap();
+    let st1 = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st1.daemon.holder.hold, [2, 3], "simulated 1.9 holder must speak hold [2, 3]");
+
+    create(&mut c, "keep", &["sleep", "100"], 80, 24);
+    let keep_created = c.request::<ListReply>(Op::List).unwrap().terminals[0].created_at;
+
+    // Brain-only upgrade (without `--holder`) onto the hold-2.3 holder.
+    let _: UpgradeReply = c.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+    drop(c);
+
+    let mut c2 = reconnect_gen(&d.socket, "mixed-2", gen1 + 1);
+    let st2 = c2.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st2.daemon.holder.hold, [2, 3]);
+    assert_eq!(st2.daemon.holder.upgrades, 0);
+    assert_eq!(c2.welcome.proto, PROTO);
+
+    // Restored terminal speaks full 1.10 (`EVENT state` + `Op::Suspend`) on the hold-2.3 holder.
+    let sk: SubscribeReply = c2.request(Op::Subscribe(sub_1_10("keep", Mode::Raw, Role::Attach, None))).unwrap();
+    let init = drain_states(&mut c2, sk.handle);
+    assert_eq!(init[0].created_at, keep_created);
+    assert_eq!(init[0].ver, 1);
+    let _: Empty = c2.request(Op::Suspend(Suspend { handle: Some(sk.handle), all: None, suspended: true })).unwrap();
+    let _: Empty = c2.request(Op::Suspend(Suspend { handle: Some(sk.handle), all: None, suspended: false })).unwrap();
+    let _: Empty = c2.request(Op::Unsubscribe(HandleOnly { handle: sk.handle })).unwrap();
+
+    // Closing a terminal under the upgraded 1.10 brain still populates `WireError.ended` within
+    // this brain (even though the hold-2.3 holder sends no `at_ms` on `exited`).
+    let mut tf = Client::connect(&d.socket, "mixed-tf").unwrap();
+    tf.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: TerminalsFollowReply = tf.request(Op::TerminalsFollow).unwrap();
+    let _: Empty = c2.request(Op::Kill(Kill { id: "keep".into(), signal: Some("TERM".into()) })).unwrap();
+    wait_term_closed(&mut tf, "keep");
+    let ended = sub_ended_err(&mut c2, "keep", Some(keep_created)).ended.expect("brain ring records close");
+    assert!(ended.at_ms > 0);
+    assert_eq!(ended.exit, Some(ExitStatus { code: None, signal: Some("TERM".into()) }));
 }

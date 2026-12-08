@@ -63,6 +63,8 @@ pub struct Config {
     /// `Delegate=yes`): its cgroup is this namespace's process trees.
     pub unit: Option<String>,
     pub max_terminals: usize,
+    /// Maximum number of recent terminal closes retained in the holder's in-memory close ring.
+    pub ended_ring: usize,
     /// Rotate the namespace's log past this many bytes (0 = never).
     pub log_max_bytes: u64,
 }
@@ -340,6 +342,8 @@ struct Term {
     master: Option<Kept>,
     meta: Value,
     exit: Option<Value>,
+    /// (hold 2.4 / record 1.1) Epoch ms when the program was reaped.
+    ended_at: Option<u64>,
     /// Its processes: a cgroup leaf or its session (tree.rs).
     tree: Tree,
     /// `kill` asked: the close rule runs on its tree (`Holder::closing`).
@@ -615,6 +619,47 @@ fn test_reap_first() -> Option<String> {
     std::env::var("G3D_TERMD_TEST_REAP_FIRST").ok().filter(|n| !n.is_empty())
 }
 
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): when `G3D_TERMD_TEST_HOLD_2_3=1`, the holder
+/// speaks hold protocol `[2, 3]` (omitting 2.4 `ended`/`at_ms`/`ended_at`) so tests can exercise
+/// mixed-version brain-only upgrades from a 1.9 holder.
+#[cfg(feature = "test-hooks")]
+fn test_hold_2_3() -> bool {
+    std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1")
+        && std::env::var("G3D_TERMD_TEST_HOLD_2_3").as_deref() == Ok("1")
+}
+
+/// Test hook (armed with `G3D_TERMD_TEST_HOOKS=1`): while the file named by
+/// `G3D_TERMD_TEST_STRIP_CREATED_AT_FILE` exists, `spawn` strips `meta.created_at` so tests can
+/// exercise restoring a pre-1.10 terminal record that lacks `created_at`.
+#[cfg(feature = "test-hooks")]
+fn test_strip_created_at() -> bool {
+    std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1")
+        && std::env::var_os("G3D_TERMD_TEST_STRIP_CREATED_AT_FILE").is_some_and(|p| Path::new(&p).exists())
+}
+
+fn holder_protocol() -> [u64; 2] {
+    #[cfg(feature = "test-hooks")]
+    if test_hold_2_3() {
+        return [2, 3];
+    }
+    HOLD
+}
+
+/// Ensures `meta["created_at"]` holds a positive monotonic epoch-ms timestamp, assigning and
+/// persisting one from `next_created_at` when missing or zero (e.g. a pre-1.10 record).
+fn ensure_term_created_at(meta: &mut Value, next_created_at: &mut u64) -> u64 {
+    if let Some(v) = meta.get("created_at").and_then(Value::as_u64).filter(|&v| v > 0) {
+        *next_created_at = (*next_created_at).max(v);
+        return v;
+    }
+    let v = ms_now().max(1).max(next_created_at.saturating_add(1));
+    *next_created_at = v;
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("created_at".into(), json!(v));
+    }
+    v
+}
+
 /// How much of a peer's link the next read may take under `test_reap_first`; `None`: none now.
 /// Each read takes only bytes already looked at, so the named message, when it comes, is never
 /// read with what came before it; once it is next, the link is read no more until the reap.
@@ -769,6 +814,11 @@ struct Holder {
     exits: ExitWatch,
     closing: Vec<Closing>,
     leftovers: Vec<Leftover>,
+    /// (hold 2.4) Bounded in-memory ring of recently ended terminals, oldest first, keyed by
+    /// `(id, created_at)` (carried across holder re-execs in record format 1.1).
+    ended: VecDeque<record::Ended>,
+    /// Monotonic watermark for assigning `created_at` to restored pre-1.10 records that lack one.
+    next_created_at: u64,
     /// The namespace is ending (why, and the latest it waits for its trees): it exits once every
     /// tree is gone.
     ending: Option<(String, Instant)>,
@@ -920,6 +970,8 @@ pub fn run(cfg: Config) -> ! {
         exits: ExitWatch::new(),
         closing: Vec::new(),
         leftovers: Vec::new(),
+        ended: VecDeque::new(),
+        next_created_at: 0,
         ending: None,
         brain_leaves: 0,
         check: None,
@@ -1025,8 +1077,19 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
     #[cfg(not(target_os = "linux"))]
     let inotify = None;
     let tree = |v: &Value| Tree::from_json(v).unwrap_or_else(|| die("--holder-resume: a terminal's tree"));
+    let mut next_created_at: u64 = 0;
+    for e in &rec.ended {
+        next_created_at = next_created_at.max(e.created_at);
+    }
+    for t in &rec.terms {
+        if let Some(v) = t.meta.get("created_at").and_then(Value::as_u64) {
+            next_created_at = next_created_at.max(v);
+        }
+    }
     let mut terms = BTreeMap::new();
     for t in &rec.terms {
+        let mut meta = t.meta.clone();
+        ensure_term_created_at(&mut meta, &mut next_created_at);
         terms.insert(
             t.handle,
             Term {
@@ -1035,8 +1098,9 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
                 id: t.id.clone(),
                 pid: t.pid,
                 master: t.master.map(|m| Rc::new(own(m))),
-                meta: t.meta.clone(),
+                meta,
                 exit: t.exit.clone(),
+                ended_at: t.ended_at,
                 tree: tree(&t.tree),
                 killed: t.killed,
                 snaps: t.snaps.iter().map(|&s| Rc::new(own(s))).collect(),
@@ -1045,6 +1109,10 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
                 known: false,
             },
         );
+    }
+    let mut ended: VecDeque<record::Ended> = rec.ended.into_iter().collect();
+    while ended.len() > cfg.ended_ring {
+        ended.pop_front();
     }
     let used: Vec<u32> = terms.values().map(|t| t.slot).collect();
     let max = rec.max_terminals as u32;
@@ -1107,6 +1175,8 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         exits: ExitWatch::new(),
         closing,
         leftovers,
+        ended,
+        next_created_at,
         ending: None,
         brain_leaves: rec.brain_leaves,
         check: None,
@@ -1786,7 +1856,18 @@ impl Holder {
         p.queue(json!({"m": name, "handle": snapshot.get("handle"), "seq": snapshot.get("seq")}), vec![]);
     }
 
-    fn welcome(&self, candidate: bool) -> (Value, Vec<Kept>) {
+    fn record_ended(&mut self, id: String, created_at: u64, at_ms: u64, exit: Option<Value>) {
+        if holder_protocol()[1] < 4 || self.cfg.ended_ring == 0 || created_at == 0 {
+            return;
+        }
+        self.ended.retain(|e| !(e.id == id && e.created_at == created_at));
+        self.ended.push_back(record::Ended { id, created_at, at_ms, exit });
+        while self.ended.len() > self.cfg.ended_ring {
+            self.ended.pop_front();
+        }
+    }
+
+    fn welcome(&self, candidate: bool, peer_minor: u64) -> (Value, Vec<Kept>) {
         // A candidate becomes the brain only by an upgrade's handoff, which it is counted as.
         let (restarts, mut last_start) = if candidate {
             (Restarts { upgrade: self.restarts.upgrade + 1, ..self.restarts }, json!({"reason": "upgrade"}))
@@ -1797,8 +1878,9 @@ impl Holder {
         if let Some(t) = self.failed_since.filter(|_| !candidate) {
             last_start["failed_at"] = json!(t);
         }
-        let msg = json!({
-            "m": "welcome", "hold": HOLD, "instance": self.instance,
+        let hold_ver = holder_protocol();
+        let mut msg = json!({
+            "m": "welcome", "hold": hold_ver, "instance": self.instance,
             "generation": self.generation + 1, "holder_pid": std::process::id(),
             "holder_version": self.cfg.version, "started_at": self.started_at,
             "candidate": candidate, "max_terminals": self.cfg.max_terminals,
@@ -1811,23 +1893,38 @@ impl Holder {
                 "handle": l.handle, "id": l.id, "pid": l.pid, "tree": l.tree.json(), "since": l.since,
             })).collect::<Vec<_>>(),
         });
+        if hold_ver[1] >= 4 && peer_minor >= 4 {
+            msg["ended"] = json!(self.ended.iter().collect::<Vec<_>>());
+        }
         (msg, vec![self.listener.clone(), self.marks.clone()])
     }
 
     /// Every terminal the holder keeps, as `term` messages, then `terms_done`.
     fn send_terms(&mut self, w: Who) {
+        let peer_minor = self.peer(w).map_or(0, |p| p.hold_minor);
+        let send_ended_at = holder_protocol()[1] >= 4 && peer_minor >= 4;
+        #[cfg(feature = "test-hooks")]
+        let strip = test_strip_created_at();
+        #[cfg(not(feature = "test-hooks"))]
+        let strip = false;
         let mut out = Vec::new();
         for t in self.terms.values_mut() {
             let Some(master) = &t.master else {
                 t.known = false; // killed under the last brain; it goes when reaped
                 continue;
             };
+            if !strip && holder_protocol()[1] >= 4 {
+                ensure_term_created_at(&mut t.meta, &mut self.next_created_at);
+            }
             let mut fds = vec![master.clone()];
             fds.extend(t.snaps.iter().cloned());
             let mut m =
                 json!({"m": "term", "handle": t.handle, "slot": t.slot, "id": t.id, "pid": t.pid, "meta": t.meta});
             if let Some(e) = &t.exit {
                 m["exit"] = e.clone();
+            }
+            if send_ended_at && let Some(at) = t.ended_at {
+                m["ended_at"] = json!(at);
             }
             t.known = true;
             out.push((m, fds));
@@ -1887,8 +1984,9 @@ impl Holder {
                 }
                 p.hello = true;
                 p.hold_minor = m.get("hold").and_then(|h| h.get(1)).and_then(Value::as_u64).unwrap_or(0);
+                let peer_minor = p.hold_minor;
                 p.engine = engine.clone();
-                let (msg, f) = self.welcome(w == Who::Candidate);
+                let (msg, f) = self.welcome(w == Who::Candidate, peer_minor);
                 if let Some(p) = self.peer(w) {
                     p.queue(msg, f);
                 }
@@ -2066,6 +2164,18 @@ impl Holder {
         self.free_slots.pop();
         self.next_handle += 1;
         let master = Rc::new(master);
+        let mut meta = m.get("meta").cloned().unwrap_or(Value::Null);
+        #[cfg(feature = "test-hooks")]
+        let strip = test_strip_created_at();
+        #[cfg(not(feature = "test-hooks"))]
+        let strip = false;
+        if strip {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("created_at");
+            }
+        } else {
+            ensure_term_created_at(&mut meta, &mut self.next_created_at);
+        }
         self.terms.insert(
             handle,
             Term {
@@ -2074,8 +2184,9 @@ impl Holder {
                 id,
                 pid,
                 master: Some(master.clone()),
-                meta: m.get("meta").cloned().unwrap_or(Value::Null),
+                meta,
                 exit: None,
+                ended_at: None,
                 tree,
                 killed: false,
                 snaps: VecDeque::new(),
@@ -2197,6 +2308,7 @@ impl Holder {
                     master: t.master.as_ref().map(|m| m.as_raw_fd()),
                     meta: t.meta.clone(),
                     exit: t.exit.clone(),
+                    ended_at: t.ended_at,
                     tree: t.tree.json(),
                     killed: t.killed,
                     snaps: t.snaps.iter().map(|s| s.as_raw_fd()).collect(),
@@ -2233,6 +2345,7 @@ impl Holder {
                     since: l.since,
                 })
                 .collect(),
+            ended: self.ended.iter().cloned().collect(),
         }
     }
 
@@ -2641,22 +2754,31 @@ impl Holder {
                     log(&format!("upgrade: candidate pid {pid} ended ({text})"));
                 }
             } else if let Some(t) = self.terms.values_mut().find(|t| t.pid == pid) {
+                let at_ms = ms_now();
                 t.exit = Some(st.clone());
+                t.ended_at = Some(at_ms);
                 let handle = t.handle;
+                let created_at = t.meta.get("created_at").and_then(Value::as_u64).unwrap_or(0);
                 let (known, released) = (t.known, t.released);
                 let (killed, tree, id) = (t.killed, t.tree.clone(), t.id.clone());
                 if !killed {
                     self.program_ended(handle, &id, pid, tree);
                 }
+                self.record_ended(id, created_at, at_ms, Some(st.clone()));
                 let mut msg = json!({"m": "exited", "handle": handle});
                 if let Some(o) = st.as_object() {
                     for (k, v) in o {
                         msg[k] = v.clone();
                     }
                 }
+                let send_at_ms = holder_protocol()[1] >= 4;
                 if known {
                     for p in [&mut self.brain, &mut self.candidate].into_iter().flatten() {
-                        p.queue(msg.clone(), vec![]);
+                        let mut m = msg.clone();
+                        if send_at_ms && p.hold_minor >= 4 {
+                            m["at_ms"] = json!(at_ms);
+                        }
+                        p.queue(m, vec![]);
                     }
                 }
                 if released || !known {

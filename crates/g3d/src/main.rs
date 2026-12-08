@@ -505,6 +505,7 @@ fn writer(target: &Target, id: &str, feature: Option<&str>) -> (Client, u32) {
             viewport: None,
             state_events: None,
             suspended: None,
+            last_created_at: None,
         }))
         .unwrap_or_else(|e| die(e));
     (c, sub.handle)
@@ -831,6 +832,7 @@ fn subscribe(
         viewport: None,
         state_events: None,
         suspended: None,
+        last_created_at: None,
     }))
 }
 

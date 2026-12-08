@@ -259,6 +259,7 @@ pub fn subscribe(c: &mut Client, id: &str, role: Role, flow: Option<Flow>) -> Su
         viewport: None,
         state_events: None,
         suspended: None,
+        last_created_at: None,
     }))
     .unwrap()
 }
@@ -378,6 +379,7 @@ pub fn sub_req(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Optio
         viewport: None,
         state_events: None,
         suspended: None,
+        last_created_at: None,
     })
 }
 

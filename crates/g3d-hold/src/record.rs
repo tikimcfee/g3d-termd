@@ -25,7 +25,7 @@ use serde_json::Value;
 const MAGIC: &[u8; 8] = b"G3DHREC1";
 const HEAD: usize = 24;
 /// The record format this build writes, and the major it reads.
-pub const FORMAT: [u16; 2] = [1, 0];
+pub const FORMAT: [u16; 2] = [1, 1];
 
 /// What a holder is, for the next one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +59,9 @@ pub struct Record {
     pub terms: Vec<Term>,
     pub closing: Vec<Closing>,
     pub leftovers: Vec<Leftover>,
+    /// (record 1.1) Bounded recent-close ring, oldest first, keyed by `(id, created_at)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<Ended>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,9 @@ pub struct Term {
     pub master: Option<i32>,
     pub meta: Value,
     pub exit: Option<Value>,
+    /// (record 1.1) Epoch ms when the program was reaped (`exit.is_some()`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
     pub tree: Value,
     pub killed: bool,
     /// The stored blobs, newest first.
@@ -109,6 +115,16 @@ pub struct Leftover {
     pub pid: i32,
     pub tree: Value,
     pub since: u64,
+}
+
+/// (record 1.1) One entry in the holder's bounded recent-close ring.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ended {
+    pub id: String,
+    pub created_at: u64,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Value>,
 }
 
 impl Record {
@@ -252,6 +268,7 @@ mod tests {
                 master: Some(9),
                 meta: serde_json::json!({"argv": ["/bin/bash"]}),
                 exit: None,
+                ended_at: None,
                 tree: serde_json::json!({"session": 41234}),
                 killed: false,
                 snaps: vec![10, 11],
@@ -275,6 +292,7 @@ mod tests {
                 tree: serde_json::json!({"session": 41400}),
                 since: 1_794_519_000_000,
             }],
+            ended: Vec::new(),
         }
     }
 
@@ -288,8 +306,23 @@ mod tests {
         torn[last] ^= 1;
         assert!(decode(&torn).unwrap_err().contains("CRC"));
         assert!(decode(&b[..b.len() - 1]).unwrap_err().contains("truncated"));
-        assert!(decode_as(&b, 2).unwrap_err().contains("format 1.0; this build reads 2.x"));
+        assert!(
+            decode_as(&b, 2)
+                .unwrap_err()
+                .contains(&format!("format {}.{}; this build reads 2.x", FORMAT[0], FORMAT[1]))
+        );
         assert!(decode(b"G3DBLOB1 something else entirely").unwrap_err().contains("magic"));
+        // (1.1) A record carrying `ended` and `ended_at` round-trips cleanly.
+        let mut r11 = sample();
+        r11.terms[0].ended_at = Some(1_794_519_000_500);
+        r11.ended.push(Ended {
+            id: "t0".into(),
+            created_at: 1_794_518_000_001,
+            at_ms: 1_794_519_000_123,
+            exit: Some(serde_json::json!({"code": 0})),
+        });
+        let b11 = encode(&r11);
+        assert_eq!(decode(&b11).unwrap(), r11);
     }
 
     /// Every record format a release wrote stays decodable (append-only fixtures).

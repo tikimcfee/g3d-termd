@@ -180,6 +180,7 @@ mod tests {
                 viewport: Some(Size { cols: 80, rows: 24 }),
                 state_events: Some(true),
                 suspended: Some(true),
+                last_created_at: Some(1_794_480_000_123),
             }),
             Op::Unsubscribe(HandleOnly { handle: 3 }),
             Op::Take(Take { handle: 3, ..Default::default() }),
@@ -639,6 +640,20 @@ mod tests {
             let r: Request = serde_json::from_value(v.clone()).unwrap();
             assert_eq!(serde_json::to_value(&r).unwrap(), v, "{head}");
         }
+
+        // `no_terminal` with `error.ended` example.
+        let ended_v: serde_json::Value =
+            serde_json::from_str(block(r#"{"req": 27, "ok": false, "error": {"code": "no_terminal""#)).unwrap();
+        let ended: ReplyErr = serde_json::from_value(ended_v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&ended).unwrap(), ended_v);
+        assert_eq!(
+            ended.error.ended.as_deref(),
+            Some(&EndedInfo { at_ms: 1_794_519_127_500, exit: Some(ExitStatus { code: Some(0), signal: None }) })
+        );
+        // 1.9 WireError without `ended` decodes with `ended: None` and omits `"ended"`.
+        let old_nt: WireError = serde_json::from_str(r#"{"code":"no_terminal","message":"gone"}"#).unwrap();
+        assert_eq!(old_nt.ended, None);
+        assert_eq!(serde_json::to_string(&old_nt).unwrap(), r#"{"code":"no_terminal","message":"gone"}"#);
 
         // All closed StateReason variants and future unknown values decode cleanly.
         for (wire, want) in [

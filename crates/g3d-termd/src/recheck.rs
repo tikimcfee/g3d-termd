@@ -126,6 +126,7 @@ mod tests {
                 master: Some(6),
                 meta: json!({}),
                 exit: None,
+                ended_at: None,
                 tree: json!({"session": 100}),
                 killed: false,
                 snaps: vec![],
@@ -140,6 +141,7 @@ mod tests {
                 steps: vec![],
             }],
             leftovers: vec![Leftover { handle: 3, id: "c".into(), pid: 102, tree: json!({"session": 102}), since: 0 }],
+            ended: Vec::new(),
         }
     }
 

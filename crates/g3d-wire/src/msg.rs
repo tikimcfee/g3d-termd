@@ -68,6 +68,10 @@ pub struct Welcome {
     /// (1.1) The holder: its pid and version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HolderInfo>,
+    /// (1.9) This connection's id within the current brain (`>= 1`; restarts at 1 on brain
+    /// restart or upgrade). Matches `OwnerInfo.conn` and `WriterInfo.conn` for this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn: Option<u64>,
 }
 
 /// `WELCOME.holder`.
@@ -1239,6 +1243,10 @@ pub struct SubscribeReply {
     /// (1.9, feature `transient_take`) With a transient lease: its random hex recall token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<String>,
+    /// (1.9) Per-terminal monotonic ownership sequence (`>= 1` per brain), incremented on every
+    /// observable ownership transition before the reply or `EVENT owner` that reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1258,6 +1266,10 @@ pub struct TakeReply {
     /// (1.9, feature `transient_take`) With a transient lease: its random hex recall token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<String>,
+    /// (1.9) Per-terminal monotonic ownership sequence (`>= 1` per brain) after the take; equals
+    /// the matching `EVENT owner.owner_seq` when ownership changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_seq: Option<u64>,
 }
 
 /// (1.9, feature `release`) The `release` reply.
@@ -1266,6 +1278,10 @@ pub struct ReleaseReply {
     pub role: Role,
     pub cols: u16,
     pub rows: u16,
+    /// (1.9) Per-terminal monotonic ownership sequence (`>= 1` per brain) after the release; equals
+    /// the matching `EVENT owner.owner_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_seq: Option<u64>,
 }
 
 /// (1.9, feature `sync`) The `sync` reply: the terminal's output `seq` once earlier input landed.
@@ -1453,6 +1469,15 @@ pub enum Event {
     Owner {
         #[serde(default)]
         owner: Option<OwnerInfo>,
+        /// (1.9) Per-terminal monotonic ownership sequence (`>= 1` per brain), incremented on every
+        /// observable ownership transition before the reply or event that reports it (unchanged on
+        /// subscribe/resync state delivery).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_seq: Option<u64>,
+        /// (1.9) Why ownership changed when not a plain takeover, release, or leave (currently
+        /// `"upgrade"` only when a transient lease ends at an upgrade cut).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// (1.9, feature `writer_meta`) Edge-triggered last writer (`null` when cleared or none).
     Writer {

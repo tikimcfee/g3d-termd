@@ -119,6 +119,7 @@ mod tests {
                 transient: None,
                 generation: None,
                 lease: None,
+                owner_seq: None,
             }
         );
         assert_eq!(encode_json(ty::REPLY, 0, &ReplyOk { req: 2, ok: true, body: &body }), v[3]);
@@ -326,8 +327,14 @@ mod tests {
             Event::Pwd { pwd: "/".into() },
             Event::Role { role: Role::Attach, reason: None },
             Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
-            Event::Owner { owner: Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: true }) },
-            Event::Owner { owner: None },
+            Event::Owner {
+                owner: Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: true }),
+                owner_seq: Some(3),
+                reason: None,
+            },
+            Event::Owner { owner: None, owner_seq: Some(4), reason: None },
+            Event::Owner { owner: None, owner_seq: Some(5), reason: Some("upgrade".into()) },
+            Event::Owner { owner: None, owner_seq: None, reason: None },
             Event::Writer { writer: Some(WriterInfo { conn: 12, client: "example-client/1.0".into() }) },
             Event::Writer { writer: None },
             Event::Lagged { dropped: 9, seq: 10 },
@@ -441,6 +448,7 @@ mod tests {
         let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 9]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
+        assert_eq!(w.conn, Some(12));
         assert_eq!(w.features, DAEMON_FEATURES.map(String::from).to_vec());
         assert_eq!(serde_json::to_value(&w).unwrap(), w_val);
 
@@ -455,8 +463,8 @@ mod tests {
         let take_rep: TakeReply = serde_json::from_value(take_rep_v.clone()).unwrap();
         assert_eq!(serde_json::to_value(ReplyOk { req: 6, ok: true, body: &take_rep }).unwrap(), take_rep_v);
         assert_eq!(
-            (take_rep.cols, take_rep.rows, take_rep.transient, take_rep.generation),
-            (Some(120), Some(40), Some(true), Some(2))
+            (take_rep.cols, take_rep.rows, take_rep.transient, take_rep.generation, take_rep.owner_seq),
+            (Some(120), Some(40), Some(true), Some(2), Some(3))
         );
         assert!(take_rep.lease.is_some());
 
@@ -476,6 +484,7 @@ mod tests {
 
         let rel_rep_v: serde_json::Value = serde_json::from_str(block(r#"{"req": 22, "ok": true"#)).unwrap();
         let rel_rep: ReleaseReply = serde_json::from_value(rel_rep_v.clone()).unwrap();
+        assert_eq!(rel_rep.owner_seq, Some(4));
         assert_eq!(serde_json::to_value(ReplyOk { req: 22, ok: true, body: &rel_rep }).unwrap(), rel_rep_v);
 
         // viewport request.
@@ -492,24 +501,61 @@ mod tests {
         let sy_rep: SyncReply = serde_json::from_value(sy_rep_v.clone()).unwrap();
         assert_eq!(serde_json::to_value(ReplyOk { req: 24, ok: true, body: &sy_rep }).unwrap(), sy_rep_v);
 
-        // 1.8 replies without the new optional fields still decode.
+        // 1.8 and earlier 1.9 replies/events without the optional fields still decode.
+        let old_welcome: Welcome =
+            serde_json::from_str(r#"{"proto":[1,8],"daemon":"d","engine":"e","features":[],"max_frame":1024}"#)
+                .unwrap();
+        assert_eq!(old_welcome.conn, None);
+        let old_sub: SubscribeReply =
+            serde_json::from_str(r#"{"handle":7,"role":"attach","seq":1,"cols":80,"rows":24}"#).unwrap();
+        assert_eq!(old_sub.owner_seq, None);
         let old_take: TakeReply = serde_json::from_str(r#"{"role":"own"}"#).unwrap();
         assert_eq!(
             old_take,
-            TakeReply { role: Role::Own, cols: None, rows: None, transient: None, generation: None, lease: None }
+            TakeReply {
+                role: Role::Own,
+                cols: None,
+                rows: None,
+                transient: None,
+                generation: None,
+                lease: None,
+                owner_seq: None,
+            }
+        );
+        let old_rel: ReleaseReply = serde_json::from_str(r#"{"role":"attach","cols":80,"rows":24}"#).unwrap();
+        assert_eq!(old_rel, ReleaseReply { role: Role::Attach, cols: 80, rows: 24, owner_seq: None });
+        let old_owner_null: Event = serde_json::from_str(r#"{"ev":"owner","owner":null}"#).unwrap();
+        assert_eq!(old_owner_null, Event::Owner { owner: None, owner_seq: None, reason: None });
+        let old_owner_some: Event =
+            serde_json::from_str(r#"{"ev":"owner","owner":{"conn":12,"client":"c","transient":false}}"#).unwrap();
+        assert_eq!(
+            old_owner_some,
+            Event::Owner {
+                owner: Some(OwnerInfo { conn: 12, client: "c".into(), transient: false }),
+                owner_seq: None,
+                reason: None,
+            }
         );
         let old_err: WireError = serde_json::from_str(r#"{"code":"not_owner","message":"m"}"#).unwrap();
         assert_eq!(old_err.owner, None);
 
         // EVENT owner, EVENT writer, and EVENT role with reason examples (including explicit `null`).
         let ev_lines: Vec<&str> = block(r#"{"ev": "owner", "owner": {"conn""#).lines().collect();
-        assert_eq!(ev_lines.len(), 5, "{ev_lines:?}");
+        assert_eq!(ev_lines.len(), 6, "{ev_lines:?}");
         for l in &ev_lines {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             let ev: Event = serde_json::from_value(v.clone()).unwrap();
             assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
         }
-        assert_eq!(serde_json::to_string(&Event::Owner { owner: None }).unwrap(), r#"{"ev":"owner","owner":null}"#);
+        assert_eq!(
+            serde_json::to_string(&Event::Owner { owner: None, owner_seq: None, reason: None }).unwrap(),
+            r#"{"ev":"owner","owner":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::Owner { owner: None, owner_seq: Some(5), reason: Some("upgrade".into()) })
+                .unwrap(),
+            r#"{"ev":"owner","owner":null,"owner_seq":5,"reason":"upgrade"}"#
+        );
         assert_eq!(serde_json::to_string(&Event::Writer { writer: None }).unwrap(), r#"{"ev":"writer","writer":null}"#);
         assert_eq!(
             serde_json::to_string(&Event::Role { role: Role::Attach, reason: None }).unwrap(),

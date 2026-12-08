@@ -31,9 +31,10 @@ marked **(1.9)** is new in 1.9: vacant-only ownership checks (`if_vacant` on `su
 code `no_lease`, feature `lease_recall`), releasing ownership in place
 (`release`, feature `release`), advisory subscriber viewports (`viewport`, feature `viewport`),
 input-ordered barriers (`sync`, feature `sync`), sanitized `HELLO.client`, live owner metadata and
-`owner` events (`owner_meta`), edge-triggered `writer` events and `last_writer` (`writer_meta`), and
-timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). The daemon speaks all of 1.9
-and announces `proto` `[1, 9]`.
+`owner` events (`owner_meta`), per-connection `WELCOME.conn`, per-terminal monotonic `owner_seq`
+(and cut `reason: "upgrade"` on `EVENT owner`), edge-triggered `writer` events and `last_writer`
+(`writer_meta`), and timerless `mouse_grab` with per-connection `last_cell` (`mouse_grab`). The
+daemon speaks all of 1.9 and announces `proto` `[1, 9]`.
 
 ## At a glance
 
@@ -203,7 +204,7 @@ The daemon replies `WELCOME`:
 ```json
 {"proto": [1, 9], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
- "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
+ "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
  "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab"], "max_frame": 16777216}
 ```
 
@@ -215,6 +216,9 @@ The daemon replies `WELCOME`:
 - `generation` (1.1): which brain this is in the holder's life: 1 for the first, +1 for each
   restart or upgrade.
 - `holder` (1.1): the holder's `pid` and `version`.
+- `conn` (1.9): this connection's numeric id within the current brain (`>= 1`; restarts at 1 on
+  brain restart or upgrade). Matches `OwnerInfo.conn` and `WriterInfo.conn` for this connection;
+  pair with `generation` across upgrades. Optional, gated on presence.
 - `features`: what this daemon supports beyond the 1.0 core. A client checks a feature
   before using it. Known features: `raw`, `view`, `capture` (all in 1.0), `status`,
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
@@ -473,7 +477,9 @@ terminal as one whose owner went away, and take it back.)
 Reply, then frames, in this order:
 
 1. `REPLY` `{"req": 4, "ok": true, "handle": 7, "role": "attach", "seq": 18211, "cols": 80, "rows": 24}`
-   (the size after any `cols`/`rows` you gave). (1.9) When `role` is `"own"`, the reply also carries
+   (the size after any `cols`/`rows` you gave). (1.9) The reply also carries `owner_seq` (this
+   terminal's per-brain monotonic ownership sequence, starting at 1, incremented before the reply
+   when `role` is `"own"` and unchanged for `"attach"`/`"watch"`), and when `role` is `"own"`,
    `transient`, `generation`, and (when `transient` is `true`) `lease`.
 2. With `mode: "raw"`, one `REPAINT` at that `seq`.
 3. The terminal's state as events, so a client learns it without waiting for a change:
@@ -515,10 +521,14 @@ Makes this connection's `attach` subscription the owner (a `watch` subscription 
 Reply:
 
 ```json
-{"req": 6, "ok": true, "role": "own", "cols": 120, "rows": 40, "transient": true, "generation": 2, "lease": "a1b2c3d4e5f60718293a4b5c6d7e8f90"}
+{"req": 6, "ok": true, "role": "own", "cols": 120, "rows": 40, "transient": true, "generation": 2, "lease": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "owner_seq": 3}
 ```
 
-(`lease` is present only when `transient` is `true`; a 1.8 daemon answers `{"req": 6, "ok": true, "role": "own"}`.) Refusal when `if_vacant` is `true` and another connection owns the terminal:
+(`lease` is present only when `transient` is `true`; `owner_seq` is the terminal's per-brain
+monotonic ownership sequence after the take — incremented before the reply when ownership or
+`transient` changed so it equals the matching `EVENT owner.owner_seq`, and unchanged on a no-op
+self re-take; a 1.8 daemon answers `{"req": 6, "ok": true, "role": "own"}`.) Refusal when
+`if_vacant` is `true` and another connection owns the terminal:
 
 ```json
 {"req": 6, "ok": false, "error": {"code": "owned", "message": "terminal \"t1\" is owned by another connection", "owner": {"conn": 12, "client": "example-client/1.0", "transient": false}}}
@@ -575,8 +585,10 @@ Feature `release`. Gives up ownership in place, demoting this connection's `own`
 ```
 
 ```json
-{"req": 22, "ok": true, "role": "attach", "cols": 120, "rows": 40}
+{"req": 22, "ok": true, "role": "attach", "cols": 120, "rows": 40, "owner_seq": 4}
 ```
+
+(`owner_seq` is incremented before the reply and equals the matching `EVENT owner.owner_seq`.)
 
 - For a **durable** owner: ownership becomes vacant and the PTY size stays put unless `restore`
   is given (1 to 4096 each).
@@ -1386,7 +1398,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
 | `role` | `role`, optional `reason` | your role changed (another client took ownership, or (1.9) `release`/reinstatement, or an upgrade cut ending a transient lease, which carries `"reason": "upgrade"`; `reason` is omitted on other transitions and ignored by 1.8 clients) |
-| `owner` | `owner` (`{"conn", "client", "transient"}` or `null`) | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync |
+| `owner` | `owner` (`{"conn", "client", "transient"}` or `null`), `owner_seq`, optional `reason` | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync (without incrementing `owner_seq`). `owner_seq` starts at 1 per brain and increments once per observable ownership transition before the reply or event reporting it (unchanged on no-op self re-take and `resize`; compare `(WELCOME.generation, owner_seq)` across upgrades, since both `WELCOME.conn` and `owner_seq` restart in a new brain). `reason` is `"upgrade"` only when a transient lease ends at an upgrade cut, and omitted otherwise |
 | `writer` | `writer` (`{"conn", "client"}` or `null`) | (1.9, feature `writer_meta`) edge-triggered last interactive writer: sent when a different connection writes (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; not focus-only `\x1b[I`/`\x1b[O`, wheel, or daemon query replies), and as `null` when that writer unsubscribes, disconnects or the terminal closes (before `exit`/`closed`); no decay timer and no rate limit; also sent as current state (`WriterInfo` or `null`) on subscribe and after a lag resync |
 | `lagged` | `dropped` (bytes), `seq` | you fell behind and were resynced (see [Flow control](#flow-control)) |
 | `exit` | `code` or `signal`, `seq` | the program exited; `seq` is the end of its output. `code` is its exit status; `signal`, the name of the signal that ended it, without `SIG` (`"HUP"`). Only the one that applies is present; the other is absent, not `null`. Both are absent if termd couldn't learn the status |
@@ -1415,8 +1427,9 @@ subscribe).
 (1.9) `owner`, `writer`, and `role` (with `reason`) event payloads (one per line):
 
 ```json
-{"ev": "owner", "owner": {"conn": 12, "client": "example-client/1.0", "transient": true}}
-{"ev": "owner", "owner": null}
+{"ev": "owner", "owner": {"conn": 12, "client": "example-client/1.0", "transient": true}, "owner_seq": 3}
+{"ev": "owner", "owner": null, "owner_seq": 4}
+{"ev": "owner", "owner": null, "owner_seq": 5, "reason": "upgrade"}
 {"ev": "writer", "writer": {"conn": 12, "client": "example-client/1.0"}}
 {"ev": "writer", "writer": null}
 {"ev": "role", "role": "attach", "reason": "upgrade"}
@@ -1774,7 +1787,13 @@ writes, and send keystrokes as `INPUT`.
   `sync` (`{handle}` → `{ok, seq}`), ordered strictly behind earlier input and open streaming
   pastes on `mode: "none"` too without blocking the connection (feature `sync`); sanitized
   `HELLO.client` (128 UTF-8 bytes, controls/bidi/format stripped); `EVENT owner` (before `size`,
-  plus subscribe/resync and `list`/`status`, feature `owner_meta`); edge-triggered `EVENT writer`
+  plus subscribe/resync and `list`/`status`, feature `owner_meta`); optional `WELCOME.conn` (this
+  connection's per-brain `ConnId`), per-terminal monotonic `owner_seq` (starting at 1 per brain,
+  incremented once per observable ownership transition before the reply or event on `subscribe`,
+  `take`, `release` replies and `EVENT owner`, unchanged on subscribe/resync state delivery, self
+  re-take, and `resize`, compared with `WELCOME.generation` across upgrades), and optional
+  `reason: "upgrade"` on `EVENT owner` at an upgrade cut (all gated on presence, no new feature);
+  edge-triggered `EVENT writer`
   and `status.last_writer` without timers (feature `writer_meta`); and timerless `mouse_grab` with
   per-connection `last_cell` (feature `mouse_grab`). Additive: a 1.8 client never sends the new
   fields or ops and ignores the new events and fields, so it is served as before.

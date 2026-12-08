@@ -905,6 +905,7 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             instance: Some(hw.instance.clone()),
             generation: Some(hw.generation),
             holder: Some(HolderInfo { pid: hw.holder_pid, version: hw.holder_version.clone() }),
+            conn: Some(c.id),
         };
         c.out.frame(frame::encode_json(ty::WELCOME, 0, &w));
         return Flow::Continue;

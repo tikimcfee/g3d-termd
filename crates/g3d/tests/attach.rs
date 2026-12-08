@@ -1012,6 +1012,7 @@ fn attach_exits_on_exiting_without_reconnecting() {
             instance: Some("inst-exiting-001".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
 
@@ -1027,6 +1028,7 @@ fn attach_exits_on_exiting_without_reconnecting() {
             transient: None,
             generation: None,
             lease: None,
+            owner_seq: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply })).unwrap();
         let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
@@ -1138,6 +1140,7 @@ fn reconnect_exiting_ends_attach_watch_and_status_cleanly() {
             instance: Some("inst-redial-exit".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         }
     }
 
@@ -1185,6 +1188,7 @@ fn reconnect_exiting_ends_attach_watch_and_status_cleanly() {
                 transient: None,
                 generation: None,
                 lease: None,
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply }))
                 .unwrap();
@@ -1556,6 +1560,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
             instance: Some("inst-rel".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         s.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
 
@@ -1579,6 +1584,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
             transient: Some(true),
             generation: Some(1),
             lease: Some("lease-tok-1".into()),
+            owner_seq: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
         s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY")).unwrap();
@@ -1596,7 +1602,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
         // Hold the reply until the test verifies g3d has NOT exited yet.
         got_release_tx.send(()).unwrap();
         send_reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let rr = ReleaseReply { role: Role::Attach, cols: 120, rows: 35 };
+        let rr = ReleaseReply { role: Role::Attach, cols: 120, rows: 35, owner_seq: None };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: rel_req.req, ok: true, body: &rr })).unwrap();
     });
 
@@ -1759,6 +1765,7 @@ fn attach_restore_and_if_vacant_arg_errors_and_1_8_fallback() {
             instance: Some("inst-18".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
 
         // Connection 1: `--take --if-vacant` -> client must disconnect right after WELCOME.
@@ -1830,6 +1837,7 @@ fn attach_restore_and_if_vacant_arg_errors_and_1_8_fallback() {
                 transient: None,
                 generation: None,
                 lease: None,
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: sub_req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2341,6 +2349,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
             instance: Some("inst-18-det".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         let list_reply = ListReply {
             terminals: vec![TermInfo {
@@ -2368,6 +2377,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
             transient: None,
             generation: None,
             lease: None,
+            owner_seq: None,
         };
 
         // Conn 1: 1.8 fallback `resize` followed by immediate EOF (connection drop before reply).
@@ -2442,6 +2452,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
                 instance: Some("inst-19-det".into()),
                 generation: Some(1),
                 holder: None,
+                conn: None,
             };
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_19)).unwrap();
 
@@ -2456,6 +2467,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
                 transient: Some(true),
                 generation: Some(1),
                 lease: Some("tok-eof".into()),
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2536,6 +2548,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
             instance: Some("inst-19-hang".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         let welcome_18 = Welcome {
             proto: [1, 8],
@@ -2548,6 +2561,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
             instance: Some("inst-18-hang".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         let list_reply = ListReply {
             terminals: vec![TermInfo {
@@ -2584,6 +2598,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
                 transient: Some(true),
                 generation: Some(1),
                 lease: Some("tok-hang".into()),
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2616,6 +2631,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
                 transient: None,
                 generation: None,
                 lease: None,
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2753,6 +2769,7 @@ fn attach_stdout_write_error_goes_through_leave() {
             instance: Some("inst-out".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
         let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
@@ -2766,6 +2783,7 @@ fn attach_stdout_write_error_goes_through_leave() {
             transient: Some(true),
             generation: Some(1),
             lease: Some("tok-out".into()),
+            owner_seq: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
         // Empty REPAINT produces no stdout write, so `EVENT role` runs first and queues the
@@ -2912,6 +2930,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
             instance: Some("inst-18-sig".into()),
             generation: Some(1),
             holder: None,
+            conn: None,
         };
         let list_reply = ListReply {
             terminals: vec![TermInfo {
@@ -2939,6 +2958,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
             transient: None,
             generation: None,
             lease: None,
+            owner_seq: None,
         };
 
         let handshake_18 = |ln: &UnixListener| {
@@ -3014,6 +3034,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
                 instance: Some("inst-19-sig".into()),
                 generation: Some(1),
                 holder: None,
+                conn: None,
             };
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_19)).unwrap();
             let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
@@ -3027,6 +3048,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
                 transient: Some(true),
                 generation: Some(1),
                 lease: Some("tok-sig".into()),
+                owner_seq: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))

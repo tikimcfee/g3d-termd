@@ -805,6 +805,9 @@ struct Owner {
     /// (1.9, feature `mouse_grab`) Output scanner catching DECRST of mouse tracking modes even
     /// when disabled and re-enabled within one PTY read.
     mouse_reset: mouse::MouseResetScanner,
+    /// (1.9) Per-terminal monotonic ownership sequence, starting at 1 per brain and incremented
+    /// once on every observable ownership transition before the reply or `EVENT owner` reporting it.
+    owner_seq: u64,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1158,6 +1161,7 @@ impl Owner {
             mouse_grab: None,
             cut_released: Vec::new(),
             mouse_reset: mouse::MouseResetScanner::new(),
+            owner_seq: 1,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
@@ -1696,7 +1700,7 @@ impl Owner {
             self.event_to(i, false, &Event::Pwd { pwd: self.pwd.clone() });
         }
         let owner = self.current_owner();
-        self.event_to(i, false, &Event::Owner { owner });
+        self.event_to(i, false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: None });
         let writer = self.last_writer.clone();
         self.event_to(i, false, &Event::Writer { writer });
     }
@@ -1857,8 +1861,9 @@ impl Owner {
             self.subs[j].conn
         });
         self.update_counts();
+        self.owner_seq += 1;
         let owner = self.current_owner();
-        self.event_all(false, &Event::Owner { owner });
+        self.event_all(false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: None });
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -1896,8 +1901,9 @@ impl Owner {
             self.reinstate_owner(j);
         }
         self.update_counts();
+        self.owner_seq += 1;
         let owner = self.current_owner();
-        self.event_all(false, &Event::Owner { owner });
+        self.event_all(false, &Event::Owner { owner, owner_seq: Some(self.owner_seq), reason: Some("upgrade".into()) });
         if let Some(r) = resized {
             self.announce_size(r);
         }
@@ -2108,11 +2114,15 @@ impl Owner {
                         self.last_lease = None;
                         self.demote_owners(None, None);
                     }
+                    self.owner_seq += 1;
                     let new_owner = OwnerInfo { conn, client: client.clone(), transient };
                     // Publish `TermInfo.owner` before queuing `EVENT owner` so a subscriber that
                     // calls `list` upon receiving the event sees the new owner.
                     self.tref.info.lock().unwrap().owner = Some(new_owner.clone());
-                    self.event_all(false, &Event::Owner { owner: Some(new_owner) });
+                    self.event_all(
+                        false,
+                        &Event::Owner { owner: Some(new_owner), owner_seq: Some(self.owner_seq), reason: None },
+                    );
                 }
                 if let Some(r) = resized {
                     self.announce_size(r);
@@ -2155,6 +2165,7 @@ impl Owner {
                         transient: reply_transient,
                         generation: reply_gen,
                         lease: reply_lease,
+                        owner_seq: Some(self.owner_seq),
                     },
                 );
                 if s.mode == Mode::Raw {
@@ -2176,7 +2187,11 @@ impl Owner {
                     } else {
                         self.update_counts();
                         if was_owner {
-                            self.event_all(false, &Event::Owner { owner: None });
+                            self.owner_seq += 1;
+                            self.event_all(
+                                false,
+                                &Event::Owner { owner: None, owner_seq: Some(self.owner_seq), reason: None },
+                            );
                         }
                     }
                     reply_ok(out, req, &Empty {});
@@ -2200,7 +2215,11 @@ impl Owner {
                     } else {
                         self.update_counts();
                         if was_owner {
-                            self.event_all(false, &Event::Owner { owner: None });
+                            self.owner_seq += 1;
+                            self.event_all(
+                                false,
+                                &Event::Owner { owner: None, owner_seq: Some(self.owner_seq), reason: None },
+                            );
                         }
                     }
                 }
@@ -2299,6 +2318,10 @@ impl Owner {
                 }
                 self.update_counts();
                 let after_owner = self.current_owner();
+                let owner_changed = after_owner != before_owner;
+                if owner_changed {
+                    self.owner_seq += 1;
+                }
                 let (cols, rows) = self.cols_rows();
                 let (reply_transient, reply_lease) = match &self.lease {
                     Some(l) => (true, Some(l.token.clone())),
@@ -2314,10 +2337,14 @@ impl Owner {
                         transient: Some(reply_transient),
                         generation: Some(generation),
                         lease: reply_lease,
+                        owner_seq: Some(self.owner_seq),
                     },
                 );
-                if after_owner != before_owner {
-                    self.event_all(false, &Event::Owner { owner: after_owner });
+                if owner_changed {
+                    self.event_all(
+                        false,
+                        &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
+                    );
                 }
                 if let Some(r) = resized {
                     self.announce_size(r);
@@ -2373,9 +2400,13 @@ impl Owner {
                     self.reinstate_owner(j);
                 }
                 self.update_counts();
+                self.owner_seq += 1;
                 let after_owner = self.current_owner();
-                reply_ok(out, req, &ReleaseReply { role: Role::Attach, cols, rows });
-                self.event_all(false, &Event::Owner { owner: after_owner });
+                reply_ok(out, req, &ReleaseReply { role: Role::Attach, cols, rows, owner_seq: Some(self.owner_seq) });
+                self.event_all(
+                    false,
+                    &Event::Owner { owner: after_owner, owner_seq: Some(self.owner_seq), reason: None },
+                );
                 if let Some(r) = resized {
                     self.announce_size(r);
                 }

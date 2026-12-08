@@ -2222,8 +2222,15 @@ Protocol **1.9** builds on this rule with zero timers:
 - **Sanitized `HELLO.client`, `EVENT owner`, `EVENT writer`, and timerless `mouse_grab`**
   (`owner_meta`, `writer_meta`, `mouse_grab`): `HELLO.client` is sanitized once at handshake (C0/C1,
   DEL, Unicode bidi/format and line/paragraph separators stripped, clipped to 128 UTF-8 bytes on a
-  char boundary). `EVENT owner` is emitted on subscribe, lag resync, and every ownership transition
-  strictly before `EVENT size`, and surfaced in `list` and `status`. `last_writer` updates on
+  char boundary). `WELCOME.conn` reports this connection's per-brain `ConnId` (`>= 1`, restarting on
+  brain restart/upgrade), matching `OwnerInfo.conn` and `WriterInfo.conn`. Each terminal keeps a
+  per-brain monotonic `owner_seq` starting at `1`, incremented once on every observable ownership
+  transition before the reply (`subscribe`/`take`/`release`) or `EVENT owner` that reports it (not
+  incremented on `send_state` subscribe/resync delivery, no-op self re-take, or `resize`), so
+  clients with separate screen and input channels can order cross-channel ownership state by
+  `(WELCOME.generation, owner_seq)`. `EVENT owner` is emitted on subscribe, lag resync, and every
+  ownership transition strictly before `EVENT size`, carrying `reason: "upgrade"` only when
+  `restore_lease_on_cut` ends a transient lease, and surfaced in `list` and `status`. `last_writer` updates on
   interactive writes (`INPUT` excluding focus-only `\x1b[I`/`\x1b[O`, `key`, `paste`, non-wheel
   `mouse` press; never daemon query replies or wheel), clears on `unsubscribe`/`Detach`/close, and
   emits edge-triggered `EVENT writer` (plus current state in `send_state`) with zero timers. Each

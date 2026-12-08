@@ -2719,7 +2719,8 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
                 let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
                 assert_eq!(h.req, rel_req);
                 let rep: ReleaseReply = serde_json::from_slice(&f.payload).unwrap();
-                assert_eq!(rep, ReleaseReply { role: Role::Attach, cols: 127, rows: 40 });
+                assert_eq!((rep.role, rep.cols, rep.rows), (Role::Attach, 127, 40));
+                assert!(rep.owner_seq.is_some());
                 b_order.push("reply");
             }
             ty::EVENT => {
@@ -2764,7 +2765,8 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
 
     // Durable `release` without `restore` keeps size and leaves ownership vacant.
     let rel_a: ReleaseReply = a.request(Op::Release(Release { handle: sa.handle, restore: None })).unwrap();
-    assert_eq!(rel_a, ReleaseReply { role: Role::Attach, cols: 127, rows: 40 });
+    assert_eq!((rel_a.role, rel_a.cols, rel_a.rows), (Role::Attach, 127, 40));
+    assert!(rel_a.owner_seq.is_some());
     let l: ListReply = a.request(Op::List).unwrap();
     assert_eq!(l.terminals[0].subscribers.own, 0);
 
@@ -2789,7 +2791,8 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
     // Durable `release` WITH explicit `restore` resizes and leaves vacant.
     let rel_c: ReleaseReply =
         c.request(Op::Release(Release { handle: sc.handle, restore: Some(Size { cols: 100, rows: 30 }) })).unwrap();
-    assert_eq!(rel_c, ReleaseReply { role: Role::Attach, cols: 100, rows: 30 });
+    assert_eq!((rel_c.role, rel_c.cols, rel_c.rows), (Role::Attach, 100, 30));
+    assert!(rel_c.owner_seq.is_some());
     assert_eq!(term_size(&mut a, "t"), (100, 30));
 
     // Durable `Detach` never restores size.
@@ -2923,7 +2926,8 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
 
     // Explicit `release` restores 120x35, reinstates wall, and clears `last_lease`.
     let rel: ReleaseReply = reconn.request(Op::Release(Release { handle: sr2.handle, restore: None })).unwrap();
-    assert_eq!(rel, ReleaseReply { role: Role::Attach, cols: 120, rows: 35 });
+    assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 120, 35));
+    assert!(rel.owner_seq.is_some());
     let err = wire_err(
         reconn
             .request::<TakeReply>(Op::Take(Take {
@@ -3145,7 +3149,8 @@ fn protocol_1_9_chained_transients_self_resize_and_durable_guard() {
     // C releases -> restores original 120x36 and reinstates original durable owner A (not B!).
     let mut a_seen = Seen::default();
     let rel: ReleaseReply = c.request(Op::Release(Release { handle: sc.handle, restore: None })).unwrap();
-    assert_eq!(rel, ReleaseReply { role: Role::Attach, cols: 120, rows: 36 });
+    assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 120, 36));
+    assert!(rel.owner_seq.is_some());
     read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own, reason: None }));
 
     // Edge case: A (original durable owner) takes transiently while B holds transient lease ->
@@ -3169,7 +3174,8 @@ fn protocol_1_9_chained_transients_self_resize_and_durable_guard() {
         }))
         .unwrap();
     let rel_a: ReleaseReply = a.request(Op::Release(Release { handle: sa.handle, restore: None })).unwrap();
-    assert_eq!(rel_a, ReleaseReply { role: Role::Attach, cols: 120, rows: 36 });
+    assert_eq!((rel_a.role, rel_a.cols, rel_a.rows), (Role::Attach, 120, 36));
+    assert!(rel_a.owner_seq.is_some());
     assert_eq!(a.request::<ListReply>(Op::List).unwrap().terminals[0].subscribers.own, 0);
 
     // Transient lessee promoting itself to durable clears the lease: subsequent Detach does not restore.
@@ -4192,7 +4198,7 @@ fn hello_client_sanitized_bidi_controls_and_128_byte_boundary() {
     let _: SyncReply = dirty_cli.request(Op::Sync(HandleOnly { handle: sd.handle })).unwrap();
 
     read_until(&mut obs, &mut obs_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == want_126))
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == want_126))
             && s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == want_126))
     });
 
@@ -4256,7 +4262,8 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let _so: SubscribeReply = obs.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
     let mut obs_seen = Seen::default();
     read_until(&mut obs, &mut obs_seen, 5, |s| {
-        s.events.contains(&Event::Owner { owner: None }) && s.events.contains(&Event::Writer { writer: None })
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, .. }))
+            && s.events.contains(&Event::Writer { writer: None })
     });
     assert_eq!(obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner, None);
     assert_eq!(obs.request::<StatusReply>(Op::Status).unwrap().status.terminals[0].owner, None);
@@ -4268,7 +4275,9 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
     let mut a_seen = Seen::default();
     read_until(&mut a, &mut a_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        s.events
+            .iter()
+            .any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
     });
     read_until(&mut obs, &mut obs_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
@@ -4276,7 +4285,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let ow_pos = obs_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
         .unwrap();
     let sz_pos = obs_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(ow_pos < sz_pos, "Owner must precede Size on subscribe(own): {:?}", obs_seen.events);
@@ -4317,7 +4326,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b" && o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "phone-b" && o.transient))
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on transient take: {:?}", a_seen.events);
@@ -4326,13 +4335,15 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     a_seen.events.clear();
     let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, ..Default::default() })).unwrap();
     read_until(&mut a, &mut a_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b" && !o.transient))
+        s.events
+            .iter()
+            .any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "phone-b" && !o.transient))
     });
 
     // Durable `release` emits `Owner { owner: None }` and `list`/`status` show vacant.
     a_seen.events.clear();
     let _: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
-    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, .. })));
     assert_eq!(obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner, None);
 
     // 4. Transient `release` (B2 over A) -> A hears `Role(Own) < Owner(A, false) < Size(120x35)`.
@@ -4361,7 +4372,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on transient release: {:?}", a_seen.events);
@@ -4384,7 +4395,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on EOF restore: {:?}", a_seen.events);
@@ -4405,7 +4416,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b3" && o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "phone-b3" && o.transient))
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on recall: {:?}", a_seen.events);
@@ -4453,7 +4464,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     a_seen.events.clear();
     let mut b3_seen = Seen::default();
     read_until(&mut b3, &mut b3_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "phone-b3"))
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "phone-b3"))
     });
     b3_seen.events.clear();
 
@@ -4474,7 +4485,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = a_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
         .unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (A): {:?}", a_seen.events);
@@ -4490,7 +4501,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let o_pos = b3_seen
         .events
         .iter()
-        .position(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a" && !o.transient))
+        .position(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a" && !o.transient))
         .unwrap();
     let s_pos = b3_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < o_pos && o_pos < s_pos, "Role < Owner < Size on cut (B3): {:?}", b3_seen.events);
@@ -4511,7 +4522,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     let _ = obs.take_backlog();
     obs_seen.events.clear();
     let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
-    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, .. })));
     assert_eq!(
         obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner,
         None,
@@ -4556,7 +4567,9 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
             return false;
         };
         let after = &s.events[p + 1..];
-        after.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "flood-owner" && !o.transient))
+        after
+            .iter()
+            .any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "flood-owner" && !o.transient))
             && after.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.client == "flood-owner"))
     });
 }
@@ -5622,7 +5635,7 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     create(&mut obs, "t", &["sleep", "100"], 120, 35);
     let _so: SubscribeReply = obs.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
     let mut obs_seen = Seen::default();
-    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    read_until(&mut obs, &mut obs_seen, 5, |s| s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, .. })));
 
     // Assert no Role / Owner / Size events were emitted on `obs` (ordered via Ping barrier).
     let assert_no_events = |obs: &mut Client, what: &str| {
@@ -5652,7 +5665,7 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     wall.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let sw: SubscribeReply = wall.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
     read_until(&mut obs, &mut obs_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "wall-a"))
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "wall-a"))
     });
 
     // 1. Validation: `recall: true` without `transient` or without `lease` -> `bad_request`.
@@ -5900,7 +5913,9 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     assert_eq!(term_size(&mut obs2, "t"), (90, 30));
     let _so2: SubscribeReply = obs2.request(sub_req("t", Mode::None, Role::Watch, None, None)).unwrap();
     let mut obs2_seen = Seen::default();
-    read_until(&mut obs2, &mut obs2_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    read_until(&mut obs2, &mut obs2_seen, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: None, .. }))
+    });
 
     // 7a. Generation changed while vacant: STILL refuses `no_lease` (never takes afresh!).
     let mut b4 = Client::connect(&d.socket, "mux-b4").unwrap();
@@ -5929,7 +5944,7 @@ fn protocol_1_9_take_recall_only_and_no_lease() {
     let _sc2: SubscribeReply = c2.request(sub_req("t", Mode::None, Role::Own, None, None)).unwrap();
     obs2_seen.events.clear();
     read_until(&mut obs2, &mut obs2_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o) } if o.client == "viewer-c2"))
+        s.events.iter().any(|e| matches!(e, Event::Owner { owner: Some(o), .. } if o.client == "viewer-c2"))
     });
     let _ = obs2.take_backlog();
     assert_eq!(

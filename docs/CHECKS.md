@@ -49,7 +49,11 @@ temporary directory.
   ordered behind `INPUT` errors, own stalled streaming paste and another writer's open streaming
   paste without blocking the connection or EOF restore, sanitized `HELLO.client` (controls/bidi/
   128-byte char boundary), `EVENT owner` on subscribe/resync/every transition strictly before `size`
-  and in `list`/`status`, edge-triggered `EVENT writer` + `status.last_writer` excluding focus-only
+  and in `list`/`status`, `WELCOME.conn` matching `OwnerInfo.conn` and `WriterInfo.conn`,
+  per-terminal monotonic `owner_seq` (starting at 1 per brain, incrementing once per observable
+  ownership transition before replies and `EVENT owner`, matching across reply and event, unchanged
+  on `send_state`/self re-take/`resize`, resetting alongside `WELCOME.conn` on `upgrade`, plus
+  `reason: "upgrade"` on cut `EVENT owner`), edge-triggered `EVENT writer` + `status.last_writer` excluding focus-only
   reports, wheel and daemon query replies, timerless `mouse_grab` with per-connection `last_cell`
   and synthesized releases on EOF/`SIGKILL`/takeover/cut — including failed and successful
   upgrades with a grab held, per-button `cut_released` across a failed upgrade, level-switch

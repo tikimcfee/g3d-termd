@@ -361,6 +361,7 @@ impl Client {
                 instance: None,
                 generation: None,
                 holder: None,
+                conn: None,
             },
         };
         let f = match (c.read_frame(), wrote) {
@@ -679,6 +680,7 @@ mod tests {
                 instance: Some("inst-1".into()),
                 generation: Some(1),
                 holder: None,
+                conn: None,
             };
             s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
         });

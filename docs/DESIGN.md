@@ -50,7 +50,10 @@ What the first daemon had, and where it departs from the plan below:
   makes a process's first n hold-link sends with fds fail with `EMSGSIZE`, as macOS fails them
   while the peer hasn't read (the link-full test); `G3D_TERMD_TEST_SEND_REFUSE=<name>:<n>` makes
   the holder's send of that message with more than n fds fail with `EINVAL` (the refused-send
-  tests). The scrub removes these from programs' environments.
+  tests); `G3D_TERMD_TEST_HOLD_2_3=1` lowers the holder's advertised hold minor to `2.3` (the
+  mixed-version brain-only upgrade test); and `G3D_TERMD_TEST_STRIP_CREATED_AT_FILE` omits
+  `created_at` from restored terminal metadata while that file exists (the pre-1.10 restore test).
+  The scrub removes these from programs' environments.
   `exit` carries a signal by name. `on_xtversion` answers `g3d-termd <version>`.
 - **Client** (`crates/g3d`): `attach` (raw tty, query filter, `Ctrl-\` twice to detach,
   `--take` owns the size and follows `SIGWINCH`), `watch` (`Ctrl-C` or the detach chord
@@ -166,9 +169,14 @@ stored blobs newest first), `terms_done`, `go`, `spawned`, `exited`, `candidate`
 and `leftover_gone`, `welcome`'s `trees`, `leftovers`, `upgrades` and `upgrade_failed`, and
 `upgrade` and `candidate` with `holder` (its re-exec). Hold 2.3 adds the holder's answer to each
 `snapshot`: `snapshot_kept` or `snapshot_lost` (no descriptor for it), with the terminal's handle
-and the screen's `seq`. A minor only adds: the holder sends them to a brain whose `hello` says 2.3
-or later, and a 2.3 brain under an older holder (a brain upgraded before its holder) hears
-neither and takes a screen it sent as saved, as before.
+and the screen's `seq`. Hold 2.4 (and holder record 1.1, backward-compatible with 1.0 records) adds
+the holder-retained bounded close ring (`--ended-ring`, default 256, keyed by `(id, created_at)`):
+`welcome.ended`, `exited.at_ms`, and `term.ended_at`, plus assigning and persisting a `created_at`
+in terminal metadata when restoring a pre-1.10 terminal that lacked one. A minor only adds: the
+holder sends 2.3/2.4 fields only to a brain whose `hello` advertises at least that minor, and a
+newer brain under an older holder (a brain-only `g3d upgrade` before `g3d upgrade --holder`) reads
+the older messages with defaults and still serves (recording closes for its own lifetime in memory
+until the holder is upgraded too).
 
 **Saving and restoring screens.**
 
@@ -1914,6 +1922,7 @@ in [Environment and defaults as built](#environment-and-defaults-as-built-2026-1
 | status rate window | bytes over the last 5 s (`--status-rate-window-ms`) | **new** | the load-average idea at a human scale: long enough that a prompt's echo doesn't flicker the rate, short enough that a finished flood reads idle within seconds |
 | recent errors | the last 32 distinct, with counts (`--status-errors`) | **new** | a log storm brake's coalescing, applied to the daemon |
 | recent closes | the last 16 closes' steps (`--status-closes`) | **new** | enough to see what the last few closes had to kill, bounded like the errors |
+| ended ring | the last 256 closed terminals (`--ended-ring`), keyed by `(id, created_at)` in the holder | **new** | survives brain restarts and holder re-execs (record 1.1) so reconnecting viewers learn exact exit details via `WireError.ended` without disk persistence or id-reuse confusion |
 
 ## Status
 
@@ -2277,12 +2286,47 @@ Protocol **1.9** builds on this rule with zero timers:
   A transient lease ended at an upgrade cut demotes the lessee with
   `EVENT role { role: "attach", reason: "upgrade" }`.
 
+Protocol **1.10** adds three opt-in features for multi-viewer clients without changing any 1.9
+client's wire stream:
+
+- **Unified state stream (`state_table`, `subscribe { state_events: true }`):** each terminal keeps
+  one per-brain monotonic (non-dense) `state_ver: u64` starting at `1` (kept alongside 1.9's
+  `owner_seq`). Terminal-wide changes (`cols`/`rows`, `owner`, `last_writer`, `modes`, `title`,
+  `pwd`, `exit`) bump `state_ver` and emit `EVENT state` (carrying `created_at` and a closed
+  `reason` enum: `"upgrade"`, `"take"`, `"release"`, `"recall"`, `"exit"`) to every unsuspended
+  opted-in subscriber strictly ahead of any `REPAINT` or `OUTPUT` at the new state; `you`-only
+  changes (a subscriber's own `viewport`, `suspended`, or lease metadata) also bump `state_ver` but
+  go only to that subscriber so idle siblings never wake. Opting into `state_events` replaces
+  legacy `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events on that handle while
+  keeping `bell`, `lagged`, `exit` (with final `ver`), `closed` (with final `ver`), and `error`.
+  Routine `EVENT state` frames are droppable under lag because resync restates at the current `ver`
+  before `REPAINT`.
+- **Server-side suspension (`suspend`, `Op::Suspend` and `subscribe { suspended: true }`):**
+  supports both per-handle suspension (`{ handle, suspended }`) and single-frame connection-wide
+  suspension (`{ all: true, suspended }`), combined orthogonally (`handle_suspended ||
+  conn_suspended`). While suspended, zero `OUTPUT`, `REPAINT`, `bell`, or routine `EVENT state`
+  frames (including the subscriber's own `you` updates) are emitted — only `exit`, `closed`,
+  `error`, `ERROR restart`/`exiting`, and replies to the subscriber's own ops go out — and
+  `subscribe { suspended: true, state_events: true }` sends only one initial `EVENT state` (with
+  `you.suspended: true`) and no `REPAINT`. A suspended subscriber is treated as lossy (never pauses
+  a `Flow::Block` PTY) while preserving its `role` and active `lease`. On unsuspend, `g3d-termd`
+  emits one keep `EVENT state` at the current `ver` strictly ahead of a fresh `REPAINT` before any
+  subsequent `OUTPUT`.
+- **Identity-keyed close ring (`subscribe.last_created_at` and `WireError.ended`):** the holder
+  retains the last `--ended-ring` (default 256) closed terminals keyed by `(id, created_at)` across
+  brain crashes, brain upgrades, and holder re-execs (hold 2.4, record 1.1; nothing persisted to
+  disk). When `subscribe { id, last_created_at }` fails with `no_terminal`, `WireError.ended`
+  (`{ at_ms, exit? }`) is attached only on an exact `(id, last_created_at)` match, so reusing a
+  terminal id never reports an earlier terminal's exit (and an omitted `last_created_at` receives
+  plain `no_terminal`). Terminals restored from a pre-1.10 record with no `created_at` are assigned
+  one at restore and persisted into the holder's terminal metadata.
+
 Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that
 can't draw (`cells`, not built).
 
 ## `g3d`: attach from any terminal
 
-`g3d attach <id> [--take [--restore] [--if-vacant]] [--ns <ns>]` and `g3d watch <id>`:
+`g3d [--ns <ns> | --socket <path> | --fd <N>] attach <id> [--take [--restore] [--if-vacant]]` and `g3d watch <id>`:
 
 - put the local tty in raw mode, `subscribe {mode: "raw", role: attach | own | watch}`,
   write the repaint, then the bytes; send stdin as `INPUT` (not for `watch`);
@@ -2356,10 +2400,25 @@ can't draw (`cells`, not built).
   `attach --take`
   exits `3` when demoted because another client took ownership (`[another client took <id>; attach
   again]`), `4` when `--take --if-vacant` is refused because another client owns the terminal, `2`
-  on invalid command-line arguments (or an option unsupported by an older daemon), and `1` on
+  on invalid command-line arguments (or an option unsupported by an older daemon), `75`
+  (`EX_TEMPFAIL`) when invoked with `--fd` and the daemon sends `ERROR restart` or the stream drops
+  abruptly (EOF, reset, or broken pipe), and `1` on
   connection, daemon, or I/O
   errors (including when no engine answers within `--reconnect-window`, 30 s,
   `G3D_RECONNECT_WINDOW`);
+- **`g3d --fd <N>`** takes an already-connected `SOCK_STREAM` file descriptor (`>= 3`, mutually
+  exclusive with `--ns` and `--socket`, ignoring `$G3D_TERMD_SOCKET`). The caller owns any
+  transport preamble before `HELLO` (for example a stream proxy's `{"ok":true}\n` line) and clears
+  `FD_CLOEXEC` before `exec`; `g3d` verifies the descriptor is an open non-listening `SOCK_STREAM`
+  socket, re-enables `FD_CLOEXEC`, sets blocking I/O, skips local socket-directory and peer-UID
+  checks (the caller already established and authenticated the stream), and starts directly at
+  `HELLO`. `g3d --fd <N> new` uses the given stream without starting a local daemon; `g3d --fd <N>
+  upgrade` refuses with exit `2` (use `--ns` or `--socket`). Because `--fd` cannot redial on its
+  own, `ERROR restart` or an abrupt stream drop (EOF, `ECONNRESET`, `EPIPE`) exits **`75`**
+  (`EX_TEMPFAIL`, after restoring raw tty and printing queued notices in `attach`/`watch`) so a
+  caller wrapper can redial and re-exec, while clean detach, `closed`, and `ERROR exiting` still
+  exit `0`, invalid descriptors, `brain_failed`, and other errors still exit `1`, demotion exits `3`,
+  `--if-vacant` owned exits `4`, and panics exit `101`;
 - `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
   the ops;
 - `g3d send <id> [text]` types bytes as given (stdin when no text: tmux's `send-keys -l`),

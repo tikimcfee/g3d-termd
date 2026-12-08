@@ -3405,3 +3405,580 @@ fn attach_small_tty_warns_without_sleeping_and_reprints_after_exit() {
     let detach_pos = after_reset.find(detach).unwrap_or_else(|| panic!("detach notice missing: {after_reset:?}"));
     assert!(second_warn < detach_pos, "reprinted warning must precede detach notice: {after_reset:?}");
 }
+
+/// Spawns `g3d --fd <raw_fd> <args...>` on a real PTY, clearing `FD_CLOEXEC` on `raw_fd` in
+/// `pre_exec` so the child inherits it at the same fd number.
+fn spawn_outer_fd(fd: BorrowedFd<'_>, args: &[&str], cols: u16, rows: u16, setup: impl FnOnce(&mut Command)) -> Outer {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    assert!(raw >= 3, "inherited --fd must be >= 3, got {raw}");
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    rustix::termios::tcsetwinsize(
+        &master,
+        rustix::termios::Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 },
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    cmd.args(["--fd", &raw.to_string()]).args(args);
+    setup(&mut cmd);
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        cmd.pre_exec(move || {
+            rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(raw), rustix::io::FdFlags::empty())?;
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    rustix::fs::fcntl_setfl(master.as_fd(), rustix::fs::OFlags::NONBLOCK).unwrap();
+    Outer { master, child, seen: Vec::new() }
+}
+
+/// Runs `g3d --fd <raw_fd> <args...>` non-interactively (null stdin, piped stdout/stderr) after
+/// clearing `FD_CLOEXEC` on `raw_fd` in `pre_exec`.
+fn run_g3d_fd(fd: BorrowedFd<'_>, args: &[&str], setup: impl FnOnce(&mut Command)) -> std::process::Output {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    assert!(raw >= 3, "inherited --fd must be >= 3, got {raw}");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    cmd.args(["--fd", &raw.to_string()]).args(args).stdin(Stdio::null());
+    setup(&mut cmd);
+    unsafe {
+        cmd.pre_exec(move || {
+            rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(raw), rustix::io::FdFlags::empty())?;
+            Ok(())
+        });
+    }
+    cmd.output().unwrap()
+}
+
+/// Reads a single `\n`-terminated line byte-by-byte without buffering past `\n`.
+fn read_line_unbuffered(r: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b)? {
+            0 => break,
+            _ => {
+                out.push(b[0]);
+                if b[0] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(String::from_utf8(out).expect("UTF-8 line"))
+}
+
+struct StreamProxy {
+    client_side: std::os::unix::net::UnixStream,
+    daemon_side: std::os::unix::net::UnixStream,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StreamProxy {
+    /// Mimics a stream wrapper (`{"op":"dial",...}\n` -> `{"ok":true}\n`, then raw bidirectional
+    /// bytes to `daemon_sock`). The caller consumes the `{"ok":true}\n` preamble before handing
+    /// the returned `UnixStream` to `g3d --fd`.
+    fn dial(daemon_sock: &std::path::Path) -> (std::os::unix::net::UnixStream, Self) {
+        use std::io::Write;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        let (mut caller, mut proxy_client) = UnixStream::pair().unwrap();
+        let daemon = UnixStream::connect(daemon_sock).unwrap();
+        let proxy_client_ctl = proxy_client.try_clone().unwrap();
+        let daemon_ctl = daemon.try_clone().unwrap();
+
+        let join = std::thread::spawn(move || {
+            let line = read_line_unbuffered(&mut proxy_client).unwrap();
+            assert_eq!(line, "{\"op\":\"dial\",\"service\":\"termd/test\"}\n");
+            proxy_client.write_all(b"{\"ok\":true}\n").unwrap();
+
+            let mut c_r = proxy_client.try_clone().unwrap();
+            let mut d_w = daemon.try_clone().unwrap();
+            let c2d = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c_r, &mut d_w);
+                let _ = d_w.shutdown(Shutdown::Write);
+            });
+            let mut d_r = daemon;
+            let mut c_w = proxy_client;
+            let _ = std::io::copy(&mut d_r, &mut c_w);
+            let _ = c_w.shutdown(Shutdown::Write);
+            let _ = c2d.join();
+        });
+
+        caller.write_all(b"{\"op\":\"dial\",\"service\":\"termd/test\"}\n").unwrap();
+        let resp = read_line_unbuffered(&mut caller).unwrap();
+        assert_eq!(resp, "{\"ok\":true}\n");
+        (caller, StreamProxy { client_side: proxy_client_ctl, daemon_side: daemon_ctl, join: Some(join) })
+    }
+
+    /// Abruptly shuts down both ends of the proxied stream so the client sees immediate EOF.
+    fn cut(&self) {
+        use std::net::Shutdown;
+        let _ = self.client_side.shutdown(Shutdown::Both);
+        let _ = self.daemon_side.shutdown(Shutdown::Both);
+    }
+}
+
+impl Drop for StreamProxy {
+    fn drop(&mut self) {
+        self.cut();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// CLI validation and invalid-fd handling for `g3d --fd <N>`.
+#[test]
+fn fd_flag_cli_and_invalid_fd_errors() {
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    // 1. CLI usage errors -> exit 2.
+    for args in
+        [&["--fd", "2", "ls"][..], &["--fd", "5", "--ns", "foo", "ls"], &["--fd", "5", "--socket", "/tmp/x", "ls"]]
+    {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        let out = cmd.args(args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args {args:?} must exit 2: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // 2. `g3d --fd <N> upgrade` -> exit 2 (cannot reconnect or signal holder over --fd).
+    let (a, _b) = UnixStream::pair().unwrap();
+    let out = run_g3d_fd(a.as_fd(), &["upgrade"], |_| {});
+    assert_eq!(out.status.code(), Some(2), "upgrade over --fd must exit 2: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("upgrade cannot run over --fd"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Closed fd -> exit 1 (NOT 75).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd);
+    let out = cmd.args(["--fd", "99", "ls"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "closed fd must exit 1: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a connected stream socket"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Pipe (non-socket fd) -> exit 1 (NOT 75).
+    let (pipe_rd, _pipe_wr) = rustix::pipe::pipe().unwrap();
+    let out = run_g3d_fd(pipe_rd.as_fd(), &["ls"], |_| {});
+    assert_eq!(out.status.code(), Some(1), "pipe fd must exit 1: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a connected stream socket"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 5. SOCK_DGRAM socket -> exit 1 (NOT 75).
+    let (dgram, _dgram_peer) = UnixDatagram::pair().unwrap();
+    let out = run_g3d_fd(dgram.as_fd(), &["ls"], |_| {});
+    assert_eq!(out.status.code(), Some(1), "dgram fd must exit 1: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a stream socket"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 6. Listening SOCK_STREAM socket -> exit 1 (NOT 75) on non-Apple platforms.
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use std::os::unix::net::UnixListener;
+        let dir = mkdtemp("g3d-fd-listen");
+        let sock = dir.join("l.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let out = run_g3d_fd(ln.as_fd(), &["ls"], |_| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.status.code(), Some(1), "listening fd must exit 1: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("listening socket"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// `g3d --fd <N>` starts at `HELLO` after a caller consumes its transport preamble, ignores
+/// `$G3D_TERMD_SOCKET`, and works for `new`, `ls`, `attach`, and `attach --take --restore`.
+#[test]
+fn fd_flag_after_transport_preamble_ls_new_attach_and_ignores_env() {
+    let d = Daemon::start();
+
+    // 1. `g3d --fd <N> new` creates a terminal over the proxied stream while $G3D_TERMD_SOCKET
+    //    points at a nonexistent path (must be ignored).
+    {
+        let (fd, _proxy) = StreamProxy::dial(&d.socket);
+        let out = run_g3d_fd(
+            fd.as_fd(),
+            &["new", "fd-term", "--cols", "80", "--rows", "24", "--", "sh", "-c", "printf READY; exec cat"],
+            |cmd| {
+                cmd.env("G3D_TERMD_SOCKET", "/nonexistent/must-be-ignored.sock");
+            },
+        );
+        drop(fd);
+        assert!(out.status.success(), "new over --fd failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("fd-term"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 2. `g3d --fd <N> ls` lists it over a freshly dialed proxied stream.
+    {
+        let (fd, _proxy) = StreamProxy::dial(&d.socket);
+        let out = run_g3d_fd(fd.as_fd(), &["ls"], |cmd| {
+            cmd.env("G3D_TERMD_SOCKET", "/nonexistent/must-be-ignored.sock");
+        });
+        drop(fd);
+        assert!(out.status.success(), "ls over --fd failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("fd-term"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 3. `g3d --fd <N> attach fd-term` through a real PTY: repaint, typing, clean detach (exit 0).
+    {
+        let (fd, _proxy) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd.as_fd(), &["attach", "fd-term"], 80, 24, |cmd| {
+            cmd.env("G3D_TERMD_SOCKET", "/nonexistent/must-be-ignored.sock");
+        });
+        drop(fd);
+        o.expect_poll(b"READY", 5);
+        o.type_(b"hello-over-fd\r");
+        o.expect_poll(b"hello-over-fd", 5);
+        o.type_(b"\x1c\x1c");
+        assert_eq!(o.wait_exit_event(5).code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("[detached from fd-term]"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+    }
+
+    // 4. `g3d --fd <N> attach fd-term --take --restore`: resizes to 100x30 and restores 80x24 on detach.
+    {
+        let (fd, _proxy) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd.as_fd(), &["attach", "fd-term", "--take", "--restore"], 100, 30, |_| {});
+        drop(fd);
+        o.expect_poll(b"READY", 5);
+        let l = list(&d.socket);
+        assert_eq!((l[0].cols, l[0].rows), (100, 30));
+        o.type_(b"\x1c\x1c");
+        assert_eq!(o.wait_exit_event(5).code(), Some(0));
+        let l = list(&d.socket);
+        assert_eq!((l[0].cols, l[0].rows), (80, 24), "clean detach over --fd must restore size");
+    }
+}
+
+/// `g3d --fd <N>` exit codes: 75 (`EX_TEMPFAIL`) on `ERROR restart` or abrupt stream EOF (both
+/// mid-session and during `HELLO`), 0 on `Event::Closed` and `ERROR exiting`, and 1 on
+/// `ERROR brain_failed` — always restoring cooked mode on PTY exit.
+#[test]
+fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
+    use g3d_wire::frame::{self, ty};
+    use rustix::termios::LocalModes;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    let d = Daemon::start();
+    let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
+    for id in ["a", "b"] {
+        let _: CreateReply = ctrl
+            .request(Op::Create(Create {
+                id: id.into(),
+                argv: Some(vec!["sh".into(), "-c".into(), "printf READY; exec cat".into()]),
+                cols: 80,
+                rows: 24,
+                ..Default::default()
+            }))
+            .unwrap();
+    }
+
+    // 1. Abrupt stream EOF mid-session on `g3d --fd <N> attach a` -> exit 75 + cooked mode restored.
+    {
+        let (fd, proxy) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd.as_fd(), &["attach", "a"], 80, 24, |_| {});
+        drop(fd);
+        o.expect_poll(b"READY", 5);
+        proxy.cut();
+        assert_eq!(
+            o.wait_exit_event(5).code(),
+            Some(75),
+            "abrupt EOF on --fd attach must exit 75; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
+        assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on exit 75: {modes:?}");
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+    }
+
+    // 2. Abrupt stream EOF mid-session on `g3d --fd <N> status --follow --json` -> exit 75.
+    {
+        let (fd, proxy) = StreamProxy::dial(&d.socket);
+        let raw = fd.as_raw_fd();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.args(["--fd", &raw.to_string(), "status", "--follow", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(move || {
+                rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(raw), rustix::io::FdFlags::empty())?;
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(fd);
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"daemon\""), "first status JSON missing: {line:?}");
+        proxy.cut();
+        assert_eq!(child.wait().unwrap().code(), Some(75), "abrupt EOF on --fd status --follow must exit 75");
+    }
+
+    // 3. `Event::Closed` (`Op::Kill`) on `g3d --fd <N> attach b` -> exit 0.
+    {
+        let (fd, _proxy) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd.as_fd(), &["attach", "b"], 80, 24, |_| {});
+        drop(fd);
+        o.expect_poll(b"READY", 5);
+        let _: Empty = ctrl.request(Op::Kill(Kill { id: "b".into(), signal: None })).unwrap();
+        assert_eq!(
+            o.wait_exit_event(5).code(),
+            Some(0),
+            "Event::Closed on --fd attach must exit 0; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("[b exited]"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+    }
+
+    // 4. Real brain `Op::Upgrade` (`ERROR restart`) on both `attach a` and `status --follow --json` -> exit 75.
+    {
+        let (fd_att, _proxy_att) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd_att.as_fd(), &["attach", "a"], 80, 24, |_| {});
+        drop(fd_att);
+        o.expect_poll(b"READY", 5);
+
+        let (fd_st, _proxy_st) = StreamProxy::dial(&d.socket);
+        let raw_st = fd_st.as_raw_fd();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.args(["--fd", &raw_st.to_string(), "status", "--follow", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(move || {
+                rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(raw_st), rustix::io::FdFlags::empty())?;
+                Ok(())
+            });
+        }
+        let mut st_child = cmd.spawn().unwrap();
+        drop(fd_st);
+        let mut reader = BufReader::new(st_child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"daemon\""), "first status JSON missing: {line:?}");
+
+        let _: UpgradeReply = ctrl.request(Op::Upgrade(Upgrade { binary: None, holder: None })).unwrap();
+
+        assert_eq!(
+            o.wait_exit_event(10).code(),
+            Some(75),
+            "ERROR restart on --fd attach must exit 75; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
+        assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on restart: {modes:?}");
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        assert_eq!(st_child.wait().unwrap().code(), Some(75), "ERROR restart on --fd status --follow must exit 75");
+    }
+
+    // 5. Wire-level mock peer checks over `UnixStream::pair()`:
+    //    (a) `ERROR exiting` on `attach` -> exit 0 + cooked mode restored.
+    {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let read_one = |s: &mut UnixStream, dec: &mut FrameDecoder, buf: &mut [u8]| -> Frame {
+                loop {
+                    if let Some(f) = dec.next_frame().unwrap() {
+                        return f;
+                    }
+                    let n = s.read(buf).unwrap();
+                    assert!(n > 0, "unexpected EOF from g3d");
+                    dec.feed(&buf[..n]);
+                }
+            };
+            let hello = read_one(&mut srv, &mut dec, &mut buf);
+            assert_eq!(hello.ty, ty::HELLO);
+            let w = Welcome {
+                proto: PROTO,
+                daemon: "mock".into(),
+                engine: "mock".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec!["status".into()],
+                max_frame: 16 * 1024 * 1024,
+                instance: Some("inst-1".into()),
+                generation: Some(1),
+                holder: None,
+                conn: Some(1),
+            };
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sub_f = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sub_f.payload).unwrap();
+            let sub_body = SubscribeReply {
+                handle: 1,
+                seq: 0,
+                cols: 80,
+                rows: 24,
+                role: Role::Attach,
+                owner_seq: Some(1),
+                transient: None,
+                lease: None,
+                generation: Some(1),
+            };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_body }))
+                .unwrap();
+            let head = RepaintHead { seq: 0, cols: 80, rows: 24, flags: 0 };
+            srv.write_all(&frame::encode_repaint(1, head, b"READY-MOCK")).unwrap();
+            go_rx.recv().unwrap();
+            let err = WireError::new(code::EXITING, "namespace leaving: stop");
+            srv.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        });
+        let mut o = spawn_outer_fd(client_fd.as_fd(), &["attach", "mock"], 80, 24, |_| {});
+        drop(client_fd);
+        o.expect_poll(b"READY-MOCK", 5);
+        go_tx.send(()).unwrap();
+        assert_eq!(
+            o.wait_exit_event(5).code(),
+            Some(0),
+            "ERROR exiting on --fd attach must exit 0; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
+        assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on exiting: {modes:?}");
+        t.join().unwrap();
+    }
+
+    //    (b) `ERROR exiting` on `status --follow --json` -> exit 0.
+    {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            let read_one = |s: &mut UnixStream, dec: &mut FrameDecoder, buf: &mut [u8]| -> Frame {
+                loop {
+                    if let Some(f) = dec.next_frame().unwrap() {
+                        return f;
+                    }
+                    let n = s.read(buf).unwrap();
+                    assert!(n > 0);
+                    dec.feed(&buf[..n]);
+                }
+            };
+            let _ = read_one(&mut srv, &mut dec, &mut buf);
+            let w = Welcome {
+                proto: PROTO,
+                daemon: "mock".into(),
+                engine: "mock".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec!["status".into()],
+                max_frame: 16 * 1024 * 1024,
+                instance: Some("inst-1".into()),
+                generation: Some(1),
+                holder: None,
+                conn: Some(1),
+            };
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sf = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sf.payload).unwrap();
+            let sf_body = StatusFollowReply { interval_ms: 250 };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sf_body }))
+                .unwrap();
+            let err = WireError::new(code::EXITING, "namespace leaving: stop");
+            srv.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["status", "--follow", "--json"], |_| {});
+        drop(client_fd);
+        assert_eq!(out.status.code(), Some(0), "ERROR exiting on --fd status --follow must exit 0");
+        t.join().unwrap();
+    }
+
+    //    (c) `ERROR brain_failed` on `HELLO` -> exit 1 (NOT 75!).
+    for args in [&["ls"][..], &["attach", "mock"]] {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let err = WireError::new(code::BRAIN_FAILED, "brain failed");
+            let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), args, |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "brain_failed on --fd {args:?} must exit 1 (not 75); stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t.join().unwrap();
+    }
+
+    //    (d) Abrupt EOF during `HELLO` -> exit 75 (caller should redial).
+    for args in [&["ls"][..], &["attach", "mock"]] {
+        let (client_fd, srv) = UnixStream::pair().unwrap();
+        drop(srv);
+        let out = run_g3d_fd(client_fd.as_fd(), args, |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "EOF during HELLO on --fd {args:?} must exit 75; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

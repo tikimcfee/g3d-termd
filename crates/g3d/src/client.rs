@@ -270,6 +270,60 @@ impl Client {
         Self::handshake(sock, name)
     }
 
+    /// Adopts an already-connected stream socket file descriptor (`>= 3`) and performs the
+    /// `HELLO`/`WELCOME` handshake as `name`.
+    ///
+    /// The caller owns any transport preamble before `HELLO` (for example a stream proxy's
+    /// `{"ok":true}\n` line) and clears `FD_CLOEXEC` before `exec`. This verifies that `fd` is an
+    /// open non-listening `SOCK_STREAM` socket, restores `FD_CLOEXEC`, ensures blocking I/O, and
+    /// skips local directory and peer-UID checks (the caller already established and authenticated
+    /// the connection).
+    pub fn from_fd(fd: i32, name: &str) -> Result<Self, ClientError> {
+        use rustix::fd::{BorrowedFd, FromRawFd};
+        use rustix::io::FdFlags;
+        use rustix::net::SocketType;
+
+        if fd < 3 {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--fd must be >= 3 (got {fd})"),
+            )));
+        }
+        // SAFETY: We only inspect `fd` via `getsockopt`/`fcntl` before taking ownership; on error
+        // we return without closing `fd`.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        match rustix::net::sockopt::socket_type(borrowed) {
+            Ok(SocketType::STREAM) => {}
+            Ok(other) => {
+                return Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("fd {fd} is not a stream socket (type {other:?})"),
+                )));
+            }
+            Err(e) => {
+                let io_err = io::Error::from(e);
+                return Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("fd {fd} is not a connected stream socket: {io_err}"),
+                )));
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        if matches!(rustix::net::sockopt::socket_acceptconn(borrowed), Ok(true)) {
+            return Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("fd {fd} is a listening socket, not a connected stream"),
+            )));
+        }
+        rustix::io::fcntl_setfd(borrowed, FdFlags::CLOEXEC).map_err(io::Error::from)?;
+        // SAFETY: `fd` is an open non-listening `SOCK_STREAM` descriptor inherited exclusively for
+        // this client; transferring ownership to `UnixStream` closes it on drop.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let sock = UnixStream::from(owned);
+        sock.set_nonblocking(false)?;
+        Self::handshake(sock, name)
+    }
+
     /// Connects and says `HELLO` as `name`, using a non-blocking connect and handshake bounded by
     /// `timeout` (and clearing the socket timeouts once `WELCOME` arrives).
     pub fn connect_timeout(path: &Path, name: &str, timeout: Duration) -> Result<Self, ClientError> {
@@ -697,5 +751,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&real);
         let _ = std::fs::remove_dir_all(&link_parent);
+    }
+
+    #[test]
+    fn from_fd_rejects_stdio_and_adopts_stream_with_cloexec() {
+        use std::os::fd::IntoRawFd;
+
+        for bad in [-1, 0, 1, 2] {
+            match Client::from_fd(bad, "test") {
+                Err(ClientError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "fd {bad}: {e}"),
+                other => panic!("expected InvalidInput for fd {bad}, got {:?}", other.err()),
+            }
+        }
+
+        let (client_sock, mut srv) = UnixStream::pair().unwrap();
+        // Start without FD_CLOEXEC and nonblocking to prove from_fd restores both.
+        rustix::io::fcntl_setfd(&client_sock, rustix::io::FdFlags::empty()).unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = srv.read(&mut buf).unwrap();
+                assert!(n > 0);
+                dec.feed(&buf[..n]);
+                if let Some(f) = dec.next_frame().unwrap() {
+                    assert_eq!(f.ty, ty::HELLO);
+                    break;
+                }
+            }
+            let welcome = Welcome {
+                proto: g3d_wire::PROTO,
+                daemon: "g3d-termd/fd-unit".into(),
+                engine: "mock".into(),
+                ns: None,
+                pid: Some(1),
+                features: vec![],
+                max_frame: 16 << 20,
+                instance: Some("inst-fd".into()),
+                generation: Some(1),
+                holder: None,
+                conn: Some(1),
+            };
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome)).unwrap();
+        });
+
+        let raw = client_sock.into_raw_fd();
+        let c = Client::from_fd(raw, "test").unwrap();
+        assert_eq!(c.welcome.daemon, "g3d-termd/fd-unit");
+        let flags = rustix::io::fcntl_getfd(c.stream()).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "from_fd must set FD_CLOEXEC");
+        drop(c);
+        t.join().unwrap();
     }
 }

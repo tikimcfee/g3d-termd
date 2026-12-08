@@ -1,7 +1,7 @@
 //! g3d: the reference termd client. Attach to a terminal from any real terminal, watch
 //! one, list, create, kill, stop (docs/DESIGN.md, "`g3d`: attach from any terminal").
 //!
-//!   g3d [--ns NS | --socket PATH] ls
+//!   g3d [--ns NS | --socket PATH | --fd FD] ls
 //!   g3d new <id> [--cols N --rows N] [--cwd DIR] [--clean] [-e NAME[=VALUE]]... [-- cmd...]
 //!   g3d env <id> [--json]
 //!   g3d attach <id> [--take [--restore] [--if-vacant]] [--detach-key ^\]
@@ -38,6 +38,11 @@ struct Cli {
     /// An explicit daemon socket instead of a namespace's.
     #[arg(long, global = true, conflicts_with = "ns")]
     socket: Option<PathBuf>,
+    /// An already-connected stream socket fd (>= 3) handed in by a caller (after consuming any
+    /// transport preamble). Starts directly at HELLO, ignores $G3D_TERMD_SOCKET, and cannot
+    /// reconnect (exits 75 on ERROR restart or EOF).
+    #[arg(long, global = true, value_parser = clap::value_parser!(i32).range(3..), conflicts_with_all = ["ns", "socket"])]
+    fd: Option<i32>,
     /// attach, watch and status --follow ride a restart of termd's engine (a crash, an upgrade)
     /// for up to this many seconds before giving up.
     #[arg(long, global = true, default_value_t = start::RECONNECT_WINDOW.as_secs(), env = "G3D_RECONNECT_WINDOW")]
@@ -83,7 +88,7 @@ enum Cmd {
     },
     /// Attach this terminal: see the screen, type into it.
     #[command(
-        after_help = "Exit codes:\n  0    detached cleanly (Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP; on 1.9 --restore, an unconfirmed detach still exits 0 because EOF restores), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error; or 1.8 --take --restore fallback resize failed or was not confirmed (2nd chord, stdin EOF, 2nd SIGTERM, SIGHUP, or connection drop before reply)\n  2    invalid command-line arguments (or option unsupported by an older daemon)\n  3    ownership demotion (--take: another client took the terminal)\n  4    already owned (--take --if-vacant: another client owns the terminal)\n  101  internal panic (tty restored)"
+        after_help = "Exit codes:\n  0    detached cleanly (Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP; on 1.9 --restore, an unconfirmed detach still exits 0 because EOF restores), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error; or 1.8 --take --restore fallback resize failed or was not confirmed (2nd chord, stdin EOF, 2nd SIGTERM, SIGHUP, or connection drop before reply)\n  2    invalid command-line arguments (or option unsupported by an older daemon)\n  3    ownership demotion (--take: another client took the terminal)\n  4    already owned (--take --if-vacant: another client owns the terminal)\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)\n  101  internal panic (tty restored)"
     )]
     Attach {
         id: String,
@@ -106,7 +111,7 @@ enum Cmd {
     },
     /// Watch a terminal without typing into it.
     #[command(
-        after_help = "Exit codes:\n  0    stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  101  internal panic (tty restored)"
+        after_help = "Exit codes:\n  0    stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)\n  101  internal panic (tty restored)"
     )]
     Watch {
         id: String,
@@ -184,6 +189,9 @@ enum Cmd {
     /// Kill every terminal and stop the daemon.
     Stop,
     /// The daemon, its terminals and recent errors: one document from the daemon, rendered.
+    #[command(
+        after_help = "Exit codes:\n  0    completed, or (with --follow) namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)"
+    )]
     Status {
         /// The document as JSON (with --follow: one per line).
         #[arg(long)]
@@ -213,6 +221,61 @@ enum Cmd {
     },
 }
 
+/// Where `g3d` connects: either a dialable namespace/socket target, or a pre-connected `--fd`.
+#[derive(Clone)]
+enum Source {
+    Target(Target),
+    Fd(i32),
+}
+
+impl Source {
+    fn label(&self) -> String {
+        match self {
+            Source::Target(t) => t.socket().display().to_string(),
+            Source::Fd(fd) => format!("fd {fd}"),
+        }
+    }
+}
+
+/// Exit status when `g3d --fd` sees `ERROR restart` or an abrupt stream drop (EOF, reset, or
+/// broken pipe): `--fd` cannot reconnect on its own, so a caller (such as a remote attach wrapper)
+/// should redial and re-exec. Matches BSD `<sysexits.h>` `EX_TEMPFAIL`.
+const EXIT_RECONNECT: i32 = 75;
+
+fn is_reconnectable_err(e: &ClientError) -> bool {
+    match e {
+        ClientError::Wire(w) => w.code == code::RESTART,
+        ClientError::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
+}
+
+fn exit_fd_err(fd: i32, e: &ClientError, exiting_ok: bool, quiet: bool) -> ! {
+    if exiting_ok && e.code() == Some(code::EXITING) {
+        if !quiet {
+            eprintln!("g3d: {e}");
+        }
+        std::process::exit(0);
+    }
+    if is_reconnectable_err(e) {
+        if !quiet {
+            eprintln!("g3d: fd {fd}: {e} (cannot reconnect over --fd)");
+        }
+        std::process::exit(EXIT_RECONNECT);
+    }
+    die(format!("fd {fd}: {e}"))
+}
+
+fn req_err(src: &Source, e: ClientError) -> ! {
+    match src {
+        Source::Fd(fd) => exit_fd_err(*fd, &e, false, false),
+        Source::Target(_) => die(e),
+    }
+}
+
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("g3d: {msg}");
     std::process::exit(1);
@@ -229,26 +292,38 @@ fn connect(target: &Target) -> Client {
     })
 }
 
+fn connect_source(src: &Source, exiting_ok: bool, quiet: bool) -> Client {
+    match src {
+        Source::Target(target) => connect(target),
+        Source::Fd(fd) => Client::from_fd(*fd, "g3d").unwrap_or_else(|e| exit_fd_err(*fd, &e, exiting_ok, quiet)),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let window = Duration::from_secs(cli.reconnect_window);
-    // Inside a termd terminal, its own daemon, as tmux's client finds its server through $TMUX.
-    let inside = std::env::var_os("G3D_TERMD_SOCKET").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let target = match (cli.socket, cli.ns, inside) {
-        (Some(p), _, _) => Target::Socket(p),
-        (None, Some(ns), _) => {
-            g3d::paths::validate_name("namespace", &ns).unwrap_or_else(|m| die(m));
-            Target::Ns(ns)
-        }
-        (None, None, Some(p)) => Target::Socket(p),
-        (None, None, None) => Target::Ns(g3d::paths::DEFAULT_NS.to_owned()),
+    let src = if let Some(fd) = cli.fd {
+        Source::Fd(fd)
+    } else {
+        // Inside a termd terminal, its own daemon, as tmux's client finds its server through $TMUX.
+        let inside = std::env::var_os("G3D_TERMD_SOCKET").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let target = match (cli.socket, cli.ns, inside) {
+            (Some(p), _, _) => Target::Socket(p),
+            (None, Some(ns), _) => {
+                g3d::paths::validate_name("namespace", &ns).unwrap_or_else(|m| die(m));
+                Target::Ns(ns)
+            }
+            (None, None, Some(p)) => Target::Socket(p),
+            (None, None, None) => Target::Ns(g3d::paths::DEFAULT_NS.to_owned()),
+        };
+        Source::Target(target)
     };
     match cli.cmd {
         Cmd::Ls => {
-            let mut c = connect(&target);
-            let l: ListReply = c.request(Op::List).unwrap_or_else(|e| die(e));
+            let mut c = connect_source(&src, false, false);
+            let l: ListReply = c.request(Op::List).unwrap_or_else(|e| req_err(&src, e));
             if l.terminals.is_empty() {
-                println!("no terminals ({})", target.socket().display());
+                println!("no terminals ({})", src.label());
             }
             for t in l.terminals {
                 let s = t.subscribers;
@@ -281,7 +356,10 @@ fn main() {
                 }
                 Some(base)
             };
-            let mut c = start::connect_or_start(&target, "g3d", None).unwrap_or_else(|e| die(e));
+            let mut c = match &src {
+                Source::Target(target) => start::connect_or_start(target, "g3d", None).unwrap_or_else(|e| die(e)),
+                Source::Fd(_) => connect_source(&src, false, false),
+            };
             let cwd = cwd.or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
             let r: CreateReply = c
                 .request(Op::Create(Create {
@@ -294,7 +372,7 @@ fn main() {
                     env_base,
                     ..Default::default()
                 }))
-                .unwrap_or_else(|e| die(e));
+                .unwrap_or_else(|e| req_err(&src, e));
             println!(
                 "{} handle {} pid {} {}x{}: {}{} in {}",
                 r.id,
@@ -308,8 +386,8 @@ fn main() {
             );
         }
         Cmd::Env { id, json } => {
-            let mut c = connect(&target);
-            let raw = c.request_raw(Op::Env(EnvQuery { id: id.clone() })).unwrap_or_else(|e| die(e));
+            let mut c = connect_source(&src, false, false);
+            let raw = c.request_raw(Op::Env(EnvQuery { id: id.clone() })).unwrap_or_else(|e| req_err(&src, e));
             if json {
                 println!("{}", String::from_utf8_lossy(&raw));
                 return;
@@ -321,7 +399,7 @@ fn main() {
             print!("{}", g3d::env::render(&r.env));
         }
         Cmd::Capture { id, history, grid: true, .. } => {
-            let mut c = connect(&target);
+            let mut c = connect_source(&src, false, false);
             if !c.welcome.features.iter().any(|f| f == "capture_grid") {
                 die(format!("{} has no `capture_grid` (protocol 1.7); upgrade it (g3d upgrade)", c.welcome.daemon));
             }
@@ -332,11 +410,11 @@ fn main() {
                     history_rows: Some(history),
                     unwrap: None,
                 }))
-                .unwrap_or_else(|e| die(e));
+                .unwrap_or_else(|e| req_err(&src, e));
             println!("{}", serde_json::to_string(&r).expect("a grid as JSON"));
         }
         Cmd::Capture { id, history, vt, grid: false } => {
-            let mut c = connect(&target);
+            let mut c = connect_source(&src, false, false);
             let r: CaptureReply = c
                 .request(Op::Capture(Capture {
                     id,
@@ -344,7 +422,7 @@ fn main() {
                     history_rows: Some(history),
                     unwrap: None,
                 }))
-                .unwrap_or_else(|e| die(e));
+                .unwrap_or_else(|e| req_err(&src, e));
             print!("{}", r.text);
             if !r.text.ends_with('\n') {
                 println!();
@@ -352,59 +430,66 @@ fn main() {
         }
         Cmd::Send { id, text } => {
             let bytes = text.map_or_else(stdin_all, String::into_bytes);
-            let (mut c, handle) = writer(&target, &id, None);
+            let (mut c, handle) = writer(&src, &id, None);
             for chunk in bytes.chunks(1 << 20) {
-                c.input(handle, chunk).unwrap_or_else(|e| die(e));
+                c.input(handle, chunk).unwrap_or_else(|e| req_err(&src, ClientError::Io(e)));
             }
-            done_writing(&mut c, handle);
+            done_writing(&src, &mut c, handle);
         }
         Cmd::Key { option_as_alt, id, chords } => {
             let keys: Vec<Key> = chords.iter().map(|k| g3d::chord::parse(k).unwrap_or_else(|e| die(e))).collect();
-            let (mut c, handle) = writer(&target, &id, Some("key"));
+            let (mut c, handle) = writer(&src, &id, Some("key"));
             if !option_as_alt.is_auto() && !c.welcome.features.iter().any(|f| f == "option_as_alt") {
                 die(format!("{} has no `option_as_alt` (protocol 1.3); upgrade it (g3d upgrade)", c.welcome.daemon));
             }
             for mut k in keys {
                 k.handle = handle;
                 k.option_as_alt = option_as_alt;
-                let _: WrittenReply = c.request(Op::Key(k)).unwrap_or_else(|e| die(e));
+                let _: WrittenReply = c.request(Op::Key(k)).unwrap_or_else(|e| req_err(&src, e));
             }
-            done_writing(&mut c, handle);
+            done_writing(&src, &mut c, handle);
         }
         Cmd::Mouse { id, action, button, col, row, mods } => {
-            let (mut c, handle) = writer(&target, &id, Some("mouse"));
-            let r: WrittenReply =
-                c.request(Op::Mouse(Mouse { handle, action, button, col, row, mods })).unwrap_or_else(|e| die(e));
+            let (mut c, handle) = writer(&src, &id, Some("mouse"));
+            let r: WrittenReply = c
+                .request(Op::Mouse(Mouse { handle, action, button, col, row, mods }))
+                .unwrap_or_else(|e| req_err(&src, e));
             if r.written == 0 {
                 eprintln!("g3d: {id}'s program didn't ask to hear that (nothing sent)");
             }
-            done_writing(&mut c, handle);
+            done_writing(&src, &mut c, handle);
         }
         Cmd::Paste { id, text, allow_unsafe, chunk } => {
-            let (mut c, handle) = writer(&target, &id, Some("paste"));
-            let src: Box<dyn Read> = match text {
+            let (mut c, handle) = writer(&src, &id, Some("paste"));
+            let input: Box<dyn Read> = match text {
                 Some(t) => Box::new(std::io::Cursor::new(t.into_bytes())),
                 None => Box::new(std::io::stdin()),
             };
-            paste(&mut c, handle, src, chunk, allow_unsafe);
-            done_writing(&mut c, handle);
+            paste(&src, &mut c, handle, input, chunk, allow_unsafe);
+            done_writing(&src, &mut c, handle);
         }
         Cmd::Kill { id, signal } => {
-            let mut c = connect(&target);
-            let _: Empty = c.request(Op::Kill(Kill { id, signal })).unwrap_or_else(|e| die(e));
+            let mut c = connect_source(&src, false, false);
+            let _: Empty = c.request(Op::Kill(Kill { id, signal })).unwrap_or_else(|e| req_err(&src, e));
         }
         Cmd::Stop => {
-            let mut c = connect(&target);
-            let _: Empty = c.request(Op::Stop).unwrap_or_else(|e| die(e));
+            let mut c = connect_source(&src, false, false);
+            let _: Empty = c.request(Op::Stop).unwrap_or_else(|e| req_err(&src, e));
         }
-        Cmd::Upgrade { binary, holder, rescue } => upgrade(&target, binary, holder, rescue),
-        Cmd::Status { json, follow, interval } => status(&target, json, follow, interval, window),
+        Cmd::Upgrade { binary, holder, rescue } => match &src {
+            Source::Target(target) => upgrade(target, binary, holder, rescue),
+            Source::Fd(_) => {
+                eprintln!("g3d: upgrade cannot run over --fd (use --ns or --socket)");
+                std::process::exit(2);
+            }
+        },
+        Cmd::Status { json, follow, interval } => status(&src, json, follow, interval, window),
         Cmd::Attach { id, take, restore, if_vacant, detach_key } => {
             let role = if take { Role::Own } else { Role::Attach };
-            attach(&target, &id, AttachOpts { role, restore, if_vacant }, parse_key(&detach_key), window);
+            attach(&src, &id, AttachOpts { role, restore, if_vacant }, parse_key(&detach_key), window);
         }
         Cmd::Watch { id, detach_key } => attach(
-            &target,
+            &src,
             &id,
             AttachOpts { role: Role::Watch, restore: false, if_vacant: false },
             parse_key(&detach_key),
@@ -417,14 +502,14 @@ fn main() {
 /// once the last one's bytes are in termd's input buffer, so a paste of any size goes through at
 /// the program's pace with bounded memory on both sides. A daemon without `paste_stream` (before
 /// protocol 1.5) gets the whole text as one request, which `max_frame` bounds.
-fn paste(c: &mut Client, handle: u32, mut src: Box<dyn Read>, chunk: usize, allow_unsafe: bool) {
+fn paste(target_src: &Source, c: &mut Client, handle: u32, mut src: Box<dyn Read>, chunk: usize, allow_unsafe: bool) {
     let send = |c: &mut Client, text: String, more: bool| {
         let op =
             Op::Paste(Paste { handle, text, allow_unsafe: allow_unsafe.then_some(true), more: more.then_some(true) });
         match c.request::<WrittenReply>(op) {
             Ok(_) => {}
             Err(e) if e.code() == Some(code::UNSAFE_PASTE) => die(format!("{e} (g3d paste --unsafe)")),
-            Err(e) => die(e),
+            Err(e) => req_err(target_src, e),
         }
     };
     if !c.welcome.features.iter().any(|f| f == "paste_stream") {
@@ -482,8 +567,8 @@ fn stdin_all() -> Vec<u8> {
 
 /// A connection that may type into terminal `id` (an input-only `attach` subscription), and its
 /// handle. `feature` is the daemon feature the command needs beyond `INPUT`.
-fn writer(target: &Target, id: &str, feature: Option<&str>) -> (Client, u32) {
-    let mut c = connect(target);
+fn writer(src: &Source, id: &str, feature: Option<&str>) -> (Client, u32) {
+    let mut c = connect_source(src, false, false);
     if let Some(f) = feature
         && !c.welcome.features.iter().any(|x| x == f)
     {
@@ -507,14 +592,14 @@ fn writer(target: &Target, id: &str, feature: Option<&str>) -> (Client, u32) {
             suspended: None,
             last_created_at: None,
         }))
-        .unwrap_or_else(|e| die(e));
+        .unwrap_or_else(|e| req_err(src, e));
     (c, sub.handle)
 }
 
 /// Ends a write: `unsubscribe` goes through the terminal's owner after everything sent before
 /// it, so its reply means the input was taken, and any `error` event about it came first.
-fn done_writing(c: &mut Client, handle: u32) {
-    let _: Empty = c.request(Op::Unsubscribe(HandleOnly { handle })).unwrap_or_else(|e| die(e));
+fn done_writing(src: &Source, c: &mut Client, handle: u32) {
+    let _: Empty = c.request(Op::Unsubscribe(HandleOnly { handle })).unwrap_or_else(|e| req_err(src, e));
     for f in c.take_backlog() {
         if f.ty == ty::EVENT
             && f.stream == handle
@@ -1016,8 +1101,8 @@ fn abort_detach_wait(id: &str, kind: Option<DetachKind>) -> ! {
 /// again by id; the `REPAINT` brings the screen back. Keys typed while it reconnects are dropped
 /// (input is at most once). It ends when the terminal does, the namespace goes, or no engine
 /// answers within `window`.
-fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Duration) {
-    let mut c = connect(target);
+fn attach(src: &Source, id: &str, opts: AttachOpts, detach: u8, window: Duration) {
+    let mut c = connect_source(src, true, false);
     let tty = termios::isatty(std::io::stdin()) && termios::isatty(std::io::stdout());
     if opts.if_vacant && !has_feature(&c, "take_if_vacant") {
         eprintln!(
@@ -1029,10 +1114,15 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
     let use_transient =
         opts.role == Role::Own && opts.restore && has_feature(&c, "transient_take") && has_feature(&c, "release");
     let fallback_size = if opts.role == Role::Own && opts.restore && !use_transient {
-        c.request::<ListReply>(Op::List)
-            .ok()
-            .and_then(|l| l.terminals.into_iter().find(|t| t.id == id))
-            .map(|t| (t.cols, t.rows))
+        match c.request::<ListReply>(Op::List) {
+            Ok(l) => l.terminals.into_iter().find(|t| t.id == id).map(|t| (t.cols, t.rows)),
+            Err(e) => match src {
+                Source::Fd(fd) if e.code() == Some(code::EXITING) || is_reconnectable_err(&e) => {
+                    exit_fd_err(*fd, &e, true, false);
+                }
+                _ => None,
+            },
+        }
     } else {
         None
     };
@@ -1050,7 +1140,10 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             eprintln!("{}", format_owned(id, &w));
             std::process::exit(EXIT_OWNED);
         }
-        Err(e) => die(e),
+        Err(e) => match src {
+            Source::Fd(fd) => exit_fd_err(*fd, &e, true, false),
+            Source::Target(_) => die(e),
+        },
     };
     if opts.role != Role::Own
         && let Some((lc, lr)) = local_size()
@@ -1090,7 +1183,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         detach_result: None,
     })));
     let name = id.to_owned();
-    let target = target.clone();
+    let src = src.clone();
 
     // Signals: SIGWINCH follows window size; SIGTERM cleanly detaches (waiting for reply; a second
     // SIGTERM aborts the wait); SIGHUP cleanly detaches without waiting (1.8 sends resize-back
@@ -1165,8 +1258,17 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     if why.code() == Some(code::EXITING) {
                         leave(&format!("g3d: {why}"), 0);
                     }
+                    let target = match &src {
+                        Source::Target(target) => target,
+                        Source::Fd(_) => {
+                            if is_reconnectable_err(&why) {
+                                leave(&format!("g3d: {why} (cannot reconnect over --fd)"), EXIT_RECONNECT);
+                            }
+                            leave(&format!("g3d: {why}"), 1);
+                        }
+                    };
                     let planned = why.code() == Some(code::RESTART);
-                    c = match start::reconnect(&target, "g3d", planned, instance.as_deref(), window) {
+                    c = match start::reconnect(target, "g3d", planned, instance.as_deref(), window) {
                         Reconnect::Connected(c) => *c,
                         Reconnect::Exiting(e) => leave(&format!("g3d: {e}"), 0),
                         Reconnect::Failed(gone) => leave(&format!("g3d: {why}; {gone}"), 1),
@@ -1545,7 +1647,7 @@ fn upgrade(target: &Target, binary: Option<PathBuf>, holder: bool, rescue: bool)
 /// `g3d status`: the daemon's status document, rendered (or as JSON). With `--follow`, each
 /// document the daemon pushes replaces the last on a terminal (appended when piped); a restart of
 /// termd's engine is ridden (PROTOCOL.md "Restarts"), and the namespace leaving ends it.
-fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, window: Duration) {
+fn status(src: &Source, json: bool, follow: bool, interval: Option<u64>, window: Duration) {
     let tty = termios::isatty(std::io::stdout());
     let color = tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let style = if color { g3d::render::Style::SGR } else { g3d::render::Style::PLAIN };
@@ -1567,12 +1669,12 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
             std::process::exit(0);
         }
     };
-    let mut c = connect(target);
+    let mut c = connect_source(src, follow, follow && json);
     if !c.welcome.features.iter().any(|f| f == "status") {
         die(format!("{} has no status document (no feature `status`); g3d ls lists its terminals", c.welcome.daemon));
     }
     if !follow {
-        let r: StatusReply = c.request(Op::Status).unwrap_or_else(|e| die(e));
+        let r: StatusReply = c.request(Op::Status).unwrap_or_else(|e| req_err(src, e));
         show(&r.status);
         return;
     }
@@ -1589,7 +1691,10 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
                 }
                 return;
             }
-            Err(e) => die(e),
+            Err(e) => match src {
+                Source::Fd(fd) => exit_fd_err(*fd, &e, true, json),
+                Source::Target(_) => die(e),
+            },
         }
         let why = loop {
             match c.next_frame() {
@@ -1615,6 +1720,10 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
             }
             return;
         }
+        let target = match src {
+            Source::Target(target) => target,
+            Source::Fd(fd) => exit_fd_err(*fd, &why, true, json),
+        };
         let planned = why.code() == Some(code::RESTART);
         if !json {
             eprintln!("g3d: {why}; reconnecting");

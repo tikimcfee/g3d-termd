@@ -204,8 +204,26 @@ temporary directory.
   same-generation reconnect `lease` recall, generation-change and planned + failed `g3d upgrade`
   under `--take --restore` staying attached without exiting 3 with lease-ended notices queued
   until leaving raw mode at exit;
-  both riding an upgrade, a holder's upgrade and a brain crash; `g3d
-  upgrade --holder` failing at once, saying so, when the namespace ends in its commit), `g3d new` sending its
+  both riding an upgrade, a holder's upgrade and a brain crash; `g3d --fd <N>` (CLI validation and
+  `upgrade` refusal exit `2`, closed/pipe/datagram/listening fds exit `1`, `Client::from_fd`
+  `FD_CLOEXEC` + stdio rejection unit test, `new`/`ls`/`attach`/`attach --take --restore` over a
+  proxied stream after consuming a `{"ok":true}\n` preamble while ignoring `$G3D_TERMD_SOCKET`,
+  exit `75` (`EX_TEMPFAIL`) with cooked tty restoration on real brain `ERROR restart` and abrupt
+  EOF mid-session or during `HELLO` for both `attach` and `status --follow --json`, exit `0` on
+  `Event::Closed` and `ERROR exiting`, and exit `1` on `ERROR brain_failed`); `g3d
+  upgrade --holder` failing at once, saying so, when the namespace ends in its commit), protocol
+  1.10 (`tests/protocol_1_10.rs`: `state_ver` monotonic ordering and `EVENT state` strictly ahead
+  of `REPAINT`/`OUTPUT` across subscribe, resize, PTY output, and lag resync; A1 `you`-only
+  scoping with zero sibling wake-ups and private `you.lease`; A2 replacement of legacy
+  `owner`/`role`/`size`/`writer`/`modes`/`title`/`pwd` events while keeping `bell`/`lagged`/`exit(ver)`/
+  `closed(ver)`/`error` and leaving 1.9 clients unchanged; `Op::Suspend` per-handle and
+  connection-wide `all: true` combined orthogonally, `subscribe { suspended: true }` single initial
+  `EVENT state` with no `REPAINT`, zero-frame deferral under floods while keeping role/lease and
+  never pausing `Flow::Block` PTY reads, and keep `EVENT state` before `REPAINT` on unsuspend;
+  holder-retained bounded `ended` close ring keyed by `(id, created_at)` for natural exits, kills,
+  id reuse, and ring eviction, survival across brain crash, brain upgrade, and holder re-exec,
+  pre-1.10 missing `created_at` assignment and persistence at restore, and brain-only upgrade over
+  a simulated 1.9 / hold-2.3 holder), `g3d new` sending its
   environment as the base (a stale `DISPLAY` and `FOO` arrive, `REX_SESSION` doesn't; `-e`;
   `--clean` taking the session's fresh `DISPLAY`; `-e NAME` with a non-UTF-8 value refused; a
   `PATH` holding `.` finding a program in the caller's directory) and `g3d env`'s tags, and the

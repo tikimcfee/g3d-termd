@@ -1311,3 +1311,233 @@ fn pump_paste_preserves_written_reply_before_own_and_other_conn_sync_replies() {
     assert_eq!(&got[HALF..HALF * 2], chunk_b.as_bytes());
     assert_eq!(&got[HALF * 2..], TAIL);
 }
+
+/// When paste writer A unsubscribes while B holds a `sync` behind A's paste, B must receive its
+/// `SyncReply` strictly before `EVENT writer { writer: null }`.
+#[test]
+fn unsubscribe_of_paste_writer_sends_other_conn_sync_reply_before_writer_clear() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--snapshot-interval-ms",
+        "0",
+        "--input-buffer",
+        "163840",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let mut a = Client::connect(&d.socket, "paster-a").unwrap();
+    let mut b = Client::connect(&d.socket, "syncer-b").unwrap();
+    let mut sf = d.client();
+    for cli in [&mut a, &mut b] {
+        cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    let a_conn = a.welcome.conn.unwrap();
+    let b_conn = b.welcome.conn.unwrap();
+
+    create(&mut a, "t", &["sh", "-c", "stty raw -echo; printf 'READY\\r\\n'; exec sleep 100"], 80, 24);
+    let sa = subscribe(&mut a, "t", Role::Attach, None);
+    let mut seen_a = Seen::default();
+    read_until(&mut a, &mut seen_a, 5, |s| {
+        plain(&viewer(80, 24, &s.bytes)).contains("READY") && s.events.contains(&Event::Writer { writer: None })
+    });
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let mut seen_b = Seen::default();
+    read_until(&mut b, &mut seen_b, 5, |s| s.events.contains(&Event::Writer { writer: None }));
+    assert!(b.take_backlog().is_empty());
+    follow(&mut sf, Some(20));
+
+    // Chunk 1 (128 KiB) leaves room under `--input-buffer 163840` for held input; chunk 2 stalls.
+    const HALF: usize = 128 * 1024;
+    let _: WrittenReply = a
+        .request(Op::Paste(Paste { handle: sa.handle, text: "A".repeat(HALF), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    let _paste_req = a
+        .send_request(Op::Paste(Paste {
+            handle: sa.handle,
+            text: "B".repeat(HALF),
+            allow_unsafe: None,
+            more: Some(false),
+        }))
+        .unwrap();
+    loop {
+        let (_, doc) = next_status(&mut sf);
+        if doc.terminals.iter().any(|t| t.id == "t" && t.paste.as_ref().is_some_and(|p| p.idle_since.is_none())) {
+            break;
+        }
+    }
+    // Drain `EVENT writer(a)` on B.
+    let f = b.next_frame().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f.payload).unwrap(),
+        Event::Writer { writer: Some(ref w) } if w.conn == a_conn
+    ));
+
+    // B queues held input + `sync` behind A's paste; then A writes 1 held byte so `last_writer`
+    // is A again (meaning A's `unsubscribe` will emit `EVENT writer { writer: null }`).
+    b.input(sb.handle, b"b").unwrap();
+    let b_sync_req = b.send_request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    let _: Empty = b.request(Op::Viewport(Viewport { handle: sb.handle, cols: 80, rows: 24 })).unwrap();
+    a.input(sa.handle, b"a").unwrap();
+    let _: Empty = a.request(Op::Viewport(Viewport { handle: sa.handle, cols: 80, rows: 24 })).unwrap();
+
+    // Drain B's `EVENT writer(b)` and `EVENT writer(a)` and confirm B's `sync` is still held.
+    let mut b_ev = Seen::default();
+    read_until(&mut b, &mut b_ev, 5, |s| {
+        s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.conn == b_conn))
+            && s.events.iter().any(|e| matches!(e, Event::Writer { writer: Some(w) } if w.conn == a_conn))
+    });
+    assert!(b.take_backlog().is_empty());
+
+    // A unsubscribes: B must hear `SyncReply(b_sync_req)` strictly before `EVENT writer null`.
+    let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
+    let f0 = b.next_frame().unwrap();
+    let f1 = b.next_frame().unwrap();
+    assert_eq!(f0.ty, ty::REPLY, "B's SyncReply must precede EVENT writer null on A's unsubscribe");
+    let head: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
+    assert_eq!((head.req, head.ok), (b_sync_req, true));
+    assert_eq!(f1.ty, ty::EVENT, "EVENT writer null must follow B's SyncReply");
+    assert_eq!(serde_json::from_slice::<Event>(&f1.payload).unwrap(), Event::Writer { writer: None });
+}
+
+/// During an upgrade `Cut` with an active transient lease and an open stalled paste, the paste
+/// writer must receive `BUSY` and its queued `SyncReply` strictly before the upgrade-cut lease
+/// restore events (`EVENT role("upgrade")`, `EVENT owner("upgrade")`, `EVENT size`).
+#[test]
+fn cut_with_transient_lease_and_open_paste_sends_busy_and_sync_before_upgrade_events() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--snapshot-interval-ms",
+        "0",
+        "--input-buffer",
+        "163840",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let mut w = Client::connect(&d.socket, "lessee-paster").unwrap();
+    let mut upgrader = Client::connect(&d.socket, "upgrader").unwrap();
+    let mut sf = d.client();
+    for cli in [&mut w, &mut upgrader] {
+        cli.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    let w_conn = w.welcome.conn.unwrap();
+
+    create(&mut w, "t", &["sh", "-c", "stty raw -echo; printf 'READY\\r\\n'; exec sleep 100"], 80, 24);
+    let sw: SubscribeReply = w
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::Raw,
+            role: Role::Own,
+            history_rows: None,
+            flow: None,
+            cols: Some(90),
+            rows: Some(12),
+            if_vacant: None,
+            transient: Some(true),
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    let mut seen_w = Seen::default();
+    read_until(&mut w, &mut seen_w, 5, |s| {
+        plain(&viewer(90, 12, &s.bytes)).contains("READY") && s.events.contains(&Event::Writer { writer: None })
+    });
+    assert!(w.take_backlog().is_empty());
+    follow(&mut sf, Some(20));
+
+    // Chunk 1 fills `self.input`; chunk 2 stalls in `p.waiting` with a `sync` behind it.
+    const HALF: usize = 128 * 1024;
+    let _: WrittenReply = w
+        .request(Op::Paste(Paste { handle: sw.handle, text: "A".repeat(HALF), allow_unsafe: None, more: Some(true) }))
+        .unwrap();
+    let f = w.next_frame().unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f.payload).unwrap(),
+        Event::Writer { writer: Some(ref wr) } if wr.conn == w_conn
+    ));
+
+    let paste_req = w
+        .send_request(Op::Paste(Paste {
+            handle: sw.handle,
+            text: "B".repeat(HALF),
+            allow_unsafe: None,
+            more: Some(false),
+        }))
+        .unwrap();
+    let sync_req = w.send_request(Op::Sync(HandleOnly { handle: sw.handle })).unwrap();
+    let _: Empty = w.request(Op::Viewport(Viewport { handle: sw.handle, cols: 90, rows: 12 })).unwrap();
+    assert!(w.take_backlog().is_empty(), "paste chunk 2 and sync must still be queued");
+    loop {
+        let (_, doc) = next_status(&mut sf);
+        if doc.terminals.iter().any(|t| t.id == "t" && t.paste.as_ref().is_some_and(|p| p.idle_since.is_none())) {
+            break;
+        }
+    }
+
+    // Trigger a holder upgrade whose trial record passes (so `TermOp::Cut` runs) and whose final
+    // record exits 1 (so `Resume` runs and `w` stays connected).
+    let state = d.dir.join("trial-done");
+    let wrapper = d.dir.join("fail-after-cut.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nexit 1\n",
+            state.display(),
+            state.display(),
+            bin()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _: UpgradeReply = upgrader
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+
+    // `w` must see BUSY -> SyncReply -> EVENT role("upgrade") -> EVENT owner("upgrade") -> EVENT size(80x24).
+    let f0 = w.next_frame().unwrap();
+    let f1 = w.next_frame().unwrap();
+    let f2 = w.next_frame().unwrap();
+    let f3 = w.next_frame().unwrap();
+    let f4 = w.next_frame().unwrap();
+    assert_eq!(f0.ty, ty::REPLY, "paste BUSY reply must precede upgrade cut events");
+    let head0: ReplyHead = serde_json::from_slice(&f0.payload).unwrap();
+    assert_eq!((head0.req, head0.ok), (paste_req, false));
+    let err0: ReplyErr = serde_json::from_slice(&f0.payload).unwrap();
+    assert_eq!(err0.error.code, code::BUSY);
+
+    assert_eq!(f1.ty, ty::REPLY, "queued SyncReply must follow BUSY and precede upgrade cut events");
+    let head1: ReplyHead = serde_json::from_slice(&f1.payload).unwrap();
+    assert_eq!((head1.req, head1.ok), (sync_req, true));
+
+    assert_eq!(f2.ty, ty::EVENT, "EVENT role(upgrade) must follow SyncReply");
+    assert_eq!(
+        serde_json::from_slice::<Event>(&f2.payload).unwrap(),
+        Event::Role { role: Role::Attach, reason: Some("upgrade".into()) }
+    );
+    assert_eq!(f3.ty, ty::EVENT, "EVENT owner(upgrade) must follow EVENT role");
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&f3.payload).unwrap(),
+        Event::Owner { owner: None, reason: Some(ref r), .. } if r == "upgrade"
+    ));
+    assert_eq!(f4.ty, ty::EVENT, "EVENT size(80x24) must follow EVENT owner");
+    assert!(matches!(serde_json::from_slice::<Event>(&f4.payload).unwrap(), Event::Size { cols: 80, rows: 24, .. }));
+
+    // Wait for `UpgradeFailed` so the daemon finishes resuming cleanly before drop.
+    loop {
+        let f = upgrader.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+}

@@ -150,7 +150,8 @@ temporary directory.
   `flow`, `last_writer`, and paste state published ahead of replies across subscribe, viewport,
   take, release, view, resize, key, mouse, paste, unsafe-paste error, and unsubscribe while a test
   hook parks the owner before the trailing publish, with reply-before-event/repaint/sync wire order
-  kept for view, take, release, key, mouse, paste, `pump_paste`, and a second subscriber);
+  kept for view, take, release, key, mouse, paste, `pump_paste`, paste-writer unsubscribe, upgrade
+  cut with an active lease and open paste, and a second subscriber);
   the set of terminals followed (`tests/terminals_follow.rs`, and PROTOCOL.md's examples parsed
   field for field in `g3d-wire`: the set is `list`'s, then `created` with the entry, before the
   creator's own `create` reply, and nothing for a failed create; `exited` (code, signal) then

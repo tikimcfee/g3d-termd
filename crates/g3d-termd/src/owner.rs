@@ -2021,7 +2021,10 @@ impl Owner {
         let Some(lease) = self.lease.take() else { return };
         let prior_idx = self.prior_owner_index(lease.prior_owner, lease.owner);
         let (pre_cols, pre_rows) = lease.pre_lease_size;
-        let resized = match self.set_size(pre_cols, pre_rows, prior_idx) {
+        // `self.cut` is already true so `reply_cut_paste` published `flow = "paused"`, but we
+        // still drain old-size PTY bytes before restoring `pre_lease_size` (matching the original
+        // cut behaviour).
+        let resized = match self.set_size_inner(pre_cols, pre_rows, prior_idx, true) {
             Ok(r) => r,
             Err(e) => {
                 let msg = format!("could not restore pre-lease size {pre_cols}x{pre_rows} at upgrade cut: {e}");
@@ -2064,6 +2067,16 @@ impl Owner {
     /// request with the error, never `ok`. `owner` is the subscription that owns the terminal
     /// once the request is done (`None`: one about to be made), which may not be the owner yet.
     fn set_size(&mut self, cols: u16, rows: u16, owner: Option<usize>) -> Result<Option<Resized>, String> {
+        self.set_size_inner(cols, rows, owner, false)
+    }
+
+    fn set_size_inner(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        owner: Option<usize>,
+        drain_during_cut: bool,
+    ) -> Result<Option<Resized>, String> {
         let (old_cols, old_rows) = self.cols_rows();
         if (old_cols, old_rows) == (cols, rows) {
             return Ok(None);
@@ -2076,7 +2089,7 @@ impl Owner {
             let s = &self.subs[i];
             s.flow == Flow::Block && s.shared.paused.load(SeqCst)
         });
-        if !self.eof && !self.cut && self.master.is_some() && !held_back {
+        if !self.eof && (!self.cut || drain_during_cut) && self.master.is_some() && !held_back {
             // Until the PTY is empty, or a bound: a program that writes as fast as it is read
             // never leaves it empty, and has no last old-size byte to wait for. Without the
             // bound this loop ran for as long as such a program kept up (a `yes`: 22 MB into one
@@ -2357,6 +2370,12 @@ impl Owner {
                 Some(i) => {
                     let was_owner = self.subs[i].role == Role::Own;
                     let ended_paste = self.take_ended_paste(conn, "its writer unsubscribed", true);
+                    // Answer other connections' held `sync`s right after paste teardown and before
+                    // writer/lease cleanup so they hear `SyncReply` at the pre-cleanup `seq` and
+                    // strictly ahead of `EVENT writer`/`role`/`owner`/`size`. A `status` right
+                    // after that `SyncReply` may briefly still list the leaving subscriber; the
+                    // other connection's `sync` orders input, not this client's subscription.
+                    self.reply_syncs_published(&ended_paste.other_syncs);
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
@@ -2373,7 +2392,7 @@ impl Owner {
                             );
                         }
                     }
-                    self.reply_ended_paste(ended_paste, true);
+                    self.reply_ended_paste_own(ended_paste, true);
                     self.reply_ok_published(out, req, &Empty {});
                     true
                 }
@@ -2391,6 +2410,9 @@ impl Owner {
                 if let Some(i) = self.sub_index(conn) {
                     let was_owner = self.subs[i].role == Role::Own;
                     let ended_paste = self.take_ended_paste(conn, "its writer's connection closed", false);
+                    // Same order as `Unsubscribe`: answer other connections' held `sync`s before
+                    // writer/lease cleanup events (their `sync` orders input, not this sub).
+                    self.reply_syncs_published(&ended_paste.other_syncs);
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
@@ -2407,7 +2429,7 @@ impl Owner {
                             );
                         }
                     }
-                    self.reply_ended_paste(ended_paste, false);
+                    self.reply_ended_paste_own(ended_paste, false);
                 }
                 true
             }
@@ -2882,12 +2904,18 @@ impl Owner {
                 true
             }
             TermOp::Cut { snapshot } => {
+                // 1. Finish paste state (`publish_input`) and mark `self.cut = true` (queues no
+                //    frames and reads no PTY, keeping `self.seq` unchanged).
                 let cut_paste = self.take_cut_paste();
+                self.cut = true;
+                // 2. Publish `flow = "paused"` and `subs`, then send `BUSY` and queued `SyncReply`s
+                //    strictly ahead of `restore_lease_on_cut`'s events.
+                self.reply_cut_paste(cut_paste);
+                // 3. Release mouse grab, flush input, and restore any transient lease (still
+                //    draining pre-resize PTY bytes before restoring `pre_lease_size`).
                 self.release_mouse_grab_on_cut();
                 self.flush_input();
                 self.restore_lease_on_cut();
-                self.cut = true;
-                self.reply_cut_paste(cut_paste);
                 let kind = if snapshot { blob::KIND_SNAPSHOT } else { blob::KIND_VT };
                 match self.save(kind, true) {
                     Ok(()) => true,
@@ -3126,7 +3154,7 @@ impl Owner {
         EndedPaste { waiting, dropped_syncs, other_syncs }
     }
 
-    fn reply_ended_paste(&mut self, ended: EndedPaste, reply_syncs: bool) {
+    fn reply_ended_paste_own(&mut self, ended: EndedPaste, reply_syncs: bool) {
         if let Some((w, msg)) = ended.waiting {
             self.reply_err_published(&w.out, w.req, code::BAD_REQUEST, msg);
             if reply_syncs {
@@ -3139,12 +3167,12 @@ impl Owner {
         if reply_syncs {
             self.reply_syncs_err_published(&ended.dropped_syncs, code::NOT_SUBSCRIBED, "subscription ended");
         }
-        self.reply_syncs_published(&ended.other_syncs);
     }
 
     /// An upgrade's cut during a paste: ends the paste and flushes its bytes and held input
-    /// (publishing `stats.paste = None`) without replying yet, so `TermOp::Cut` can finish mouse
-    /// and lease cleanup and set `self.cut = true` before `BUSY` / `SyncReply` reach the wire.
+    /// (publishing `stats.paste = None`) without replying yet, so `TermOp::Cut` can set
+    /// `self.cut = true` and publish `flow = "paused"` before `BUSY` / `SyncReply` reach the wire
+    /// ahead of `restore_lease_on_cut`'s events.
     fn take_cut_paste(&mut self) -> Option<CutPaste> {
         let conn = self.pasting.as_ref()?.conn;
         let why = format!("termd upgraded during the paste into {}; the rest of it is dropped", self.tref.id);
@@ -3831,6 +3859,7 @@ mod tests {
         let mut depth: i32 = 0;
         let mut out_reply_hits = 0usize;
         let mut ty_reply_hits = 0usize;
+        let mut terminal_ended_calls = 0usize;
 
         for (idx, line) in prod.lines().enumerate() {
             let trimmed = line.trim();
@@ -3852,22 +3881,30 @@ mod tests {
                     fn_depth = Some(depth);
                 }
             }
-            assert!(
-                !(code.contains("use ") && code.contains("out::") && code.contains("reply_")),
-                "owner.rs:{} must not import raw out::reply_* into scope: {trimmed}",
-                idx + 1
-            );
+            let who = current_fn.as_deref().unwrap_or("<top-level>");
             let has_out = code.contains("out::reply_");
             let has_ty = code.contains("ty::REPLY");
-            if has_out || has_ty {
-                let who = current_fn.as_deref().unwrap_or("<top-level>");
+            let has_raw_ident = code
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|tok| matches!(tok, "reply_ok" | "reply_err"));
+            if has_out || has_ty || has_raw_ident {
                 assert!(
                     ALLOWED.contains(&who),
-                    "owner.rs:{} calls raw reply outside allowed helpers (in fn `{who}`): {trimmed}",
+                    "owner.rs:{} calls or imports raw reply outside allowed helpers (in fn `{who}`): {trimmed}",
                     idx + 1
                 );
                 out_reply_hits += usize::from(has_out);
                 ty_reply_hits += usize::from(has_ty);
+            }
+            if code.contains("reply_terminal_ended(") {
+                assert!(
+                    matches!(who, "finish" | "refuse" | "reply_terminal_ended"),
+                    "owner.rs:{} calls reply_terminal_ended outside finish/refuse (in fn `{who}`): {trimmed}",
+                    idx + 1
+                );
+                if who != "reply_terminal_ended" {
+                    terminal_ended_calls += 1;
+                }
             }
             let mut in_str = false;
             let mut in_char = false;
@@ -3915,5 +3952,9 @@ mod tests {
         }
         assert!(out_reply_hits >= 5, "expected out::reply_ calls in allowed helpers, found {out_reply_hits}");
         assert!(ty_reply_hits >= 2, "expected ty::REPLY uses in allowed helpers, found {ty_reply_hits}");
+        assert!(
+            terminal_ended_calls >= 5,
+            "expected reply_terminal_ended calls in finish/refuse, found {terminal_ended_calls}"
+        );
     }
 }

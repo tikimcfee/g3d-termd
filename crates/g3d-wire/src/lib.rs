@@ -120,6 +120,7 @@ mod tests {
                 generation: None,
                 lease: None,
                 owner_seq: None,
+                created_at: None,
             }
         );
         assert_eq!(encode_json(ty::REPLY, 0, &ReplyOk { req: 2, ok: true, body: &body }), v[3]);
@@ -557,6 +558,7 @@ mod tests {
         let old_sub: SubscribeReply =
             serde_json::from_str(r#"{"handle":7,"role":"attach","seq":1,"cols":80,"rows":24}"#).unwrap();
         assert_eq!(old_sub.owner_seq, None);
+        assert_eq!(old_sub.created_at, None);
         let old_take: TakeReply = serde_json::from_str(r#"{"role":"own"}"#).unwrap();
         assert_eq!(
             old_take,

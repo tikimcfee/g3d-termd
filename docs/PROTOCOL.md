@@ -270,7 +270,7 @@ Error codes, the same for every op:
 | `bad_request` | a field is missing (other than `req`), has the wrong type, or is out of range |
 | `unknown_op` | the daemon does not know this `op` (an older daemon) |
 | `unsupported` | the op is known but a mode or feature it names is not available |
-| `no_terminal` | no live terminal has this `id` or `handle`. (1.10) On `subscribe` with `last_created_at`, `error.ended` (`{"at_ms", "exit"?}`) is attached iff the holder's bounded in-memory close ring (256 entries by default, `--ended-ring`, oldest evicted, surviving brain restarts/upgrades and `upgrade --holder`, nothing written to disk) holds an entry matching `(id, last_created_at)` |
+| `no_terminal` | no live terminal has this `id` or `handle`. (1.10) On `subscribe` with `last_created_at`, `error.ended` (`{"at_ms", "exit"?}`) is attached iff the holder's bounded in-memory close ring (256 entries by default, `--ended-ring`, clamped to at most 32768 so a full hold `welcome` fits inside `max_frame`, oldest evicted, surviving brain restarts/upgrades and `upgrade --holder`, nothing written to disk) holds an entry matching `(id, last_created_at)`. The holder's reap is authoritative (if a brain's kill-grace backstop or owner panic recorded `exit: null` first, a later holder reap overwrites it). Against an older hold-2.3 holder (brain-only upgrade without `--holder`), the brain keeps the ring in memory for its own lifetime only — entries do not survive a subsequent brain restart until the holder is upgraded too |
 | `exists` | `create` with `if_exists: "error"` named a live terminal |
 | `not_subscribed` | the op needs a subscription this connection does not hold |
 | `already_subscribed` | this connection already subscribes to that terminal |
@@ -471,7 +471,7 @@ says what each step reached.
 | `viewport` | none | (1.9, feature `viewport`) initial advisory viewer size `{"cols": C, "rows": R}` (1 to 4096 each), shown in `status`; never resizes the PTY |
 | `state_events` | `false` | (1.10, feature `state_table`) opt into atomic `EVENT state` snapshots on this handle; replaces `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events |
 | `suspended` | `false` | (1.10, feature `suspend`) start this subscription suspended (see [`suspend`](#suspend-110)). With `state_events: true`, one initial `EVENT state` (`you.suspended: true`) still follows `REPLY` with no `REPAINT`; otherwise nothing follows `REPLY` until unsuspended |
-| `last_created_at` | none | (1.10) terminal identity (`created_at`) last observed by this client for `id`. If `subscribe` fails with `no_terminal`, `error.ended` (`{"at_ms", "exit"?}`) is populated only when the bounded close ring has an entry matching `(id, last_created_at)` (reused ids never report an earlier terminal's end; omitting `last_created_at`, e.g. for a viewer that never observed `created_at`, yields a plain `no_terminal` without `ended`). A terminal restored from a pre-1.10 record lacking `created_at` is assigned one at restore (persisted in the holder record) |
+| `last_created_at` | none | (1.10) terminal identity (`created_at`) last observed by this client for `id`. If `id` is live, `subscribe` succeeds normally and returns the live terminal's `created_at` in `REPLY` (so even a client not opting into `state_events` can tell that `id` now names a newer terminal). If `subscribe` fails with `no_terminal`, `error.ended` (`{"at_ms", "exit"?}`) is populated only when the bounded close ring has an entry matching `(id, last_created_at)` (reused ids never report an earlier terminal's end; omitting `last_created_at`, e.g. for a viewer that never observed `created_at`, yields a plain `no_terminal` without `ended`). A terminal restored from a pre-1.10 record lacking `created_at` is assigned one at restore (persisted in the holder record) |
 
 Roles:
 
@@ -495,14 +495,18 @@ Reply, then frames, in this order:
    (the size after any `cols`/`rows` you gave). (1.9) The reply also carries `owner_seq` (this
    terminal's per-brain monotonic ownership sequence, starting at 1, incremented before the reply
    when `role` is `"own"` and unchanged for `"attach"`/`"watch"`), and when `role` is `"own"`,
-   `transient`, `generation`, and (when `transient` is `true`) `lease`.
-2. (1.10) With `state_events: true`: one `EVENT state` at the terminal's current `ver` (strictly
-   ahead of `REPAINT`), then with `mode: "raw"` (unless suspended, either via `suspended: true` or
-   an active connection-wide `suspend {all: true, suspended: true}`) one `REPAINT` at that `seq`
-   (and none of the seven legacy per-field events). Otherwise (1.9 and earlier): unless suspended,
-   with `mode: "raw"` one `REPAINT` at that `seq`, followed by the terminal's state as legacy
-   events (`modes`, then `title` if the program set one, then `pwd` if it reported one, then (1.9)
-   `owner` and `writer` (`null` when vacant / none)).
+   `transient`, `generation`, and (when `transient` is `true`) `lease`. (1.10) The reply also
+   carries optional `created_at` (matching `TermInfo.created_at` and `StateEvent.created_at`), so
+   a viewer that does not opt into `state_events` can still detect when `id` now names a newer
+   terminal than its `last_created_at`.
+2. (1.10) With `state_events: true`: one `EVENT state` (marked keep so it is never dropped and does
+   not count against the lossy check of a large initial repaint) at the terminal's current `ver`
+   (strictly ahead of `REPAINT`), then with `mode: "raw"` (unless suspended, either via
+   `suspended: true` or an active connection-wide `suspend {all: true, suspended: true}`) one
+   `REPAINT` at that `seq` (and none of the seven legacy per-field events). Otherwise (1.9 and
+   earlier): unless suspended, with `mode: "raw"` one `REPAINT` at that `seq`, followed by the
+   terminal's state as legacy events (`modes`, then `title` if the program set one, then `pwd` if
+   it reported one, then (1.9) `owner` and `writer` (`null` when vacant / none)).
 3. `OUTPUT` from that `seq` on, and events as they happen.
 
 One connection holds at most one subscription per terminal. To switch modes,
@@ -698,10 +702,14 @@ While effectively suspended:
   suspended owner never counts toward `BLOCK_HIGH` or pauses PTY reads.
 - **Ownership preserved:** suspending preserves the subscriber's `role` and active transient
   `lease` (including `prior_owner` reinstatement while suspended).
+- **Pending history rows:** `history_rows` asked for on `subscribe {suspended: true, history_rows}`
+  or via `repaint {history_rows}` while effectively suspended is remembered per subscriber as the
+  largest pending count, applied to the live `REPAINT` sent on unsuspend, and cleared afterward.
 - **On unsuspend (effective `true → false`):** termd restores `flow` to the subscriber's requested
   flow if `role` is `"own"`, increments `state_ver`, and immediately queues one `EVENT state`
-  (marked keep so it is never dropped) at the current `ver` followed by a fresh `REPAINT` (live or
-  view, for `mode: "raw"`) strictly before any subsequent `OUTPUT` (for legacy handles without
+  (marked keep so it is never dropped and does not count against the lossy check) at the current
+  `ver` followed by a fresh `REPAINT` (live with any pending `history_rows`, or view, for
+  `mode: "raw"`) strictly before any subsequent `OUTPUT` (for legacy handles without
   `state_events`: `REPAINT` or `size`, then `role`, then state events), then answers `ok`.
 
 ### `resize`
@@ -1534,20 +1542,23 @@ termd never lets one slow subscriber stall a terminal or the other subscribers, 
 the daemon. Each subscription has a queue of the frames termd has yet to write to it:
 `OUTPUT`, `REPAINT` and events alike.
 
-- **`flow: "lossy"`** (the default for `watch` and `attach`): when a frame would take a
-  subscriber's queue past 4 MiB, the subscriber **lags**. termd drops its queued `OUTPUT`,
+- **`flow: "lossy"`** (the default for `watch` and `attach`): when a droppable frame would take a
+  subscriber's non-empty droppable queue past 4 MiB, the subscriber **lags** (keep frames such as
+  `lagged`, initial/unsuspend/resync `state`, `role`, `exit`, `closed`, and `error` do not count
+  toward the droppable byte check, so an empty data queue always accepts a single large `REPAINT`,
+  including one with `history_rows`). termd drops its queued `OUTPUT`,
   `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
-  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) unsuspend / final
-  `exit`-reason `state`) and queues nothing more for it until it has read everything still on its way. Then it
+  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) initial / unsuspend /
+  resync / final `exit`-reason `state`) and queues nothing more for it until it has read everything still on its way. Then it
   **resyncs**, in this order:
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
      `OUTPUT` you got (0 for `mode: "none"` and for a subscriber scrolled back with `view`,
      which get no output);
-  2. (1.10) for `state_events: true` handles: one `EVENT state` at the current `ver` (no `ver`
-     increment), strictly ahead of (with `mode: "raw"`) a `REPAINT` at that `seq` (a view repaint
-     if you are scrolled back). Because resync restates the full snapshot at the current `ver`,
-     dropping intermediate routine `EVENT state` frames during lag loses no state.
+  2. (1.10) for `state_events: true` handles: one `EVENT state` (marked keep) at the current `ver`
+     (no `ver` increment), strictly ahead of (with `mode: "raw"`) a `REPAINT` at that `seq` (a view
+     repaint if you are scrolled back). Because resync restates the full snapshot at the current
+     `ver`, dropping intermediate routine `EVENT state` frames during lag loses no state.
   3. for legacy (`state_events: false`) handles: with `mode: "raw"`, a `REPAINT` at that `seq` (a
      view repaint if you are scrolled back); with `mode: "none"`, a `size` event; then the state
      events, as at subscribe: `modes`, then `title` and `pwd` when set, then (1.9) `owner` and
@@ -1859,12 +1870,17 @@ writes, and send keystrokes as `INPUT`.
   per-handle and connection-wide (`all: true`) `suspend` and `subscribe.suspended` (feature
   `suspend`): orthogonal handle/connection flags, zero routine frames while suspended (including
   deferred `EVENT state`), lossy flow control while preserving `role` and `lease`, and one keep
-  `EVENT state` + `REPAINT` on unsuspend. Also adds `subscribe.last_created_at` and optional
+  `EVENT state` + `REPAINT` on unsuspend (remembering the largest pending `history_rows` requested
+  via `subscribe` or `repaint` while suspended). Also adds optional `SubscribeReply.created_at`,
+  `subscribe.last_created_at`, and optional
   `WireError.ended` (`{"at_ms", "exit"?}`) on `no_terminal`, backed by a holder-retained bounded
-  in-memory close ring (default 256, `--ended-ring`, nothing on disk) keyed by `(id, created_at)`
-  for both natural exits and kills, surviving brain crash/upgrade and `upgrade --holder` (hold 2.4,
-  holder record 1.1; monotonic `created_at` allocator; pre-1.10 restored records lacking
-  `created_at` receive one at restore; omitted `last_created_at` returns plain `no_terminal`).
+  in-memory close ring (default 256, `--ended-ring` clamped to at most 32768, nothing on disk)
+  keyed by `(id, created_at)` for both natural exits and kills, surviving brain crash/upgrade and
+  `upgrade --holder` (hold 2.4, holder record 1.1; holder reap authoritative over brain
+  `finish(None)` placeholders; monotonic `created_at` allocator; pre-1.10 restored records lacking
+  `created_at` receive one at restore; omitted `last_created_at` returns plain `no_terminal`;
+  against an older hold-2.3 holder the brain's ring does not survive a brain restart until the
+  holder is upgraded too).
   Additive: 1.9 and earlier clients never set `state_events`, `suspended`, or `last_created_at`,
   never send `suspend`, and receive the exact 1.9 event stream and `owner_seq` unchanged.
 - **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked

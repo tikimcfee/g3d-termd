@@ -313,16 +313,21 @@ mod tests {
         );
         assert!(decode(b"G3DBLOB1 something else entirely").unwrap_err().contains("magic"));
         // (1.1) A record carrying `ended` and `ended_at` round-trips cleanly.
-        let mut r11 = sample();
-        r11.terms[0].ended_at = Some(1_794_519_000_500);
-        r11.ended.push(Ended {
+        let r11 = sample_v1_1();
+        let b11 = encode(&r11);
+        assert_eq!(decode(&b11).unwrap(), r11);
+    }
+
+    fn sample_v1_1() -> Record {
+        let mut r = sample();
+        r.terms[0].ended_at = Some(1_794_519_000_500);
+        r.ended.push(Ended {
             id: "t0".into(),
             created_at: 1_794_518_000_001,
             at_ms: 1_794_519_000_123,
             exit: Some(serde_json::json!({"code": 0})),
         });
-        let b11 = encode(&r11);
-        assert_eq!(decode(&b11).unwrap(), r11);
+        r
     }
 
     /// Every record format a release wrote stays decodable (append-only fixtures).
@@ -330,6 +335,8 @@ mod tests {
     fn every_fixture_decodes() {
         let v1 = include_bytes!("../tests/fixtures/holder-record-v1.bin");
         assert_eq!(decode(v1).unwrap(), sample());
+        let v1_1 = include_bytes!("../tests/fixtures/holder-record-v1_1.bin");
+        assert_eq!(decode(v1_1).unwrap(), sample_v1_1());
     }
 
     /// Writes the fixture of this format (once, when a format version is born:
@@ -337,9 +344,9 @@ mod tests {
     #[test]
     #[ignore]
     fn write_fixture() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/holder-record-v1.bin");
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/holder-record-v1_1.bin");
         std::fs::create_dir_all(std::path::Path::new(p).parent().unwrap()).unwrap();
         assert!(!std::path::Path::new(p).exists(), "fixtures are append-only: {p} exists");
-        std::fs::write(p, encode(&sample())).unwrap();
+        std::fs::write(p, encode(&sample_v1_1())).unwrap();
     }
 }

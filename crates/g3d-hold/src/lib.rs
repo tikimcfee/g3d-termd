@@ -198,6 +198,11 @@ pub const HOLD: [u64; 2] = [2, 4];
 /// Default maximum number of ended terminals kept in the holder's in-memory close ring.
 pub const ENDED_RING_DEFAULT: usize = 256;
 
+/// Hard upper bound on `--ended-ring`: worst-case serialized `welcome.ended` (32,768 entries with
+/// max 64-byte ids and full timestamps/exit status, ~6.1 MiB) plus leftovers stays well inside
+/// `g3d_wire::frame::DEFAULT_MAX_FRAME` (16 MiB) on the hold link.
+pub const ENDED_RING_MAX: usize = 32_768;
+
 /// Bytes per terminal in the `seq_marks` page: one little-endian `u64`, the terminal's `seq`
 /// after the brain's latest read.
 pub const MARK_BYTES: usize = 8;

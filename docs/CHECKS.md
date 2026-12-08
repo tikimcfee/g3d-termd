@@ -121,7 +121,9 @@ temporary directory.
   commit's drain ending the namespace with no re-exec, and in the final record's check aborting
   the upgrade and ending it at once); `g3d-hold`'s
   units (the holder record round-trips and refuses a torn, short or foreign one;
-  `tests/fixtures/holder-record-v1.bin` decodes; `/proc/<pid>/stat` names with parentheses);
+  `tests/fixtures/holder-record-v1.bin` and `tests/fixtures/holder-record-v1_1.bin` decode; a full
+  `ENDED_RING_MAX` (32,768) hold `welcome` fits inside `DEFAULT_MAX_FRAME`; `/proc/<pid>/stat` names
+  with parentheses);
   the environment (`src/env.rs` unit tests, and `tests/env.rs`: a daemon started from a stripped
   environment with a stale `DISPLAY`, Terminal.app's and tmux's identity, a parent shell's state,
   `SIGINT` ignored, a low fd limit, a Claude Code shell's, atuin's, a unit's and launchd's variables
@@ -212,18 +214,25 @@ temporary directory.
   EOF mid-session or during `HELLO` for both `attach` and `status --follow --json`, exit `0` on
   `Event::Closed` and `ERROR exiting`, and exit `1` on `ERROR brain_failed`); `g3d
   upgrade --holder` failing at once, saying so, when the namespace ends in its commit), protocol
-  1.10 (`tests/protocol_1_10.rs`: `state_ver` monotonic ordering and `EVENT state` strictly ahead
-  of `REPAINT`/`OUTPUT` across subscribe, resize, PTY output, and lag resync; A1 `you`-only
-  scoping with zero sibling wake-ups and private `you.lease`; A2 replacement of legacy
-  `owner`/`role`/`size`/`writer`/`modes`/`title`/`pwd` events while keeping `bell`/`lagged`/`exit(ver)`/
-  `closed(ver)`/`error` and leaving 1.9 clients unchanged; `Op::Suspend` per-handle and
-  connection-wide `all: true` combined orthogonally, `subscribe { suspended: true }` single initial
-  `EVENT state` with no `REPAINT`, zero-frame deferral under floods while keeping role/lease and
-  never pausing `Flow::Block` PTY reads, and keep `EVENT state` before `REPAINT` on unsuspend;
-  holder-retained bounded `ended` close ring keyed by `(id, created_at)` for natural exits, kills,
-  id reuse, and ring eviction, survival across brain crash, brain upgrade, and holder re-exec,
-  pre-1.10 missing `created_at` assignment and persistence at restore, and brain-only upgrade over
-  a simulated 1.9 / hold-2.3 holder), `g3d new` sending its
+  1.10 (`tests/protocol_1_10.rs` and unit tests: `state_ver` monotonic ordering and `EVENT state`
+  strictly ahead of `REPAINT`/`OUTPUT` across subscribe, resize (`EVENT state` → `REPAINT` →
+  `REPLY`), PTY output, and lag resync; `Keep` initial/unsuspend/resync `EVENT state` excluded
+  from the lossy droppable-byte check so large `history_rows` repaints deliver with zero `lagged`
+  under small `--lossy-queue` and immediate `suspend { all: true }` under backpressure never drops
+  initial `EVENT state`; A1 `you`-only scoping with zero sibling wake-ups and private `you.lease`;
+  A2 replacement of legacy `owner`/`role`/`size`/`writer`/`modes`/`title`/`pwd` events while
+  keeping `bell`/`lagged`/`exit(ver)`/`closed(ver)`/`error` and leaving 1.9 clients unchanged;
+  `Op::Suspend` per-handle and connection-wide `all: true` combined orthogonally, `subscribe
+  { suspended: true }` single initial `EVENT state` with no `REPAINT`, largest pending
+  `history_rows` preserved from suspended `subscribe`/`repaint` and cleared on unsuspend,
+  zero-frame deferral under floods while keeping role/lease and never pausing `Flow::Block` PTY
+  reads, keep `EVENT state` before `REPAINT` on unsuspend, and legacy (non-`state_events`)
+  `Raw`/`None` suspend and unsuspend sequences; `SubscribeReply.created_at` for both 1.10 and
+  legacy subscribers; holder-retained bounded `ended` close ring clamped to 32,768 and keyed by
+  `(id, created_at)` for natural exits, kills, id reuse, ring eviction, authoritative holder
+  `exited` overwriting brain `finish(None)` placeholders, survival across brain crash, brain
+  upgrade, and holder re-exec, pre-1.10 missing `created_at` assignment and persistence at restore,
+  and brain-only upgrade over a simulated 1.9 / hold-2.3 holder), `g3d new` sending its
   environment as the base (a stale `DISPLAY` and `FOO` arrive, `REX_SESSION` doesn't; `-e`;
   `--clean` taking the session's fresh `DISPLAY`; `-e NAME` with a non-UTF-8 value refused; a
   `PATH` holding `.` finding a program in the caller's directory) and `g3d env`'s tags, and the

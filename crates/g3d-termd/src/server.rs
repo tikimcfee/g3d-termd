@@ -366,7 +366,7 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
             paste_timeout: Duration::from_millis(args.paste_timeout_ms),
             env: env_policy.clone(),
             terminals_follow_queue: args.terminals_follow_queue,
-            ended_ring: args.ended_ring,
+            ended_ring: args.ended_ring.min(g3d_hold::ENDED_RING_MAX),
         },
         start.hold.clone(),
         start.marks.clone(),
@@ -531,17 +531,9 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
     }
     let to_owner = {
         let reg = reg.clone();
-        move |h: u32, told: Told| {
-            let op = match told {
-                Told::Exited(e) => TermOp::Exited(e),
-                Told::Saved { seq, kept } => TermOp::Saved { seq, kept },
-            };
-            if let Some(t) = reg.by_handle(h) {
-                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op, done: None });
-            }
-        }
+        move |h: u32, told: Told| route_hold_told(&reg, h, told)
     };
-    start.wait_go(&|h, e| to_owner(h, Told::Exited(e)));
+    start.wait_go(&to_owner);
     reg.go();
     let listener = std::os::unix::net::UnixListener::from(std::mem::replace(&mut start.listener, dup_null()));
     let (hold, ctl) = start.spawn_reader(Box::new(to_owner));
@@ -1600,6 +1592,36 @@ async fn upgrade_failed(srv: &Arc<Server>, asker: &Arc<ConnOut>, why: String) {
     asker.frame(frame::encode_json(ty::EVENT, 0, &Event::UpgradeFailed { message: why }));
 }
 
+/// Routes one holder message (`exited` / `snapshot_kept` / `snapshot_lost`) to its owner thread.
+/// When an `exited` arrives after the owner thread has already left the registry (e.g. a
+/// `finish(None)` kill-grace backstop or panic), the holder's report is authoritative and
+/// overwrites any brain placeholder entry for `(id, created_at)` in the close ring.
+fn route_hold_told(reg: &Registry, h: u32, told: Told) {
+    match told {
+        Told::Exited { exit, id, created_at } => {
+            if let Some(t) = reg.by_handle(h)
+                && t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Exited(exit), done: None }).is_ok()
+            {
+                return;
+            }
+            if let (Some(id), Some(created_at)) = (id, created_at)
+                && created_at > 0
+            {
+                let at_ms = exit.at_ms.unwrap_or_else(status::ms_now);
+                let exit_status = (exit.code.is_some() || exit.signal.is_some())
+                    .then(|| ExitStatus { code: exit.code, signal: exit.signal.map(crate::spawn::signal_name) });
+                reg.record_ended(id, created_at, EndedInfo { at_ms, exit: exit_status });
+            }
+        }
+        Told::Saved { seq, kept } => {
+            if let Some(t) = reg.by_handle(h) {
+                let _ =
+                    t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Saved { seq, kept }, done: None });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ConnOut, sanitize_client, wait_flushed_or_stalled_for};
@@ -1722,5 +1744,52 @@ mod tests {
         assert!(wait_flushed_or_stalled_for(&out, Duration::from_millis(120)).await);
         writer.await.unwrap();
         assert_eq!(reader.await.unwrap(), payload);
+    }
+
+    /// (L5 + L7) A late authoritative holder `exited` overwrites a brain `finish(None)`
+    /// placeholder entry for `(id, created_at)` whether the handle already left `Registry` or its
+    /// owner channel closed; and `Registry::new` clamps `ended_ring` to `ENDED_RING_MAX`.
+    #[test]
+    fn late_holder_exited_overwrites_brain_placeholder_and_clamps_ended_ring() {
+        use super::{EndedInfo, ExitStatus, Registry, TermRef, Told, route_hold_told};
+        use crate::hold;
+
+        let reg = Registry::for_test(g3d_hold::ENDED_RING_MAX + 12_345);
+        assert_eq!(reg.cfg.ended_ring, g3d_hold::ENDED_RING_MAX);
+
+        // Case 1: Owner already left `Registry` after `finish(None)` recorded `exit: None`.
+        reg.record_ended("t1".into(), 100, EndedInfo { at_ms: 500, exit: None });
+        assert_eq!(reg.lookup_ended("t1", Some(100)), Some(EndedInfo { at_ms: 500, exit: None }));
+        route_hold_told(
+            &reg,
+            1,
+            Told::Exited {
+                exit: hold::Exit { code: Some(9), signal: None, at_ms: Some(750) },
+                id: Some("t1".into()),
+                created_at: Some(100),
+            },
+        );
+        assert_eq!(
+            reg.lookup_ended("t1", Some(100)),
+            Some(EndedInfo { at_ms: 750, exit: Some(ExitStatus { code: Some(9), signal: None }) })
+        );
+
+        // Case 2: Handle is still in `Registry` momentarily, but its owner receiver already dropped.
+        let tref = TermRef::for_test("t2", 2);
+        reg.insert_for_test(tref);
+        reg.record_ended("t2".into(), 200, EndedInfo { at_ms: 600, exit: None });
+        route_hold_told(
+            &reg,
+            2,
+            Told::Exited {
+                exit: hold::Exit { code: None, signal: Some(libc::SIGKILL), at_ms: Some(850) },
+                id: Some("t2".into()),
+                created_at: Some(200),
+            },
+        );
+        assert_eq!(
+            reg.lookup_ended("t2", Some(200)),
+            Some(EndedInfo { at_ms: 850, exit: Some(ExitStatus { code: None, signal: Some("KILL".into()) }) })
+        );
     }
 }

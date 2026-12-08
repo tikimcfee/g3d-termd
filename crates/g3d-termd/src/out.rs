@@ -73,8 +73,12 @@ impl Wake {
 
 /// What a subscription shares between its owner thread and its connection's writer.
 pub struct SubShared {
-    /// Bytes of this subscription's frames queued and not yet written.
+    /// Bytes of this subscription's frames queued and not yet written (all kinds, including `Keep`).
     pub queued: AtomicUsize,
+    /// Bytes of this subscription's droppable (`Data` or `Event`, non-`Keep`) frames queued and
+    /// not yet written. Used by the lossy overflow check so `Keep` frames ahead of a `REPAINT`
+    /// (initial/unsuspend/resync `EVENT state`, `EVENT lagged`) never trip lag on an empty data queue.
+    pub droppable_queued: AtomicUsize,
     /// A blocking owner over its high mark: the owner thread stops reading the PTY.
     pub paused: AtomicBool,
     /// A lossy subscriber whose frames were dropped: the owner thread queues nothing more
@@ -96,6 +100,7 @@ impl SubShared {
     pub fn counted() -> Self {
         Self {
             queued: AtomicUsize::new(0),
+            droppable_queued: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             lags: AtomicU64::new(0),
@@ -123,8 +128,11 @@ impl SubShared {
         true
     }
 
-    fn written(&self, n: usize) {
-        let left = self.queued.fetch_sub(n, SeqCst) - n;
+    fn written(&self, total: usize, droppable: usize) {
+        if droppable > 0 {
+            self.droppable_queued.fetch_sub(droppable, SeqCst);
+        }
+        let left = self.queued.fetch_sub(total, SeqCst) - total;
         if left < BLOCK_LOW.load(SeqCst) && self.paused.swap(false, SeqCst) {
             self.wake();
         }
@@ -201,7 +209,11 @@ impl ConnOut {
             return;
         }
         if let Some(s) = &item.sub {
-            s.queued.fetch_add(item.len(), SeqCst);
+            let n = item.len();
+            s.queued.fetch_add(n, SeqCst);
+            if item.kind != Kind::Keep {
+                s.droppable_queued.fetch_add(n, SeqCst);
+            }
         }
         q.items.push_back(item);
         drop(q);
@@ -237,7 +249,7 @@ impl ConnOut {
         });
         drop(q);
         if freed > 0 {
-            sub.written(freed);
+            sub.written(freed, freed);
         }
         stop
     }
@@ -250,7 +262,9 @@ impl ConnOut {
         drop(q);
         for it in items {
             if let Some(s) = &it.sub {
-                s.written(it.len());
+                let n = it.len();
+                let drop_n = if it.kind != Kind::Keep { n } else { 0 };
+                s.written(n, drop_n);
             }
         }
         self.notify.notify_one();
@@ -367,7 +381,9 @@ impl ConnOut {
             }
             for it in &batch {
                 if let Some(s) = &it.sub {
-                    s.written(it.len());
+                    let n = it.len();
+                    let drop_n = if it.kind != Kind::Keep { n } else { 0 };
+                    s.written(n, drop_n);
                 }
             }
             if !ok {

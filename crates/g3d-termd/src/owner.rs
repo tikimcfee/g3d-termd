@@ -139,7 +139,8 @@ struct RegInner {
 }
 
 impl Registry {
-    pub fn new(cfg: Config, hold: Arc<Hold>, marks: Arc<Marks>, errors: Arc<Errors>) -> Arc<Self> {
+    pub fn new(mut cfg: Config, hold: Arc<Hold>, marks: Arc<Marks>, errors: Arc<Errors>) -> Arc<Self> {
+        cfg.ended_ring = cfg.ended_ring.min(g3d_hold::ENDED_RING_MAX);
         let mut max_created = 0u64;
         let mut ended = VecDeque::new();
         for e in &hold.welcome.ended {
@@ -255,6 +256,53 @@ impl Registry {
             g.by_handle.remove(&t.handle);
             g.by_id.remove(&t.id);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(ended_ring: usize) -> Arc<Self> {
+        let (hold, marks) = Hold::for_test();
+        let errors = Arc::new(Errors::new(16));
+        let env_policy = Arc::new(env::Policy::new(
+            env::SessionSource::Daemon,
+            env::Settings {
+                scrub: Vec::new(),
+                shell: None,
+                login_shell: false,
+                locale_fill: None,
+                login_path: "/usr/bin:/bin".into(),
+                config: None,
+                term: "xterm-256color".into(),
+                socket: "/tmp/test.sock".into(),
+                version: "test".into(),
+            },
+            Duration::from_secs(1),
+            Vec::new(),
+        ));
+        Self::new(
+            Config {
+                ns: Some("test".into()),
+                default_scrollback: 1024,
+                max_scrollback: 1024,
+                #[cfg(feature = "test-hooks")]
+                test_hooks: false,
+                snapshot_interval: Duration::ZERO,
+                kill_grace: Duration::from_secs(1),
+                engine: "test".into(),
+                input_max: 4096,
+                paste_timeout: Duration::ZERO,
+                env: env_policy,
+                terminals_follow_queue: 1024,
+                ended_ring,
+            },
+            hold,
+            marks,
+            errors,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, t: Arc<TermRef>) {
+        self.insert(t);
     }
 }
 
@@ -783,6 +831,10 @@ struct Sub {
     /// (1.10, feature `suspend`) Connection-wide suspend flag (`Op::Suspend { all: true }`), orthogonal
     /// to `handle_suspended` (`is_suspended = handle_suspended || conn_suspended`).
     conn_suspended: bool,
+    /// (1.10, feature `suspend`) Largest `history_rows` requested via `subscribe { suspended: true,
+    /// history_rows }` or `repaint { history_rows }` while suspended; applied to the live `REPAINT`
+    /// emitted on unsuspend and cleared afterward.
+    pending_history_rows: u32,
 }
 
 impl Sub {
@@ -1901,8 +1953,11 @@ impl Owner {
             return;
         }
         let len = head.len() + body.as_ref().map_or(0, |b| b.len());
-        let queued = s.shared.queued.load(SeqCst);
-        if s.flow == Flow::Lossy && !keep && queued > 0 && queued + len > lossy_max() {
+        // Count only droppable (non-`Keep`) queued bytes toward the lossy threshold so a `Keep`
+        // frame ahead of a repaint (initial/unsuspend/resync `EVENT state`, `EVENT lagged`) never
+        // causes an empty data queue to trip lag on a large history repaint.
+        let droppable = s.shared.droppable_queued.load(SeqCst);
+        if s.flow == Flow::Lossy && !keep && droppable > 0 && droppable + len > lossy_max() {
             let stop = s.out.drop_sub_frames(&s.shared);
             s.lag = Some(stop.unwrap_or(s.sent_end));
             s.shared.lagging.store(true, SeqCst);
@@ -1952,8 +2007,9 @@ impl Owner {
             );
             self.event_to(i, true, &Event::Lagged { dropped, seq: self.seq });
             if self.subs[i].state_events {
-                // (1.10) Restate current `EVENT state` strictly ahead of `REPAINT` (no ver bump).
-                self.emit_state_to(i, false, None);
+                // (1.10) Restate current `EVENT state` (`keep: true`) strictly ahead of `REPAINT`
+                // (no ver bump, and kept out of the lossy droppable byte check).
+                self.emit_state_to(i, true, None);
                 if self.subs[i].mode == Mode::Raw {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
@@ -2035,14 +2091,16 @@ impl Owner {
         self.event_to(i, keep, &ev);
     }
 
-    /// Emits the one initial `EVENT state` right after `SubscribeReply` (sent even when
-    /// `is_suspended()` so the viewer learns `created_at`, `ver`, and `you.suspended: true`).
+    /// Emits the one initial `EVENT state` right after `SubscribeReply` (sent as `Keep`, even when
+    /// `is_suspended()`, so the viewer learns `created_at`, `ver`, and `you.suspended`, an
+    /// immediate `suspend` under backpressure cannot drop it, and it never counts against the
+    /// lossy check of a large initial `history_rows` `REPAINT`).
     fn emit_initial_state_to(&mut self, i: usize) {
         if !self.subs[i].state_events {
             return;
         }
         let ev = self.state_event_for(i, None);
-        self.event_to(i, false, &ev);
+        self.event_to(i, true, &ev);
     }
 
     fn emit_state_range(&mut self, range: std::ops::Range<usize>, keep: bool, reason: Option<StateReason>) {
@@ -2252,6 +2310,7 @@ impl Owner {
             let was_paused = s.shared.paused.swap(false, SeqCst);
             s.flow = Flow::Lossy;
             s.out.drop_sub_frames(&s.shared);
+            s.sent_end = self.seq;
             s.lag = None;
             s.shared.lagging.store(false, SeqCst);
             if was_paused {
@@ -2261,27 +2320,29 @@ impl Owner {
         } else {
             // Effective `true -> false`: restore owner's requested flow, bump `state_ver`, send
             // one authoritative `EVENT state` (`keep: true`) at current `ver`, then a fresh
-            // `REPAINT` (strictly ahead of any subsequent `OUTPUT`).
-            {
+            // `REPAINT` (carrying any pending `history_rows` requested while suspended, strictly
+            // ahead of any subsequent `OUTPUT`).
+            let history_rows = {
                 let s = &mut self.subs[i];
                 if s.role == Role::Own {
                     s.flow = s.want_flow.unwrap_or(Flow::Block);
                 }
-            }
+                std::mem::take(&mut s.pending_history_rows)
+            };
             self.state_ver += 1;
             if self.subs[i].state_events {
                 self.emit_state_to(i, true, None);
                 if self.subs[i].mode == Mode::Raw {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
-                        None => self.push_live_repaint(i, 0),
+                        None => self.push_live_repaint(i, history_rows),
                     }
                 }
             } else {
                 if self.subs[i].mode == Mode::Raw {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
-                        None => self.push_live_repaint(i, 0),
+                        None => self.push_live_repaint(i, history_rows),
                     }
                 } else {
                     let (cols, rows) = self.cols_rows();
@@ -2666,6 +2727,11 @@ impl Owner {
                     state_events,
                     handle_suspended,
                     conn_suspended,
+                    pending_history_rows: if is_suspended && s.mode == Mode::Raw {
+                        s.history_rows.unwrap_or(0)
+                    } else {
+                        0
+                    },
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
@@ -2706,6 +2772,7 @@ impl Owner {
                         generation: reply_gen,
                         lease: reply_lease,
                         owner_seq: Some(self.owner_seq),
+                        created_at: Some(self.created_at),
                     },
                 );
                 if state_events {
@@ -3164,7 +3231,9 @@ impl Owner {
                     return false;
                 }
                 self.reply_ok_published(out, req, &Empty {});
-                if let Some(top) = self.view_top(i) {
+                if self.subs[i].is_suspended() {
+                    self.subs[i].pending_history_rows = self.subs[i].pending_history_rows.max(history_rows);
+                } else if let Some(top) = self.view_top(i) {
                     self.push_view_repaint(i, top);
                 } else {
                     self.push_live_repaint(i, history_rows);
@@ -4144,6 +4213,17 @@ impl Owner {
     }
 
     fn refuse(&self, cmd: Cmd) {
+        if let TermOp::Exited(e) = cmd.op {
+            // (L5) The holder's reap is authoritative: if `exited` arrived in `self.rx` while
+            // `finish(None)` was running (kill-grace backstop or panic), overwrite our placeholder
+            // `exit: None` close-ring entry with the holder's report.
+            let code = e.code;
+            let signal = e.signal.map(spawn::signal_name);
+            let at_ms = e.at_ms.unwrap_or_else(ms_since_epoch);
+            let exit = (code.is_some() || signal.is_some()).then_some(ExitStatus { code, signal });
+            self.reg.record_ended(self.tref.id.clone(), self.created_at, EndedInfo { at_ms, exit });
+            return;
+        }
         if !matches!(
             cmd.op,
             TermOp::Detach

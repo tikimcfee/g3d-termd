@@ -1302,6 +1302,10 @@ pub struct SubscribeReply {
     /// observable ownership transition before the reply or `EVENT owner` that reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_seq: Option<u64>,
+    /// (1.10) The terminal's creation timestamp (epoch ms, monotonic per namespace), matching
+    /// `TermInfo.created_at` and `StateEvent.created_at`. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

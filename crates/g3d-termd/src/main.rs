@@ -176,7 +176,8 @@ pub struct Args {
     /// The status document keeps this many of the latest closes (what each signal reached).
     #[arg(long, default_value_t = 16)]
     pub status_closes: usize,
-    /// Bounded in-memory close ring size kept by the holder for `WireError.ended` lookups.
+    /// Bounded in-memory close ring size kept by the holder for `WireError.ended` lookups
+    /// (clamped to 32768 so a full hold `welcome` fits inside `max_frame`).
     #[arg(long, default_value_t = g3d_hold::ENDED_RING_DEFAULT)]
     pub ended_ring: usize,
     /// A terminals follower whose terminal events not yet written would pass this many bytes is
@@ -350,7 +351,7 @@ fn main() {
         kill_grace: s(args.kill_grace),
         unit: if args.cgroups == Cgroups::Auto { args.systemd_unit.clone() } else { None },
         max_terminals: args.max_terminals.max(1),
-        ended_ring: args.ended_ring,
+        ended_ring: args.ended_ring.min(g3d_hold::ENDED_RING_MAX),
         log_max_bytes: args.log_max_bytes,
     };
     match args.holder_resume {

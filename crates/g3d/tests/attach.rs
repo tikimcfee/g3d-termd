@@ -1049,6 +1049,7 @@ fn attach_exits_on_exiting_without_reconnecting() {
             generation: None,
             lease: None,
             owner_seq: None,
+            created_at: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply })).unwrap();
         let head = RepaintHead { seq: 5, cols: 80, rows: 24, flags: 0 };
@@ -1209,6 +1210,7 @@ fn reconnect_exiting_ends_attach_watch_and_status_cleanly() {
                 generation: None,
                 lease: None,
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply }))
                 .unwrap();
@@ -1611,6 +1613,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
             generation: Some(1),
             lease: Some("lease-tok-1".into()),
             owner_seq: None,
+            created_at: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
         s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY")).unwrap();
@@ -1870,6 +1873,7 @@ fn attach_restore_and_if_vacant_arg_errors_and_1_8_fallback() {
                 generation: None,
                 lease: None,
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: sub_req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2422,6 +2426,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
             generation: None,
             lease: None,
             owner_seq: None,
+            created_at: None,
         };
 
         // Conn 1: 1.8 fallback `resize` followed by immediate EOF (connection drop before reply).
@@ -2512,6 +2517,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
                 generation: Some(1),
                 lease: Some("tok-eof".into()),
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2643,6 +2649,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
                 generation: Some(1),
                 lease: Some("tok-hang".into()),
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2676,6 +2683,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
                 generation: None,
                 lease: None,
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -2828,6 +2836,7 @@ fn attach_stdout_write_error_goes_through_leave() {
             generation: Some(1),
             lease: Some("tok-out".into()),
             owner_seq: None,
+            created_at: None,
         };
         s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
         // Empty REPAINT produces no stdout write, so `EVENT role` runs first and queues the
@@ -3006,6 +3015,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
             generation: None,
             lease: None,
             owner_seq: None,
+            created_at: None,
         };
 
         let handshake_18 = |ln: &UnixListener| {
@@ -3096,6 +3106,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
                 generation: Some(1),
                 lease: Some("tok-sig".into()),
                 owner_seq: None,
+                created_at: None,
             };
             s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
             s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
@@ -3881,6 +3892,7 @@ fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
                 transient: None,
                 lease: None,
                 generation: Some(1),
+                created_at: Some(1),
             };
             srv.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_body }))
                 .unwrap();

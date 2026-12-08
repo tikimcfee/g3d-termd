@@ -123,13 +123,24 @@ impl Exit {
 }
 
 /// What the holder says of one terminal, for its owner thread.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Told {
-    /// It reaped the program.
-    Exited(Exit),
+    /// It reaped the program. On hold 2.4+, carries `(id, created_at)` so the brain can overwrite
+    /// any placeholder `finish(None)` close-ring entry even after the owner thread has exited.
+    Exited { exit: Exit, id: Option<String>, created_at: Option<u64> },
     /// (hold 2.3) What became of the screen sent to be saved at `seq`: kept, or lost because the
     /// holder had no descriptor for it.
     Saved { seq: u64, kept: bool },
+}
+
+impl Told {
+    pub fn exited_from_msg(m: &Value) -> Self {
+        Told::Exited {
+            exit: Exit::from_msg(m),
+            id: m.get("id").and_then(Value::as_str).map(str::to_owned),
+            created_at: m.get("created_at").and_then(Value::as_u64),
+        }
+    }
 }
 
 /// Messages the server acts on: `candidate`, `upgrade_abort`, `commit`, `shutdown`.
@@ -345,12 +356,14 @@ pub fn start(fd: i32, engine: &str) -> Start {
 impl Start {
     /// Waits for `go` (the holder's word that no other brain reads the PTYs any more), passing
     /// `exited` on through `exited`, then starts the reader thread.
-    pub fn wait_go(&mut self, exited: &dyn Fn(u32, Exit)) {
+    pub fn wait_go(&mut self, exited: &dyn Fn(u32, Told)) {
         loop {
             let m = recv(&self.hold.sock, &mut self.reader).body;
             match link::name(&m) {
                 "go" => break,
-                "exited" => exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(&m)),
+                "exited" => {
+                    exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Told::exited_from_msg(&m))
+                }
                 "shutdown" => {
                     crate::log("the holder is ending the namespace before this brain started; exiting");
                     std::process::exit(0);
@@ -377,10 +390,9 @@ impl Start {
                                 let _ = tx.send(msg);
                             }
                         }
-                        "exited" => told(
-                            m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
-                            Told::Exited(Exit::from_msg(m)),
-                        ),
+                        "exited" => {
+                            told(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Told::exited_from_msg(m))
+                        }
                         name @ ("snapshot_kept" | "snapshot_lost") => told(
                             m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
                             Told::Saved {
@@ -455,5 +467,67 @@ impl Hold {
         crate::log(&format!("terminal handle {handle}: its PTY did not arrive; hanging up its program"));
         self.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
         self.send(&json!({"m": "release", "handle": handle}), &[]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Arc<Self>, Arc<Marks>) {
+        let (sock, _peer) = g3d_hold::pipe(true).expect("pipe");
+        let shm = g3d_hold::shm::create("test-marks", 8 * g3d_hold::MARK_BYTES).expect("shm");
+        let marks = Arc::new(Marks::map(&shm, 8).expect("map marks"));
+        let hold = Arc::new(Hold {
+            sock,
+            wmu: Mutex::new(()),
+            next_req: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            welcome: Welcome {
+                instance: "test-inst".into(),
+                generation: 1,
+                holder_pid: 1,
+                holder_version: "test".into(),
+                candidate: false,
+                max_terminals: 8,
+                hold: g3d_hold::HOLD,
+                started_at: 1,
+                restarts: g3d_wire::BrainRestarts::default(),
+                reason: "first".into(),
+                at: 1,
+                failed_at: None,
+                exit: None,
+                trees: g3d_hold::tree::Trees::Session { why: "test".into() },
+                leftovers: Vec::new(),
+                upgrades: 0,
+                upgrade_failed: None,
+                ended: Vec::new(),
+            },
+        });
+        (hold, marks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exited_from_msg_parses_hold_2_4_identity_and_timestamp() {
+        let m = json!({"m": "exited", "handle": 4, "code": 7, "at_ms": 123456, "id": "t1", "created_at": 999});
+        match Told::exited_from_msg(&m) {
+            Told::Exited { exit, id, created_at } => {
+                assert_eq!(exit, Exit { code: Some(7), signal: None, at_ms: Some(123456) });
+                assert_eq!(id.as_deref(), Some("t1"));
+                assert_eq!(created_at, Some(999));
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+        // Hold 2.3 `exited` without `at_ms`/`id`/`created_at` still parses cleanly.
+        let old = json!({"m": "exited", "handle": 4, "signal": 15});
+        match Told::exited_from_msg(&old) {
+            Told::Exited { exit, id, created_at } => {
+                assert_eq!(exit, Exit { code: None, signal: Some(15), at_ms: None });
+                assert_eq!(id, None);
+                assert_eq!(created_at, None);
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
     }
 }

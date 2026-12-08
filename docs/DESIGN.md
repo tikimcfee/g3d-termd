@@ -170,13 +170,16 @@ and `leftover_gone`, `welcome`'s `trees`, `leftovers`, `upgrades` and `upgrade_f
 `upgrade` and `candidate` with `holder` (its re-exec). Hold 2.3 adds the holder's answer to each
 `snapshot`: `snapshot_kept` or `snapshot_lost` (no descriptor for it), with the terminal's handle
 and the screen's `seq`. Hold 2.4 (and holder record 1.1, backward-compatible with 1.0 records) adds
-the holder-retained bounded close ring (`--ended-ring`, default 256, keyed by `(id, created_at)`):
-`welcome.ended`, `exited.at_ms`, and `term.ended_at`, plus assigning and persisting a `created_at`
+the holder-retained bounded close ring (`--ended-ring`, default 256, clamped to at most 32,768 so
+a full hold `welcome` fits inside `DEFAULT_MAX_FRAME`, keyed by `(id, created_at)`):
+`welcome.ended`, `exited.{at_ms, id, created_at}` (authoritative over any brain `finish(None)`
+placeholder), and `term.ended_at`, plus assigning and persisting a `created_at`
 in terminal metadata when restoring a pre-1.10 terminal that lacked one. A minor only adds: the
 holder sends 2.3/2.4 fields only to a brain whose `hello` advertises at least that minor, and a
 newer brain under an older holder (a brain-only `g3d upgrade` before `g3d upgrade --holder`) reads
-the older messages with defaults and still serves (recording closes for its own lifetime in memory
-until the holder is upgraded too).
+the older messages with defaults and still serves (recording closes for that brain's own lifetime
+in memory only — entries do not survive a subsequent brain restart until the holder is upgraded
+too).
 
 **Saving and restoring screens.**
 
@@ -1922,7 +1925,7 @@ in [Environment and defaults as built](#environment-and-defaults-as-built-2026-1
 | status rate window | bytes over the last 5 s (`--status-rate-window-ms`) | **new** | the load-average idea at a human scale: long enough that a prompt's echo doesn't flicker the rate, short enough that a finished flood reads idle within seconds |
 | recent errors | the last 32 distinct, with counts (`--status-errors`) | **new** | a log storm brake's coalescing, applied to the daemon |
 | recent closes | the last 16 closes' steps (`--status-closes`) | **new** | enough to see what the last few closes had to kill, bounded like the errors |
-| ended ring | the last 256 closed terminals (`--ended-ring`), keyed by `(id, created_at)` in the holder | **new** | survives brain restarts and holder re-execs (record 1.1) so reconnecting viewers learn exact exit details via `WireError.ended` without disk persistence or id-reuse confusion |
+| ended ring | the last 256 closed terminals (`--ended-ring`, max 32,768), keyed by `(id, created_at)` in the holder | **new** | survives brain restarts and holder re-execs (record 1.1) so reconnecting viewers learn exact exit details via `WireError.ended` without disk persistence or id-reuse confusion; clamped so a full hold `welcome` fits within `max_frame` |
 
 ## Status
 
@@ -2300,26 +2303,32 @@ client's wire stream:
   legacy `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events on that handle while
   keeping `bell`, `lagged`, `exit` (with final `ver`), `closed` (with final `ver`), and `error`.
   Routine `EVENT state` frames are droppable under lag because resync restates at the current `ver`
-  before `REPAINT`.
+  before `REPAINT`; initial, unsuspend, and resync `EVENT state` frames are `Keep` and excluded
+  from the lossy droppable-byte check so an empty data queue always accepts a single large
+  `history_rows` `REPAINT`.
 - **Server-side suspension (`suspend`, `Op::Suspend` and `subscribe { suspended: true }`):**
   supports both per-handle suspension (`{ handle, suspended }`) and single-frame connection-wide
   suspension (`{ all: true, suspended }`), combined orthogonally (`handle_suspended ||
   conn_suspended`). While suspended, zero `OUTPUT`, `REPAINT`, `bell`, or routine `EVENT state`
   frames (including the subscriber's own `you` updates) are emitted — only `exit`, `closed`,
   `error`, `ERROR restart`/`exiting`, and replies to the subscriber's own ops go out — and
-  `subscribe { suspended: true, state_events: true }` sends only one initial `EVENT state` (with
-  `you.suspended: true`) and no `REPAINT`. A suspended subscriber is treated as lossy (never pauses
-  a `Flow::Block` PTY) while preserving its `role` and active `lease`. On unsuspend, `g3d-termd`
-  emits one keep `EVENT state` at the current `ver` strictly ahead of a fresh `REPAINT` before any
-  subsequent `OUTPUT`.
-- **Identity-keyed close ring (`subscribe.last_created_at` and `WireError.ended`):** the holder
-  retains the last `--ended-ring` (default 256) closed terminals keyed by `(id, created_at)` across
-  brain crashes, brain upgrades, and holder re-execs (hold 2.4, record 1.1; nothing persisted to
-  disk). When `subscribe { id, last_created_at }` fails with `no_terminal`, `WireError.ended`
-  (`{ at_ms, exit? }`) is attached only on an exact `(id, last_created_at)` match, so reusing a
-  terminal id never reports an earlier terminal's exit (and an omitted `last_created_at` receives
-  plain `no_terminal`). Terminals restored from a pre-1.10 record with no `created_at` are assigned
-  one at restore and persisted into the holder's terminal metadata.
+  `subscribe { suspended: true, state_events: true }` sends only one initial `Keep` `EVENT state`
+  (with `you.suspended: true`) and no `REPAINT`. Any `history_rows` asked on suspended `subscribe`
+  or `repaint` is remembered as the largest pending count per subscriber, applied to the live
+  `REPAINT` on unsuspend, and cleared afterward. A suspended subscriber is treated as lossy (never
+  pauses a `Flow::Block` PTY) while preserving its `role` and active `lease`. On unsuspend,
+  `g3d-termd` emits one keep `EVENT state` at the current `ver` strictly ahead of a fresh `REPAINT`
+  before any subsequent `OUTPUT`.
+- **Identity-keyed close ring (`SubscribeReply.created_at`, `subscribe.last_created_at`, and
+  `WireError.ended`):** the holder retains the last `--ended-ring` (default 256, max 32,768) closed
+  terminals keyed by `(id, created_at)` across brain crashes, brain upgrades, and holder re-execs
+  (hold 2.4, record 1.1; nothing persisted to disk; holder reaps overwrite any earlier brain
+  `finish(None)` placeholder; against an older hold-2.3 holder the brain's ring does not survive a
+  brain restart). `SubscribeReply.created_at` lets non-`state_events` viewers also detect when an
+  `id` was replaced, while `subscribe { id, last_created_at }` hitting `no_terminal` attaches
+  `WireError.ended` (`{ at_ms, exit? }`) only on an exact `(id, last_created_at)` match (omitted
+  `last_created_at` receives plain `no_terminal`). Terminals restored from a pre-1.10 record with
+  no `created_at` are assigned one at restore and persisted into the holder's terminal metadata.
 
 Still deferred: size policies beside explicit take, and a rectangle of cells for a viewer that
 can't draw (`cells`, not built).

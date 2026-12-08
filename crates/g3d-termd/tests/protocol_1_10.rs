@@ -349,17 +349,10 @@ fn state_events_replaces_legacy_orders_before_repaint_and_output_and_resets_on_u
     drop(legacy);
     drop(upg);
 
-    // Reconnect to generation 2 (wait for new brain by connecting cleanly via Status/HELLO).
-    let mut a2 = loop {
-        match Client::connect(&d.socket, "viewer-a2") {
-            Ok(c) if c.welcome.generation == Some(gen1 + 1) => break c,
-            Ok(_) | Err(_) => std::thread::yield_now(),
-        }
-    };
+    // Reconnect to generation 2 using the bounded `reconnect_gen` helper.
+    let mut a2 = reconnect_gen(&d.socket, "viewer-a2", gen1 + 1);
     let mut leg2 = Client::connect(&d.socket, "legacy-19-2").unwrap();
-    for cli in [&mut a2, &mut leg2] {
-        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    }
+    leg2.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let sa2: SubscribeReply = a2.request(Op::Subscribe(sub_1_10("t", Mode::None, Role::Attach, None))).unwrap();
     let init2 = drain_states(&mut a2, sa2.handle);
     assert_eq!(init2.len(), 1);
@@ -1247,4 +1240,663 @@ fn mixed_version_brain_only_upgrade_from_1_9_hold_2_3_holder() {
     let ended = sub_ended_err(&mut c2, "keep", Some(keep_created)).ended.expect("brain ring records close");
     assert!(ended.at_ms > 0);
     assert_eq!(ended.exit, Some(ExitStatus { code: None, signal: Some("TERM".into()) }));
+}
+
+/// (1.10, M1 + L1) Under backpressure with a small `--lossy-queue`:
+/// - M1: the initial `EVENT state` queued ahead of a large `history_rows` `REPAINT` must not
+///   count toward the lossy overflow check, so the full scrollback is delivered with zero `lagged`.
+/// - L1: the initial `EVENT state` is `Keep`, so an immediate `Op::Suspend { all: true }` queued
+///   right after `subscribe` while the writer is backed up cannot drop the initial `EVENT state`.
+#[test]
+fn initial_state_is_keep_and_does_not_trip_lossy_on_large_history_repaint() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--lossy-queue", "4096", "--status-min-interval-ms", "25"]);
+    let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
+    let mut sf = Client::connect(&d.socket, "sf").unwrap();
+    let mut c = Client::connect(&d.socket, "viewer").unwrap();
+    for cli in [&mut ctrl, &mut sf, &mut c] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: StatusFollowReply = sf.request(Op::StatusFollow(StatusFollow { interval_ms: Some(25) })).unwrap();
+
+    // 1. Terminal `hist` with 300 lines of scrollback (~10 KiB repaint, well above --lossy-queue 4096).
+    create(
+        &mut ctrl,
+        "hist",
+        &[
+            "sh",
+            "-c",
+            "i=1; while [ $i -le 300 ]; do printf 'HIST-LINE-%04d-xxxxxxxxxxxxxxxxxxxx\\r\\n' $i; i=$((i+1)); done; printf 'HIST-END\\r\\n'; exec cat",
+        ],
+        80,
+        24,
+    );
+    let mut probe = Client::connect(&d.socket, "probe").unwrap();
+    probe.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let sp: SubscribeReply = probe.request(sub_req("hist", Mode::Raw, Role::Watch, None, None)).unwrap();
+    let mut seen_p = Seen::default();
+    read_until(&mut probe, &mut seen_p, 10, |s| contains(&s.bytes, b"HIST-END"));
+    let _: Empty = probe.request(Op::Unsubscribe(HandleOnly { handle: sp.handle })).unwrap();
+    drop(probe);
+
+    // 2. Terminal `sub_imm` for L1 (subscribe immediately followed by `suspend { all: true }`).
+    create(&mut ctrl, "sub_imm", &["sh", "-c", "printf 'IMM-READY\\r\\n'; exec cat"], 80, 24);
+
+    // 3. Terminal `flood` to park `c`'s writer task on a full kernel socket buffer so frames queued
+    //    into `c`'s `ConnOut` remain in the queue while subsequent ops run on owner threads.
+    let gate_path = d.dir.join("m1-gate.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate_path).status().unwrap().success());
+    let mut gate = std::fs::OpenOptions::new().read(true).write(true).open(&gate_path).unwrap();
+    create(
+        &mut ctrl,
+        "flood",
+        &[
+            "sh",
+            "-c",
+            &format!(
+                "read _ < {}; yes 'FLOOD-PADDING-LINE-0123456789abcdef0123456789abcdef' | head -n 20000; exec cat",
+                gate_path.display()
+            ),
+        ],
+        80,
+        24,
+    );
+    let sflood: SubscribeReply = c.request(sub_req("flood", Mode::Raw, Role::Attach, Some(Flow::Lossy), None)).unwrap();
+    // Drain flood's initial repaint before starting the flood so `c` stops reading right here.
+    let _ = drain_events_for(&mut c, sflood.handle);
+    let flood_handle = sflood.handle;
+    gate.write_all(b"go\n").unwrap();
+
+    // Wait event-driven via StatusFollow until `c`'s flood sub lags (writer parked on full sockbuf).
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "flood" && t.subscribers.iter().any(|s| s.client == "viewer" && (s.lagging || s.queued > 0))
+        })
+    });
+
+    // Pipeline on `c` while `run_writer` is parked:
+    // (a) M1: subscribe to `hist` with `state_events: true` and `history_rows: 300`.
+    let mut hist_sub = sub_1_10("hist", Mode::Raw, Role::Attach, None);
+    hist_sub.flow = Some(Flow::Lossy);
+    hist_sub.history_rows = Some(300);
+    let req_hist = c.send_request(Op::Subscribe(hist_sub)).unwrap();
+
+    // Wait until `hist` is subscribed on `c` before sending `suspend { all: true }` so `hist`'s
+    // REPAINT is already queued (and NOT dropped by our L1 test's suspend!).
+    // Actually: test L1 on a separate connection `c_l1`? Even simpler: keep `hist` on `c` and
+    // test `sub_imm` + `suspend { all: true }` AFTER we finish `hist` — or just unsubscribe `hist`
+    // after reading it, wait no: keep `flood` paused/killed after draining `c`!
+    // Even cleaner: check `hist` first while `c`'s writer is parked, wait on StatusFollow for
+    // `hist` to appear in `c`'s subscribers (meaning `Subscribe("hist")` finished on `hist`'s owner
+    // thread while `c`'s writer was parked!).
+    let st_after_hist = wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| t.id == "hist" && t.subscribers.iter().any(|s| s.client == "viewer"))
+    });
+    let hist_handle = st_after_hist.terminals.iter().find(|t| t.id == "hist").unwrap().handle;
+
+    // Kill `flood` so draining `c` terminates cleanly, then read all frames for `hist` up to a sync.
+    let _: Empty = ctrl.request(Op::Kill(Kill { id: "flood".into(), signal: Some("KILL".into()) })).unwrap();
+    let req_sync_hist = c.send_request(Op::Sync(HandleOnly { handle: hist_handle })).unwrap();
+
+    let mut got_hist_reply = false;
+    let mut hist_order: Vec<&'static str> = Vec::new();
+    let mut hist_repaint_bytes = Vec::new();
+    let mut got_hist_lagged = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "timed out draining hist frames");
+        let f = c.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            assert!(head.ok, "unexpected error reply: {:?}", String::from_utf8_lossy(&f.payload));
+            if head.req == req_hist {
+                got_hist_reply = true;
+            } else if head.req == req_sync_hist {
+                break;
+            }
+        } else if f.stream == hist_handle {
+            match f.ty {
+                ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                    Event::State(_) => hist_order.push("state"),
+                    Event::Lagged { .. } => {
+                        got_hist_lagged = true;
+                        hist_order.push("lagged");
+                    }
+                    _ => {}
+                },
+                ty::REPAINT => {
+                    hist_order.push("repaint");
+                    let (_, vt) = g3d_wire::frame::parse_repaint(&f.payload).unwrap();
+                    hist_repaint_bytes.extend_from_slice(vt);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_hist_reply);
+    assert!(
+        !got_hist_lagged,
+        "M1 violated: initial EVENT state tripped lossy lag on large history REPAINT ({hist_order:?})"
+    );
+    assert_eq!(hist_order, vec!["state", "repaint"], "expected initial state then repaint without lag");
+    assert!(
+        contains(&hist_repaint_bytes, b"HIST-LINE-0001") && contains(&hist_repaint_bytes, b"HIST-LINE-0300"),
+        "M1 violated: history rows were silently dropped (repaint len {} B)",
+        hist_repaint_bytes.len()
+    );
+    let _ = flood_handle;
+
+    // 4. L1: subscribe to `sub_imm` and immediately pipeline `Op::Suspend { all: true }` while
+    //    a fresh connection `c2`'s writer is parked on a full socket buffer; the initial
+    //    `EVENT state` must be `Keep` and still arrive (never dropped by `drop_sub_frames`).
+    let mut c2 = Client::connect(&d.socket, "viewer-l1").unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let gate2_path = d.dir.join("l1-gate.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate2_path).status().unwrap().success());
+    let mut gate2 = std::fs::OpenOptions::new().read(true).write(true).open(&gate2_path).unwrap();
+    create(
+        &mut ctrl,
+        "flood2",
+        &[
+            "sh",
+            "-c",
+            &format!(
+                "read _ < {}; yes 'FLOOD2-PADDING-LINE-0123456789abcdef0123456789abcdef' | head -n 20000; exec cat",
+                gate2_path.display()
+            ),
+        ],
+        80,
+        24,
+    );
+    let sf2: SubscribeReply = c2.request(sub_req("flood2", Mode::Raw, Role::Attach, Some(Flow::Lossy), None)).unwrap();
+    let _ = drain_events_for(&mut c2, sf2.handle);
+    gate2.write_all(b"go\n").unwrap();
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "flood2" && t.subscribers.iter().any(|s| s.client == "viewer-l1" && (s.lagging || s.queued > 0))
+        })
+    });
+
+    let req_imm = c2.send_request(Op::Subscribe(sub_1_10("sub_imm", Mode::Raw, Role::Attach, None))).unwrap();
+    let req_susp = c2.send_request(Op::Suspend(Suspend { handle: None, all: Some(true), suspended: true })).unwrap();
+
+    // Wait via StatusFollow until `sub_imm` is subscribed AND suspended on `c2` while `c2`'s writer
+    // is still parked!
+    let st_l1 = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "sub_imm" && t.subscribers.iter().any(|s| s.client == "viewer-l1" && s.suspended))
+    });
+    let imm_handle = st_l1.terminals.iter().find(|t| t.id == "sub_imm").unwrap().handle;
+
+    let _: Empty = ctrl.request(Op::Kill(Kill { id: "flood2".into(), signal: Some("KILL".into()) })).unwrap();
+    let req_sync_imm = c2.send_request(Op::Sync(HandleOnly { handle: imm_handle })).unwrap();
+
+    let mut imm_states = Vec::new();
+    let mut imm_repaints = 0usize;
+    let mut got_imm_reply = false;
+    let mut got_susp_reply = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "timed out draining sub_imm frames");
+        let f = c2.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            assert!(head.ok, "unexpected error reply: {:?}", String::from_utf8_lossy(&f.payload));
+            if head.req == req_imm {
+                got_imm_reply = true;
+            } else if head.req == req_susp {
+                got_susp_reply = true;
+            } else if head.req == req_sync_imm {
+                break;
+            }
+        } else if f.stream == imm_handle {
+            match f.ty {
+                ty::EVENT => {
+                    if let Event::State(s) = serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                        imm_states.push(*s);
+                    }
+                }
+                ty::REPAINT => imm_repaints += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(got_imm_reply && got_susp_reply);
+    assert_eq!(
+        imm_states.len(),
+        1,
+        "L1 violated: initial EVENT state was dropped by immediate suspend under backpressure (got {imm_states:?})"
+    );
+    assert_eq!(imm_repaints, 0, "immediate suspend under backpressure should drop queued REPAINT");
+}
+
+/// (1.10, L2 + M1 on unsuspend) `history_rows` requested via `subscribe { suspended: true,
+/// history_rows }` or via `repaint { history_rows }` while suspended is remembered as the largest
+/// pending count, applied to the live `REPAINT` on unsuspend (even under a small `--lossy-queue`
+/// with zero `lagged`), and cleared afterward.
+#[test]
+fn suspend_preserves_pending_history_rows_and_clears_after_unsuspend() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--lossy-queue", "4096"]);
+    let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
+    let mut a = Client::connect(&d.socket, "sub-a").unwrap();
+    let mut b = Client::connect(&d.socket, "sub-b").unwrap();
+    for cli in [&mut ctrl, &mut a, &mut b] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    create(
+        &mut ctrl,
+        "hist",
+        &[
+            "sh",
+            "-c",
+            "i=1; while [ $i -le 300 ]; do printf 'SUSP-HIST-%04d-xxxxxxxxxxxxxxxxxxxx\\r\\n' $i; i=$((i+1)); done; printf 'SUSP-HIST-END\\r\\n'; exec cat",
+        ],
+        80,
+        24,
+    );
+    let mut probe = Client::connect(&d.socket, "probe").unwrap();
+    probe.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let sp: SubscribeReply = probe.request(sub_req("hist", Mode::Raw, Role::Watch, None, None)).unwrap();
+    let mut seen_p = Seen::default();
+    read_until(&mut probe, &mut seen_p, 10, |s| contains(&s.bytes, b"SUSP-HIST-END"));
+    let _: Empty = probe.request(Op::Unsubscribe(HandleOnly { handle: sp.handle })).unwrap();
+    drop(probe);
+
+    let read_unsuspend_repaint = |cli: &mut Client, handle: u32| -> (Vec<&'static str>, Vec<u8>) {
+        let _: Empty = cli.request(Op::Suspend(Suspend { handle: Some(handle), all: None, suspended: false })).unwrap();
+        let _: SyncReply = cli.request(Op::Sync(HandleOnly { handle })).unwrap();
+        let mut order = Vec::new();
+        let mut vt = Vec::new();
+        for f in cli.take_backlog() {
+            if f.stream != handle {
+                continue;
+            }
+            match f.ty {
+                ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                    Event::State(s) => {
+                        assert!(!s.you.suspended);
+                        order.push("state");
+                    }
+                    Event::Lagged { .. } => order.push("lagged"),
+                    _ => {}
+                },
+                ty::REPAINT => {
+                    order.push("repaint");
+                    let (_, bytes) = g3d_wire::frame::parse_repaint(&f.payload).unwrap();
+                    vt.extend_from_slice(bytes);
+                }
+                _ => {}
+            }
+        }
+        (order, vt)
+    };
+
+    // Case A: `subscribe { suspended: true, history_rows: 300 }` -> unsuspend delivers history,
+    // second suspend/unsuspend clears it (history 0).
+    let mut sub_a = sub_1_10("hist", Mode::Raw, Role::Attach, None);
+    sub_a.flow = Some(Flow::Lossy);
+    sub_a.suspended = Some(true);
+    sub_a.history_rows = Some(300);
+    let sa: SubscribeReply = a.request(Op::Subscribe(sub_a)).unwrap();
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa.handle })).unwrap();
+    let init_a = a.take_backlog();
+    assert!(!init_a.iter().any(|f| f.stream == sa.handle && f.ty == ty::REPAINT), "suspended subscribe sent REPAINT");
+    assert_eq!(init_a.iter().filter(|f| f.stream == sa.handle && f.ty == ty::EVENT).count(), 1);
+
+    let (order1, vt1) = read_unsuspend_repaint(&mut a, sa.handle);
+    assert_eq!(order1, vec!["state", "repaint"], "unsuspend with large history must not lag");
+    assert!(
+        contains(&vt1, b"SUSP-HIST-0001") && contains(&vt1, b"SUSP-HIST-0300"),
+        "unsuspend REPAINT lost subscribe history_rows (len {} B)",
+        vt1.len()
+    );
+
+    // Suspend again and unsuspend with no new history request -> cleared to 0.
+    let _: Empty = a.request(Op::Suspend(Suspend { handle: Some(sa.handle), all: None, suspended: true })).unwrap();
+    let (order2, vt2) = read_unsuspend_repaint(&mut a, sa.handle);
+    assert_eq!(order2, vec!["state", "repaint"]);
+    assert!(
+        !contains(&vt2, b"SUSP-HIST-0001"),
+        "pending_history_rows must be cleared after unsuspend (got {} B)",
+        vt2.len()
+    );
+
+    // Case B: `subscribe { suspended: true, history_rows: 0 }`, then `repaint(300)` and
+    // `repaint(10)` while suspended -> remembers max (300), delivers on unsuspend, clears after.
+    let mut sub_b = sub_1_10("hist", Mode::Raw, Role::Attach, None);
+    sub_b.flow = Some(Flow::Lossy);
+    sub_b.suspended = Some(true);
+    let sb: SubscribeReply = b.request(Op::Subscribe(sub_b)).unwrap();
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    let _ = b.take_backlog();
+
+    let _: Empty = b.request(Op::Repaint(RepaintOp { handle: sb.handle, history_rows: Some(300) })).unwrap();
+    let _: Empty = b.request(Op::Repaint(RepaintOp { handle: sb.handle, history_rows: Some(10) })).unwrap();
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    assert!(
+        !b.take_backlog().iter().any(|f| f.stream == sb.handle && f.ty == ty::REPAINT),
+        "repaint while suspended must stay deferred until unsuspend"
+    );
+
+    let (order_b1, vt_b1) = read_unsuspend_repaint(&mut b, sb.handle);
+    assert_eq!(order_b1, vec!["state", "repaint"]);
+    assert!(
+        contains(&vt_b1, b"SUSP-HIST-0001") && contains(&vt_b1, b"SUSP-HIST-0300"),
+        "unsuspend REPAINT must apply largest pending repaint history_rows (len {} B)",
+        vt_b1.len()
+    );
+
+    let _: Empty = b.request(Op::Suspend(Suspend { handle: Some(sb.handle), all: None, suspended: true })).unwrap();
+    let (order_b2, vt_b2) = read_unsuspend_repaint(&mut b, sb.handle);
+    assert_eq!(order_b2, vec!["state", "repaint"]);
+    assert!(!contains(&vt_b2, b"SUSP-HIST-0001"), "pending_history_rows must clear after unsuspend");
+}
+
+/// (1.10, L4) `SubscribeReply.created_at` is returned for both `state_events: true` and legacy
+/// subscribers, so a viewer without `state_events` can detect when an `id` was recreated with a
+/// newer `created_at` while `subscribe` still succeeds and `WireError.ended` applies only on
+/// `no_terminal`.
+#[test]
+fn subscribe_reply_reports_created_at_even_without_state_events() {
+    let d = Daemon::start_with(&["--idle-exit", "0"]);
+    let mut c = Client::connect(&d.socket, "c").unwrap();
+    let mut tf = Client::connect(&d.socket, "tf").unwrap();
+    for cli in [&mut c, &mut tf] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: TerminalsFollowReply = tf.request(Op::TerminalsFollow).unwrap();
+
+    create(&mut c, "reused", &["sleep", "100"], 80, 24);
+    let created_1 = c.request::<ListReply>(Op::List).unwrap().terminals[0].created_at;
+    assert!(created_1 > 0);
+
+    // Legacy (non-state_events) subscribe receives `created_at == Some(created_1)`.
+    let s1: SubscribeReply = c.request(sub_req("reused", Mode::None, Role::Watch, None, None)).unwrap();
+    assert_eq!(s1.created_at, Some(created_1));
+    let _: Empty = c.request(Op::Unsubscribe(HandleOnly { handle: s1.handle })).unwrap();
+
+    // Kill `reused` and recreate with the same id.
+    let _: Empty = c.request(Op::Kill(Kill { id: "reused".into(), signal: Some("KILL".into()) })).unwrap();
+    wait_term_closed(&mut tf, "reused");
+
+    create(&mut c, "reused", &["sleep", "100"], 80, 24);
+    let created_2 = c.request::<ListReply>(Op::List).unwrap().terminals[0].created_at;
+    assert!(created_2 > created_1);
+
+    // Subscribing with `last_created_at: Some(created_1)` and `state_events: None` succeeds
+    // (live terminal), returning `created_at: Some(created_2)` so the client detects replacement.
+    let s2: SubscribeReply = c
+        .request(Op::Subscribe(Subscribe {
+            id: "reused".into(),
+            mode: Mode::None,
+            role: Role::Watch,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: Some(created_1),
+        }))
+        .unwrap();
+    assert_eq!(s2.created_at, Some(created_2));
+    assert_ne!(s2.created_at, Some(created_1));
+}
+
+/// (1.10, test gap) `Op::Resize` emits `EVENT state` -> `REPAINT` (when scrollback is pulled) ->
+/// `REPLY` in exact wire order for the resizing owner, and `EVENT state` -> `REPAINT` for siblings,
+/// with zero legacy `Event::Size`.
+#[test]
+fn resize_op_orders_state_then_repaint_then_reply() {
+    let d = Daemon::start_with(&["--idle-exit", "0"]);
+    let mut a = Client::connect(&d.socket, "owner-a").unwrap();
+    let mut b = Client::connect(&d.socket, "viewer-b").unwrap();
+    for cli in [&mut a, &mut b] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    create(
+        &mut a,
+        "rz",
+        &[
+            "sh",
+            "-c",
+            "i=1; while [ $i -le 60 ]; do printf 'RZ-LINE-%02d\\r\\n' $i; i=$((i+1)); done; printf 'RZ-READY\\r\\n'; exec cat",
+        ],
+        80,
+        24,
+    );
+    let sa: SubscribeReply = a.request(Op::Subscribe(sub_1_10("rz", Mode::Raw, Role::Own, None))).unwrap();
+    let mut seen_a = Seen::default();
+    read_until(&mut a, &mut seen_a, 10, |s| contains(&s.bytes, b"RZ-READY"));
+    let _ = drain_events_for(&mut a, sa.handle);
+
+    let sb: SubscribeReply = b.request(Op::Subscribe(sub_1_10("rz", Mode::Raw, Role::Attach, None))).unwrap();
+    let _ = drain_events_for(&mut b, sb.handle);
+
+    // Grow rows from 24 to 34 so scrollback is pulled onto the primary screen -> triggers REPAINT.
+    let req_id = a.send_request(Op::Resize(Resize { handle: sa.handle, cols: 80, rows: 34 })).unwrap();
+    let mut a_order: Vec<&'static str> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < until, "timed out waiting for resize reply");
+        let f = a.next_frame().unwrap();
+        if f.ty == ty::REPLY {
+            let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+            assert!(head.ok && head.req == req_id, "unexpected reply: {:?}", String::from_utf8_lossy(&f.payload));
+            a_order.push("reply");
+            break;
+        } else if f.stream == sa.handle {
+            match f.ty {
+                ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                    Event::State(s) => {
+                        assert_eq!((s.cols, s.rows), (80, 34));
+                        a_order.push("state");
+                    }
+                    other if is_legacy_replaced(&other) => panic!("unexpected legacy event on resize: {other:?}"),
+                    _ => {}
+                },
+                ty::REPAINT => {
+                    let (head, _) = g3d_wire::frame::parse_repaint(&f.payload).unwrap();
+                    assert_eq!((head.cols, head.rows), (80, 34));
+                    a_order.push("repaint");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(a_order, vec!["state", "repaint", "reply"], "resize must emit EVENT state -> REPAINT -> REPLY");
+
+    // Sibling `b` also sees `EVENT state` strictly ahead of `REPAINT` and zero legacy `Size`.
+    let _: SyncReply = b.request(Op::Sync(HandleOnly { handle: sb.handle })).unwrap();
+    let mut b_order: Vec<&'static str> = Vec::new();
+    for f in b.take_backlog() {
+        if f.stream != sb.handle {
+            continue;
+        }
+        match f.ty {
+            ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                Event::State(s) => {
+                    assert_eq!((s.cols, s.rows), (80, 34));
+                    b_order.push("state");
+                }
+                other if is_legacy_replaced(&other) => panic!("sibling got legacy event on resize: {other:?}"),
+                _ => {}
+            },
+            ty::REPAINT => {
+                let (head, _) = g3d_wire::frame::parse_repaint(&f.payload).unwrap();
+                assert_eq!((head.cols, head.rows), (80, 34));
+                b_order.push("repaint");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(b_order, vec!["state", "repaint"]);
+}
+
+/// (1.10, test gap) Legacy (non-`state_events`) subscribers using `Op::Suspend`:
+/// - While suspended under flood + title/pwd/modes changes: zero frames, no PTY pause, role kept.
+/// - On unsuspend: `mode: Raw` gets `REPAINT` (with pending `history_rows`) -> `EVENT role` ->
+///   legacy state events (`modes`, `title`, `pwd`, `owner`, `writer`) and zero `EVENT state`;
+///   `mode: None` gets `EVENT size` -> `EVENT role` -> legacy state events and zero `REPAINT`/`state`.
+#[test]
+fn legacy_subscriber_suspend_and_unsuspend_sequence() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--block-high",
+        "4096",
+        "--block-low",
+        "1024",
+        "--status-min-interval-ms",
+        "25",
+    ]);
+    let mut raw = Client::connect(&d.socket, "legacy-raw").unwrap();
+    let mut none = Client::connect(&d.socket, "legacy-none").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
+    for cli in [&mut raw, &mut none, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    let gate_path = d.dir.join("legacy-susp.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate_path).status().unwrap().success());
+    let mut gate = std::fs::OpenOptions::new().read(true).write(true).open(&gate_path).unwrap();
+    create(
+        &mut ctrl,
+        "leg",
+        &[
+            "sh",
+            "-c",
+            &format!(
+                "i=1; while [ $i -le 120 ]; do printf 'LEG-HIST-%03d\\r\\n' $i; i=$((i+1)); done; \
+                 printf 'LEG-INIT\\r\\n'; \
+                 read _ < {}; \
+                 printf '\\033]2;leg-title\\007\\033]7;file://host/leg\\007\\033[?2004h\\007'; \
+                 yes 'LEG-FLOOD-0123456789abcdef0123456789abcdef' | head -n 4000; \
+                 printf 'LEG-AFTER\\r\\n'; exec cat",
+                gate_path.display()
+            ),
+        ],
+        80,
+        24,
+    );
+
+    let sraw: SubscribeReply = raw.request(sub_req("leg", Mode::Raw, Role::Own, Some(Flow::Block), None)).unwrap();
+    let mut seen_raw = Seen::default();
+    read_until(&mut raw, &mut seen_raw, 10, |s| contains(&s.bytes, b"LEG-INIT"));
+    let _ = drain_events_for(&mut raw, sraw.handle);
+
+    let snone: SubscribeReply = none.request(sub_req("leg", Mode::None, Role::Attach, None, None)).unwrap();
+    let _ = drain_events_for(&mut none, snone.handle);
+
+    // Suspend both legacy subscribers; request `repaint(120)` on `raw` while suspended.
+    let _: Empty = raw.request(Op::Suspend(Suspend { handle: Some(sraw.handle), all: None, suspended: true })).unwrap();
+    let _: Empty =
+        none.request(Op::Suspend(Suspend { handle: Some(snone.handle), all: None, suspended: true })).unwrap();
+    let _: Empty = raw.request(Op::Repaint(RepaintOp { handle: sraw.handle, history_rows: Some(120) })).unwrap();
+
+    // Run flood + title + pwd + modes + bell while both legacy subs are suspended.
+    let sc: SubscribeReply = ctrl.request(sub_req("leg", Mode::Raw, Role::Watch, Some(Flow::Lossy), None)).unwrap();
+    gate.write_all(b"go\n").unwrap();
+    let mut seen_c = Seen::default();
+    read_until(&mut ctrl, &mut seen_c, 15, |s| contains(&s.bytes, b"LEG-AFTER"));
+    let _: Empty = ctrl.request(Op::Unsubscribe(HandleOnly { handle: sc.handle })).unwrap();
+
+    // Status confirms `legacy-raw` kept `Role::Own`, stayed suspended, and PTY is live (never paused).
+    let st = ctrl.request::<StatusReply>(Op::Status).unwrap().status;
+    let ti = st.terminals.iter().find(|t| t.id == "leg").unwrap();
+    assert_eq!(ti.flow, "live");
+    let sr_st = ti.subscribers.iter().find(|s| s.client == "legacy-raw").unwrap();
+    assert_eq!(sr_st.role, Role::Own);
+    assert!(sr_st.suspended);
+
+    // Neither suspended legacy subscriber received any frames during the flood.
+    let _: SyncReply = raw.request(Op::Sync(HandleOnly { handle: sraw.handle })).unwrap();
+    assert!(
+        !raw.take_backlog().iter().any(|f| f.stream == sraw.handle),
+        "suspended legacy raw sub must receive 0 frames"
+    );
+    let _: SyncReply = none.request(Op::Sync(HandleOnly { handle: snone.handle })).unwrap();
+    assert!(
+        !none.take_backlog().iter().any(|f| f.stream == snone.handle),
+        "suspended legacy none sub must receive 0 frames"
+    );
+
+    // Unsuspend `raw`: REPAINT (with requested history) -> Role(Own) -> Modes -> Title -> Pwd -> Owner -> Writer,
+    // and ZERO `Event::State`.
+    let _: Empty =
+        raw.request(Op::Suspend(Suspend { handle: Some(sraw.handle), all: None, suspended: false })).unwrap();
+    let _: SyncReply = raw.request(Op::Sync(HandleOnly { handle: sraw.handle })).unwrap();
+    let mut raw_kinds = Vec::new();
+    let mut raw_vt = Vec::new();
+    for f in raw.take_backlog() {
+        if f.stream != sraw.handle {
+            continue;
+        }
+        match f.ty {
+            ty::REPAINT => {
+                raw_kinds.push("repaint");
+                let (_, vt) = g3d_wire::frame::parse_repaint(&f.payload).unwrap();
+                raw_vt.extend_from_slice(vt);
+            }
+            ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                Event::Role { role: Role::Own, reason: None } => raw_kinds.push("role"),
+                Event::Modes(m) => {
+                    assert!(m.bracketed_paste);
+                    raw_kinds.push("modes");
+                }
+                Event::Title { title } => {
+                    assert_eq!(title, "leg-title");
+                    raw_kinds.push("title");
+                }
+                Event::Pwd { pwd } => {
+                    assert_eq!(pwd, "file://host/leg");
+                    raw_kinds.push("pwd");
+                }
+                Event::Owner { owner: Some(_), .. } => raw_kinds.push("owner"),
+                Event::Writer { .. } => raw_kinds.push("writer"),
+                Event::State(_) => panic!("legacy subscriber must never receive EVENT state"),
+                other => panic!("unexpected legacy unsuspend event: {other:?}"),
+            },
+            other => panic!("unexpected frame ty {other:#x} on legacy unsuspend"),
+        }
+    }
+    assert_eq!(raw_kinds, vec!["repaint", "role", "modes", "title", "pwd", "owner", "writer"]);
+    assert!(
+        contains(&raw_vt, b"LEG-AFTER") && contains(&raw_vt, b"LEG-FLOOD"),
+        "unsuspend repaint missing screen/history"
+    );
+
+    // Unsuspend `none` (`Mode::None`): Size -> Role(Attach) -> Modes -> Title -> Pwd -> Owner -> Writer,
+    // and ZERO `REPAINT` / `Event::State`.
+    let _: Empty =
+        none.request(Op::Suspend(Suspend { handle: Some(snone.handle), all: None, suspended: false })).unwrap();
+    let _: SyncReply = none.request(Op::Sync(HandleOnly { handle: snone.handle })).unwrap();
+    let mut none_kinds = Vec::new();
+    for f in none.take_backlog() {
+        if f.stream != snone.handle {
+            continue;
+        }
+        match f.ty {
+            ty::REPAINT => panic!("Mode::None subscriber must not receive REPAINT"),
+            ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                Event::Size { cols: 80, rows: 24, .. } => none_kinds.push("size"),
+                Event::Role { role: Role::Attach, reason: None } => none_kinds.push("role"),
+                Event::Modes(_) => none_kinds.push("modes"),
+                Event::Title { .. } => none_kinds.push("title"),
+                Event::Pwd { .. } => none_kinds.push("pwd"),
+                Event::Owner { .. } => none_kinds.push("owner"),
+                Event::Writer { .. } => none_kinds.push("writer"),
+                Event::State(_) => panic!("legacy Mode::None subscriber must never receive EVENT state"),
+                other => panic!("unexpected legacy Mode::None unsuspend event: {other:?}"),
+            },
+            other => panic!("unexpected frame ty {other:#x} on legacy Mode::None unsuspend"),
+        }
+    }
+    assert_eq!(none_kinds, vec!["size", "role", "modes", "title", "pwd", "owner", "writer"]);
 }

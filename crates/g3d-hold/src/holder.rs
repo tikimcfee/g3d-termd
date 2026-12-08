@@ -897,7 +897,8 @@ struct Holder {
 }
 
 /// Starts the holder: takes the namespace, starts the first brain, runs until the namespace ends.
-pub fn run(cfg: Config) -> ! {
+pub fn run(mut cfg: Config) -> ! {
+    cfg.ended_ring = cfg.ended_ring.min(crate::ENDED_RING_MAX);
     crate::log::set_role("holder");
     // A holder that unwinds would take every shell down half-way through something; abort is
     // the honest end, after the panic is logged.
@@ -1020,7 +1021,8 @@ pub fn run(cfg: Config) -> ! {
 /// its shells still its children, every fd the record names still open. It takes the record's
 /// state, reaps what ended during the exec, and starts a brain of its own binary, which restores
 /// every terminal from the handoff.
-pub fn resume(cfg: Config, fd: i32) -> ! {
+pub fn resume(mut cfg: Config, fd: i32) -> ! {
+    cfg.ended_ring = cfg.ended_ring.min(crate::ENDED_RING_MAX);
     use rustix::fd::FromRawFd;
     crate::log::set_role("holder");
     let prev = std::panic::take_hook();
@@ -2764,7 +2766,7 @@ impl Holder {
                 if !killed {
                     self.program_ended(handle, &id, pid, tree);
                 }
-                self.record_ended(id, created_at, at_ms, Some(st.clone()));
+                self.record_ended(id.clone(), created_at, at_ms, Some(st.clone()));
                 let mut msg = json!({"m": "exited", "handle": handle});
                 if let Some(o) = st.as_object() {
                     for (k, v) in o {
@@ -2777,6 +2779,8 @@ impl Holder {
                         let mut m = msg.clone();
                         if send_at_ms && p.hold_minor >= 4 {
                             m["at_ms"] = json!(at_ms);
+                            m["id"] = json!(&id);
+                            m["created_at"] = json!(created_at);
                         }
                         p.queue(m, vec![]);
                     }
@@ -3184,5 +3188,54 @@ mod tests {
         assert!(validate_socket_dir(&reg, uid).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// (L7) A hold `welcome` carrying a full `ENDED_RING_MAX` ring of worst-case 64-byte-id
+    /// entries fits comfortably inside `g3d_wire::frame::DEFAULT_MAX_FRAME` and decodes cleanly.
+    #[test]
+    fn welcome_with_full_ended_ring_fits_default_max_frame() {
+        use g3d_wire::frame::{self, FrameDecoder};
+        use serde_json::json;
+
+        let max_id = "a".repeat(64);
+        let ended: Vec<crate::record::Ended> = (0..crate::ENDED_RING_MAX)
+            .map(|i| crate::record::Ended {
+                id: max_id.clone(),
+                created_at: u64::MAX - i as u64,
+                at_ms: u64::MAX,
+                exit: Some(json!({"signal": 15})),
+            })
+            .collect();
+        let welcome = json!({
+            "m": "welcome",
+            "hold": crate::HOLD,
+            "instance": "0123456789abcdef0123456789abcdef",
+            "generation": 1,
+            "holder_pid": 12345,
+            "holder_version": "0.1.0",
+            "started_at": u64::MAX,
+            "candidate": false,
+            "max_terminals": 8192,
+            "log": "/tmp/termd.log",
+            "restarts": {"crash": 0, "watchdog": 0, "upgrade": 0},
+            "last_start": {"reason": "first", "at": u64::MAX},
+            "trees": {"mode": "session", "why": "test"},
+            "upgrades": 0,
+            "upgrade_failed": null,
+            "leftovers": [],
+            "ended": ended,
+        });
+        let encoded = crate::link::encode(&welcome, 2);
+        let payload_len = encoded.len() - frame::HEADER_LEN;
+        assert!(
+            payload_len <= frame::DEFAULT_MAX_FRAME,
+            "full welcome ({payload_len} B) exceeds DEFAULT_MAX_FRAME ({})",
+            frame::DEFAULT_MAX_FRAME
+        );
+        let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+        dec.feed(&encoded);
+        let f = dec.next_frame().unwrap().expect("decoded full welcome frame");
+        let parsed: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(parsed["ended"].as_array().unwrap().len(), crate::ENDED_RING_MAX);
     }
 }

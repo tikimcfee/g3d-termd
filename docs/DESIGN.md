@@ -2261,11 +2261,17 @@ can't draw (`cells`, not built).
   the `size` events. Two flags refine `--take` (either without `--take` is a CLI argument error,
   exit `2`):
   - `--restore` takes a protocol 1.9 transient lease (`transient: true`). On clean detach
-    (`Ctrl-\ Ctrl-\` or stdin EOF), `g3d` sends `release` and waits for its `REPLY` before exiting
-    `0`; on `SIGKILL` or a dropped connection, termd's immediate EOF restore returns the previous
-    size and prior owner with nothing to do client-side. Against a 1.8 daemon (without
-    `transient_take`/`release`), `g3d` falls back to reading the pre-take size via `list` and
-    sending `resize` back on clean detach only;
+    (`Ctrl-\ Ctrl-\` or stdin EOF), `g3d` sends `release` on the current connection and waits
+    strictly on events — the matching `REPLY`, or EOF/error on that connection (no timer; if the
+    output thread is blocked on a flow-controlled stdout, the reply arrives once stdout drains).
+    If the connection dropped before or during `release`, termd's immediate 1.9 EOF restore already
+    restored the previous size and prior owner, so `g3d` exits `0`; if a reconnect swapped
+    connections right as detach started, `g3d` redoes the request on the new connection. On
+    `SIGKILL` or a dropped connection, termd's immediate EOF restore handles restoration with
+    nothing to do client-side. Against a 1.8 daemon (without `transient_take`/`release`), `g3d`
+    falls back to reading the pre-take size via `list` and sending `resize` back on clean detach
+    only; if that fallback `resize` cannot be confirmed (disconnected, connection lost before
+    `REPLY`, or daemon refusal), `g3d` reports the failure on stderr and exits `1`;
   - `--if-vacant` passes `if_vacant: true`. When another client owns the terminal, `g3d` prints
     the owner info from `code::OWNED` (`client`, `conn`, `transient`/`durable`) and exits `4`
     without resizing or entering raw mode. Against a 1.8 daemon (without `take_if_vacant`), `g3d`
@@ -2277,10 +2283,11 @@ can't draw (`cells`, not built).
   connection, reconnect (`start::reconnect` in the `g3d` crate, the one implementation), check the
   instance, `subscribe` again by id with the same role (`--take` takes the size again; a transient
   lease recalls with its stored `lease` token when `WELCOME.generation` is unchanged, or keeps
-  `attach` without resizing and reports on stderr that the transient lease ended when the
-  generation changed or when termd demotes it at an upgrade cut via `EVENT role { role: "attach",
-  reason: "upgrade" }` — staying attached across both planned upgrades and failed upgrades instead
-  of exiting `3`), and let the
+  `attach` without resizing and queues a lease-ended notice when the generation changed or when
+  termd demotes it at an upgrade cut via `EVENT role { role: "attach", reason: "upgrade" }` —
+  staying attached across both planned upgrades and failed upgrades instead of exiting `3`, and
+  printing the queued notice on stderr only after leaving raw mode at exit so it never garbles the
+  live screen), and let the
   `REPAINT` redraw. Keys typed meanwhile are dropped. On `ERROR exiting` (on the live connection
   or during reconnect), the namespace is leaving on purpose, so `attach` and `watch` exit `0` at
   once with one exiting message and no further reconnect (`g3d status --follow` does the same).

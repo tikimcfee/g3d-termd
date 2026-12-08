@@ -2050,7 +2050,8 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
     drop(wall);
 
     // 2. Generation change (brain SIGKILL: generation 1 -> 2): g3d reconnects as `attach` (does
-    //    not re-take ownership), prints that the transient lease ended, and stays interactive.
+    //    not re-take ownership), queues the lease-ended notice (never garbling raw mode), stays
+    //    interactive, and prints the notice cleanly after leaving raw mode on detach.
     let mut b = Outer::spawn_with(
         &d.socket,
         &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
@@ -2059,20 +2060,66 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
         |cmd, _| scrub_attach_env(cmd),
     );
     b.expect_poll(b"READY", 5);
-    let check1 = Client::connect(&d.socket, "check1").unwrap();
+    let mut check1 = Client::connect(&d.socket, "check1").unwrap();
+    check1.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     assert_eq!(check1.welcome.generation, Some(1));
+    let instance = check1.welcome.instance.clone();
     let old_brain = check1.welcome.pid.unwrap() as i32;
-    drop(check1);
     let l1 = list(&d.socket);
     assert_eq!((l1[0].cols, l1[0].rows), (48, 28));
     assert_eq!(l1[0].subscribers.own, 1);
 
     unsafe { libc::kill(old_brain, libc::SIGKILL) };
-    b.expect_poll(b"transient lease ended", 15);
+    // Blocking read until EOF proves the old brain exited before we redial generation 2.
+    assert!(check1.next_frame().is_err());
+    drop(check1);
 
-    let check2 = Client::connect(&d.socket, "check2").unwrap();
-    assert_eq!(check2.welcome.generation, Some(2), "brain must have restarted on generation 2");
-    drop(check2);
+    let mut probe = match g3d::start::reconnect(
+        &g3d::start::Target::Socket(d.socket.clone()),
+        "probe-gen2",
+        false,
+        instance.as_deref(),
+        Duration::from_secs(15),
+    ) {
+        g3d::start::Reconnect::Connected(c) => *c,
+        other => panic!(
+            "expected reconnect to generation 2, got {}",
+            match other {
+                g3d::start::Reconnect::Exiting(e) => format!("exiting: {e}"),
+                g3d::start::Reconnect::Failed(e) => format!("failed: {e}"),
+                g3d::start::Reconnect::Connected(_) => unreachable!(),
+            }
+        ),
+    };
+    assert_eq!(probe.welcome.generation, Some(2), "brain must have restarted on generation 2");
+    let sp: SubscribeReply = probe
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Attach,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    probe.input(sp.handle, b"GEN2_CRASH\r").unwrap();
+    let _: Empty = probe.request(Op::Unsubscribe(HandleOnly { handle: sp.handle })).unwrap();
+    drop(probe);
+
+    // Seeing GEN2_CRASH on `b` proves `b` finished reconnecting onto generation 2 (either via
+    // generation 2's REPAINT or live OUTPUT) and swapped its writer stream.
+    b.expect_poll(b"GEN2_CRASH", 15);
+    assert!(
+        !String::from_utf8_lossy(&b.seen).contains("transient lease ended"),
+        "lease-ended notice must be queued until leaving raw mode, not printed mid-screen: {:?}",
+        String::from_utf8_lossy(&b.seen)
+    );
+
     let l2 = list(&d.socket);
     assert_eq!(l2[0].subscribers.own, 0, "g3d must not re-take ownership after generation changed");
     assert_eq!(l2[0].subscribers.attach, 1, "g3d must keep attach role after generation changed");
@@ -2081,15 +2128,21 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
     b.expect_poll(b"STILL_ALIVE", 5);
     b.type_(b"\x1c\x1c");
     assert_eq!(b.wait_exit_event(5).code(), Some(0));
+    let final_out = String::from_utf8_lossy(&b.seen);
+    assert!(
+        final_out.contains("transient lease ended"),
+        "queued lease-ended notice must print after leaving raw mode: {final_out:?}"
+    );
 }
 
 /// Planned and failed `g3d upgrade` under `g3d attach --take --restore`:
 /// - On a failed upgrade (`Cut` + `Resume`), `EVENT role { role: "attach", reason: "upgrade" }`
-///   leaves the lessee attached as `attach` (does NOT exit `3`), prints the lease-ended notice,
-///   restores the prior size/owner, and keeps the session interactive.
-/// - On a planned `g3d upgrade` (generation 1 -> 2), the lessee does NOT exit `3` at cut, prints
-///   the lease-ended notice, rides `ERROR restart` onto generation 2 as `attach` at the restored
-///   size, and keeps going interactively.
+///   leaves the lessee attached as `attach` (does NOT exit `3`), queues the lease-ended notice
+///   (no raw-mode screen garble), restores the prior size/owner, keeps the session interactive,
+///   and prints the queued notice after leaving raw mode at exit.
+/// - On a planned `g3d upgrade` (generation 1 -> 2), the lessee does NOT exit `3` at cut, rides
+///   `ERROR restart` onto generation 2 as `attach` at the restored size, keeps going
+///   interactively, and prints the queued lease-ended notice cleanly on detach.
 #[test]
 fn attach_take_restore_planned_and_failed_upgrade() {
     use g3d_wire::frame::ty;
@@ -2165,23 +2218,33 @@ fn attach_take_restore_planned_and_failed_upgrade() {
         }
     }
 
-    // Wall A regains ownership at 120x35; lessee stays attached as `attach` and is told.
+    // Wall A regains ownership at 120x35; lessee stays attached as `attach`, does NOT print in
+    // raw mode mid-screen, stays interactive, and prints the notice cleanly on detach.
     wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
-    a.expect_poll(b"transient lease ended", 5);
+    a.type_(b"AFTER_FAIL\r");
+    a.expect_poll(b"AFTER_FAIL", 5);
     assert!(a.child.try_wait().unwrap().is_none(), "failed upgrade must not exit g3d attach --take --restore");
+    assert!(
+        !String::from_utf8_lossy(&a.seen).contains("transient lease ended"),
+        "failed-upgrade lease-ended notice must not garble raw mode mid-screen: {:?}",
+        String::from_utf8_lossy(&a.seen)
+    );
     let l = list(&d.socket);
     assert_eq!((l[0].cols, l[0].rows), (120, 35));
     assert_eq!((l[0].subscribers.own, l[0].subscribers.attach), (1, 1));
-    a.type_(b"AFTER_FAIL\r");
-    a.expect_poll(b"AFTER_FAIL", 5);
     a.type_(b"\x1c\x1c");
     assert_eq!(a.wait_exit_event(5).code(), Some(0));
+    let a_out = String::from_utf8_lossy(&a.seen);
+    assert!(
+        a_out.contains("transient lease ended"),
+        "queued lease-ended notice must print after leaving raw mode on failed-upgrade detach: {a_out:?}"
+    );
     drop(asker);
 
-    // 2. Planned `g3d upgrade` (generation 1 -> 2): lessee does not exit 3, prints lease-ended
-    //    notice, rides `ERROR restart` onto generation 2 as `attach` at the restored 120x35 size,
-    //    and keeps going interactively.
+    // 2. Planned `g3d upgrade` (generation 1 -> 2): lessee does not exit 3, rides `ERROR restart`
+    //    onto generation 2 as `attach` at the restored 120x35 size, keeps going interactively,
+    //    and prints the queued notice cleanly after leaving raw mode on detach.
     let mut b = Outer::spawn_with(
         &d.socket,
         &["--reconnect-window", "15", "attach", "t", "--take", "--restore"],
@@ -2193,8 +2256,6 @@ fn attach_take_restore_planned_and_failed_upgrade() {
     wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
 
-    // Drop `wall` only AFTER starting `g3d upgrade`? No: keep `wall` open through the cut so
-    // `prior_owner` is present, then drop it once `g3d upgrade` returns (old brain closed wall).
     let mut upg_cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
     scrub_attach_env(&mut upg_cmd);
     let upg_out = upg_cmd.arg("--socket").arg(&d.socket).arg("upgrade").output().unwrap();
@@ -2206,43 +2267,35 @@ fn attach_take_restore_planned_and_failed_upgrade() {
     );
     drop(wall);
 
-    b.expect_poll(b"transient lease ended", 10);
-    // Wait event-driven on generation 2's `status_follow` for `b` to finish re-subscribing as
-    // `attach`, then wait for generation 2's `REPAINT` (`READY`) after the notice so `b` has
-    // swapped its writer stream before we type into it (zero sleeps, zero race).
-    let mut check = Client::connect(&d.socket, "check-gen2").unwrap();
-    check.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(check.welcome.generation, Some(2));
-    let _: StatusFollowReply = check.request(Op::StatusFollow(StatusFollow { interval_ms: Some(10) })).unwrap();
-    loop {
-        let f = check.next_frame().unwrap();
-        if f.ty == ty::EVENT
-            && f.stream == 0
-            && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
-            && doc.terminals.iter().any(|t| t.id == "t" && t.subscribers.iter().any(|s| s.role == Role::Attach))
-        {
-            break;
-        }
-    }
-    drop(check);
-    // Wait until a second `READY` (from gen 2's `REPAINT`) appears after `transient lease ended`.
-    let notice_end =
-        b.seen.windows(b"transient lease ended".len()).position(|w| w == b"transient lease ended").unwrap()
-            + b"transient lease ended".len();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !b.seen[notice_end..].windows(b"READY".len()).any(|w| w == b"READY") {
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "never saw gen 2 REPAINT after lease-ended notice");
-        use std::os::fd::AsRawFd;
-        let mut pfd = libc::pollfd { fd: b.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: valid single pollfd owned here.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc > 0 {
-            b.pump();
-        }
-    }
+    // Send a generation-2 marker via a fresh client: `b` receives it either inside generation 2's
+    // REPAINT or as live OUTPUT, proving `b` finished reconnecting and swapped its writer stream.
+    let mut probe = Client::connect(&d.socket, "probe-gen2").unwrap();
+    assert_eq!(probe.welcome.generation, Some(2));
+    let sp: SubscribeReply = probe
+        .request(Op::Subscribe(Subscribe {
+            id: "t".into(),
+            mode: Mode::None,
+            role: Role::Attach,
+            history_rows: None,
+            flow: None,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    probe.input(sp.handle, b"GEN2_UPG\r").unwrap();
+    let _: Empty = probe.request(Op::Unsubscribe(HandleOnly { handle: sp.handle })).unwrap();
+    drop(probe);
 
+    b.expect_poll(b"GEN2_UPG", 10);
+    assert!(
+        !String::from_utf8_lossy(&b.seen).contains("transient lease ended"),
+        "planned-upgrade lease-ended notice must not print mid-screen in raw mode: {:?}",
+        String::from_utf8_lossy(&b.seen)
+    );
     b.type_(b"ON_GEN_2\r");
     b.expect_poll(b"ON_GEN_2", 10);
     assert!(b.child.try_wait().unwrap().is_none(), "planned upgrade must not exit g3d attach --take --restore");
@@ -2253,4 +2306,200 @@ fn attach_take_restore_planned_and_failed_upgrade() {
 
     b.type_(b"\x1c\x1c");
     assert_eq!(b.wait_exit_event(5).code(), Some(0));
+    let b_out = String::from_utf8_lossy(&b.seen);
+    assert!(
+        b_out.contains("transient lease ended"),
+        "queued lease-ended notice must print after leaving raw mode on planned-upgrade detach: {b_out:?}"
+    );
+}
+
+/// Event-driven clean detach (no timers):
+/// - 1.8 `--take --restore` fallback: if the connection drops (EOF) or the daemon refuses the
+///   fallback `resize` reply, `g3d` wakes immediately on the event, reports that the pre-take
+///   size could not be restored, and exits `1`.
+/// - 1.9 `--take --restore`: if the connection drops (EOF) while waiting for `release`'s reply,
+///   `g3d` wakes immediately on EOF and exits `0` (1.9 EOF restore already handled it).
+#[test]
+fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
+    use g3d_wire::frame::{self, ty};
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    let dir = mkdtemp("g3d-det-ev");
+    let sock = dir.join("termd-det.sock");
+    let ln = UnixListener::bind(&sock).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        let welcome_18 = Welcome {
+            proto: [1, 8],
+            daemon: "g3d-termd/0.1.0-1.8".into(),
+            engine: "test".into(),
+            ns: Some("test".into()),
+            pid: Some(1),
+            features: vec!["raw".into(), "view".into(), "capture".into(), "status".into()],
+            max_frame: 1 << 20,
+            instance: Some("inst-18-det".into()),
+            generation: Some(1),
+            holder: None,
+        };
+        let list_reply = ListReply {
+            terminals: vec![TermInfo {
+                id: "t".into(),
+                handle: 7,
+                pid: 42,
+                argv: vec!["sh".into()],
+                cwd: "/".into(),
+                cols: 120,
+                rows: 35,
+                title: String::new(),
+                alt: false,
+                seq: 5,
+                created_at: 0,
+                subscribers: SubscriberCounts::default(),
+                owner: None,
+            }],
+        };
+        let sub_reply_18 = SubscribeReply {
+            handle: 7,
+            cols: 48,
+            rows: 28,
+            seq: 5,
+            role: Role::Own,
+            transient: None,
+            generation: None,
+            lease: None,
+        };
+
+        // Conn 1: 1.8 fallback `resize` followed by immediate EOF (connection drop before reply).
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::List));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &list_reply }))
+                .unwrap();
+
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply_18 }))
+                .unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            // Drop socket without replying!
+        }
+
+        // Conn 2: 1.8 fallback `resize` refused with `too_large` (`ok: false`).
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_18)).unwrap();
+
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::List));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &list_reply }))
+                .unwrap();
+
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_reply_18 }))
+                .unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+
+            let rz: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rz.op, Op::Resize(Resize { handle: 7, cols: 120, rows: 35 })));
+            let err = ReplyErr {
+                req: rz.req,
+                ok: false,
+                error: WireError::new(code::TOO_LARGE, "emulator refused restore size"),
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &err)).unwrap();
+        }
+
+        // Conn 3: 1.9 transient `release` followed by immediate EOF (1.9 EOF restores -> exit 0).
+        {
+            let (mut s, _) = ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut dec = FrameDecoder::default();
+            assert_eq!(read_mock_frame(&mut s, &mut dec).ty, ty::HELLO);
+            let welcome_19 = Welcome {
+                proto: [1, 9],
+                daemon: "g3d-termd/test-1.9".into(),
+                engine: "test".into(),
+                ns: Some("test".into()),
+                pid: Some(1),
+                features: vec!["raw".into(), "transient_take".into(), "release".into(), "take_if_vacant".into()],
+                max_frame: 1 << 20,
+                instance: Some("inst-19-det".into()),
+                generation: Some(1),
+                holder: None,
+            };
+            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome_19)).unwrap();
+
+            let req: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(req.op, Op::Subscribe(_)));
+            let sr = SubscribeReply {
+                handle: 7,
+                cols: 48,
+                rows: 28,
+                seq: 5,
+                role: Role::Own,
+                transient: Some(true),
+                generation: Some(1),
+                lease: Some("tok-eof".into()),
+            };
+            s.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sr })).unwrap();
+            s.write_all(&frame::encode_repaint(7, RepaintHead { seq: 5, cols: 48, rows: 28, flags: 0 }, b"READY"))
+                .unwrap();
+
+            let rel: Request = serde_json::from_slice(&read_mock_frame(&mut s, &mut dec).payload).unwrap();
+            assert!(matches!(rel.op, Op::Release(Release { handle: 7, restore: None })));
+            // Drop socket without replying: 1.9 EOF restores -> g3d exits 0 immediately.
+        }
+    });
+
+    // 1. 1.8 fallback EOF before resize reply -> exit 1 with restore failure message.
+    let mut c1 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    c1.expect_poll(b"READY", 5);
+    c1.type_(b"\x1c\x1c");
+    let st1 = c1.wait_exit_event(5);
+    let out1 = String::from_utf8_lossy(&c1.seen);
+    assert_eq!(st1.code(), Some(1), "1.8 fallback EOF during resize must exit 1; output: {out1:?}");
+    assert!(out1.contains("could not restore 120x35"), "expected restore-failed message, got: {out1:?}");
+
+    // 2. 1.8 fallback resize refused -> exit 1 with restore failure message.
+    let mut c2 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    c2.expect_poll(b"READY", 5);
+    c2.type_(b"\x1c\x1c");
+    let st2 = c2.wait_exit_event(5);
+    let out2 = String::from_utf8_lossy(&c2.seen);
+    assert_eq!(st2.code(), Some(1), "1.8 fallback refused resize must exit 1; output: {out2:?}");
+    assert!(out2.contains("could not restore 120x35"), "expected restore-failed message, got: {out2:?}");
+
+    // 3. 1.9 transient release EOF -> exit 0 immediately.
+    let mut c3 = Outer::spawn_with(&sock, &["attach", "t", "--take", "--restore"], 48, 28, |cmd, _| {
+        scrub_attach_env(cmd);
+    });
+    c3.expect_poll(b"READY", 5);
+    c3.type_(b"\x1c\x1c");
+    let st3 = c3.wait_exit_event(5);
+    let out3 = String::from_utf8_lossy(&c3.seen);
+    assert_eq!(st3.code(), Some(0), "1.9 transient EOF during release must exit 0; output: {out3:?}");
+    assert!(out3.contains("[detached from t]"), "expected detach notice, got: {out3:?}");
+
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -552,11 +552,18 @@ const EXIT_OWNED: i32 = 4;
 
 /// What the tty held before attach, put back exactly once on the way out.
 static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
+/// Notices queued while in raw mode (e.g. a transient lease ending on upgrade or generation
+/// change), printed cleanly on stderr after leaving raw mode in [`leave`].
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Leaves the viewer's terminal as a shell expects it: any unfinished escape sequence aborted,
 /// synchronized output off, main screen, modes off, cleared.
 const RESET: &[u8] =
     b"\x18\x1b\\\x1b[?2026l\x1b[?1049l\x1b[!p\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\
 \x1b[?1004l\x1b[?2004l\x1b[=0;1u\x1b[0m\x1b[H\x1b[2J";
+
+fn queue_notice(msg: String) {
+    NOTICES.lock().unwrap().push(msg);
+}
 
 fn leave(msg: &str, code: i32) -> ! {
     let mut out = std::io::stdout().lock();
@@ -566,6 +573,9 @@ fn leave(msg: &str, code: i32) -> ! {
         let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &t);
     }
     drop(out);
+    for n in std::mem::take(&mut *NOTICES.lock().unwrap()) {
+        eprintln!("{n}");
+    }
     eprintln!("{msg}");
     std::process::exit(code);
 }
@@ -575,12 +585,6 @@ fn local_size() -> Option<(u16, u16)> {
 }
 
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1 << 32);
-
-fn send_request(w: &Mutex<UnixStream>, op: Op) -> u64 {
-    let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
-    let _ = w.lock().unwrap().write_all(&frame::encode_json(ty::REQUEST, 0, &Request { req, op }));
-    req
-}
 
 #[derive(Clone, Copy)]
 struct AttachOpts {
@@ -595,13 +599,40 @@ struct TransientLease {
     token: Option<String>,
 }
 
-/// Shared ownership/lease state between the output thread (reconnects) and input/SIGWINCH threads.
-struct LeaseState {
+#[derive(Clone, Copy)]
+enum DetachKind {
+    /// 1.9 transient lease `release`: EOF on the connection already restores size and prior owner.
+    TransientRelease,
+    /// 1.8 `--take --restore` fallback `resize`: a dropped connection or refusal means the
+    /// pre-take size could not be restored.
+    FallbackResize(u16, u16),
+}
+
+enum DetachOutcome {
+    Clean,
+    RestoreFailed(String),
+}
+
+struct PendingDetach {
+    conn_id: u64,
+    req: u64,
+    kind: DetachKind,
+    tx: mpsc::Sender<DetachOutcome>,
+}
+
+/// Shared connection, ownership, lease, and clean-detach state across the output, input, and
+/// `SIGWINCH` threads. Lock order when both locks are taken: `state` before `writer`.
+struct AttachState {
+    conn_id: u64,
+    handle: u32,
+    connected: bool,
     role: Role,
     /// Active 1.9 transient lease, when `--take --restore` was granted one by the daemon.
     transient: Option<TransientLease>,
     /// 1.8 `--take --restore` fallback: pre-take `(cols, rows)` to resize back to on clean detach.
     fallback_size: Option<(u16, u16)>,
+    /// Clean-detach request awaiting its `REPLY` or connection EOF/error on `conn_id` (no timers).
+    pending_detach: Option<PendingDetach>,
 }
 
 fn has_feature(c: &Client, feat: &str) -> bool {
@@ -644,36 +675,100 @@ fn subscribe(
 }
 
 /// Sends `release` (1.9 transient lease) or fallback `resize` (1.8 `--take --restore`) on clean
-/// detach and waits for the daemon's `REPLY` before leaving the process.
-fn clean_detach(
-    id: &str,
-    writer: &Mutex<UnixStream>,
-    handle: &AtomicU32,
-    lease_state: &Mutex<LeaseState>,
-    pending_detach: &Mutex<Option<(u64, mpsc::Sender<()>)>>,
-) -> ! {
-    let op = {
-        let st = lease_state.lock().unwrap();
-        if st.role == Role::Own && st.transient.is_some() {
-            Some(Op::Release(Release { handle: handle.load(Ordering::SeqCst), restore: None }))
-        } else if st.role == Role::Own
-            && let Some((cols, rows)) = st.fallback_size
-        {
-            Some(Op::Resize(Resize { handle: handle.load(Ordering::SeqCst), cols, rows }))
-        } else {
-            None
+/// detach and waits strictly on events — the matching `REPLY`, or EOF/error on the connection it
+/// went out on (no timers). If a 1.8 fallback resize cannot be confirmed (disconnected, write
+/// error, EOF before reply, or daemon refusal), reports the failure and exits `1`.
+fn clean_detach(id: &str, writer: &Mutex<(u64, UnixStream)>, state: &Mutex<AttachState>) -> ! {
+    loop {
+        let setup = {
+            let mut st = state.lock().unwrap();
+            let kind = if st.role == Role::Own && st.transient.is_some() {
+                Some(DetachKind::TransientRelease)
+            } else if st.role == Role::Own
+                && let Some((cols, rows)) = st.fallback_size
+            {
+                Some(DetachKind::FallbackResize(cols, rows))
+            } else {
+                None
+            };
+            let Some(kind) = kind else {
+                drop(st);
+                leave(&format!("[detached from {id}]"), 0);
+            };
+            if !st.connected {
+                drop(st);
+                match kind {
+                    // The 1.9 connection already dropped, so termd's EOF restore already ran.
+                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
+                    DetachKind::FallbackResize(cols, rows) => {
+                        leave(&format!("g3d: {id}: detached, but could not restore {cols}x{rows} (not connected)"), 1)
+                    }
+                }
+            }
+            let (tx, rx) = mpsc::channel();
+            let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+            let conn_id = st.conn_id;
+            let handle = st.handle;
+            st.pending_detach = Some(PendingDetach { conn_id, req, kind, tx });
+            (conn_id, handle, req, kind, rx)
+        };
+        let (conn_id, handle, req, kind, rx) = setup;
+        let op = match kind {
+            DetachKind::TransientRelease => Op::Release(Release { handle, restore: None }),
+            DetachKind::FallbackResize(cols, rows) => Op::Resize(Resize { handle, cols, rows }),
+        };
+        let payload = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
+        enum WriteRes {
+            Sent,
+            ConnChanged,
+            WriteErr(std::io::Error),
         }
-    };
-    if let Some(op) = op {
-        let (tx, rx) = mpsc::channel();
-        let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
-        *pending_detach.lock().unwrap() = Some((req, tx));
-        if writer.lock().unwrap().write_all(&frame::encode_json(ty::REQUEST, 0, &Request { req, op })).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+        let res = {
+            let mut w = writer.lock().unwrap();
+            if w.0 != conn_id {
+                WriteRes::ConnChanged
+            } else {
+                match w.1.write_all(&payload) {
+                    Ok(()) => WriteRes::Sent,
+                    Err(e) => WriteRes::WriteErr(e),
+                }
+            }
+        };
+        match res {
+            WriteRes::ConnChanged => {
+                // Reconnect swapped connections right as we detached: redo on the new connection.
+                let mut st = state.lock().unwrap();
+                if st.pending_detach.as_ref().is_some_and(|p| p.req == req) {
+                    st.pending_detach = None;
+                }
+                continue;
+            }
+            WriteRes::WriteErr(e) => {
+                let mut st = state.lock().unwrap();
+                if st.pending_detach.as_ref().is_some_and(|p| p.req == req) {
+                    st.pending_detach = None;
+                }
+                drop(st);
+                match kind {
+                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
+                    DetachKind::FallbackResize(cols, rows) => {
+                        leave(&format!("g3d: {id}: detached, but could not restore {cols}x{rows} ({e})"), 1)
+                    }
+                }
+            }
+            WriteRes::Sent => match rx.recv() {
+                Ok(DetachOutcome::Clean) => leave(&format!("[detached from {id}]"), 0),
+                Ok(DetachOutcome::RestoreFailed(why)) => leave(&format!("g3d: {id}: {why}"), 1),
+                Err(_) => match kind {
+                    DetachKind::TransientRelease => leave(&format!("[detached from {id}]"), 0),
+                    DetachKind::FallbackResize(cols, rows) => leave(
+                        &format!("g3d: {id}: detached, but could not restore {cols}x{rows} (connection closed)"),
+                        1,
+                    ),
+                },
+            },
         }
-        *pending_detach.lock().unwrap() = None;
     }
-    leave(&format!("[detached from {id}]"), 0);
 }
 
 /// `g3d attach` / `g3d watch`. A restart of termd's engine (a crash, an upgrade) is ridden by the
@@ -727,15 +822,21 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         termios::tcsetattr(std::io::stdin(), OptionalActions::Flush, &raw).unwrap_or_else(|e| die(format!("tty: {e}")));
         *SAVED.lock().unwrap() = Some(saved);
     }
-    // The connection's write side, subscription handle, lease state, and clean-detach reply waiter.
-    let writer = Mutex::new(c.try_clone_stream().unwrap_or_else(|e| die(e)));
-    let writer: &'static Mutex<UnixStream> = Box::leak(Box::new(writer));
+    // The connection's write side (tagged with connection epoch), handle, and shared attach state.
+    let writer: &'static Mutex<(u64, UnixStream)> =
+        Box::leak(Box::new(Mutex::new((1, c.try_clone_stream().unwrap_or_else(|e| die(e))))));
     let handle: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(sub.handle)));
     let initial_transient = (use_transient && sub.transient == Some(true))
         .then(|| TransientLease { generation: sub.generation.or(c.welcome.generation), token: sub.lease.clone() });
-    let lease_state: &'static Mutex<LeaseState> =
-        Box::leak(Box::new(Mutex::new(LeaseState { role: sub.role, transient: initial_transient, fallback_size })));
-    let pending_detach: &'static Mutex<Option<(u64, mpsc::Sender<()>)>> = Box::leak(Box::new(Mutex::new(None)));
+    let state: &'static Mutex<AttachState> = Box::leak(Box::new(Mutex::new(AttachState {
+        conn_id: 1,
+        handle: sub.handle,
+        connected: true,
+        role: sub.role,
+        transient: initial_transient,
+        fallback_size,
+        pending_detach: None,
+    })));
     let name = id.to_owned();
     let target = target.clone();
 
@@ -743,6 +844,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
     std::thread::spawn(move || {
         let mut filter = QueryFilter::new();
         let mut instance = c.welcome.instance.clone();
+        let mut cur_conn_id: u64 = 1;
         // Locked per write: leave() on the input thread needs it too.
         let out = std::io::stdout();
         let mut buf = Vec::with_capacity(64 * 1024);
@@ -750,11 +852,21 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             let f = match c.next_frame() {
                 Ok(f) => f,
                 Err(why) => {
-                    // If the input thread is already waiting on a clean-detach release reply, let
-                    // it exit cleanly instead of reconnecting.
-                    if let Some((_, tx)) = pending_detach.lock().unwrap().take() {
-                        let _ = tx.send(());
-                        return;
+                    // Mark disconnected and resolve any pending clean-detach on this connection
+                    // immediately (no reconnect when the user is already detaching).
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.connected = false;
+                        if let Some(p) = st.pending_detach.take() {
+                            let outcome = match p.kind {
+                                DetachKind::TransientRelease => DetachOutcome::Clean,
+                                DetachKind::FallbackResize(cols, rows) => DetachOutcome::RestoreFailed(format!(
+                                    "detached, but could not restore {cols}x{rows} ({why})"
+                                )),
+                            };
+                            let _ = p.tx.send(outcome);
+                            return;
+                        }
                     }
                     if why.code() == Some(code::EXITING) {
                         leave(&format!("g3d: {why}"), 0);
@@ -767,7 +879,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     };
                     instance = c.welcome.instance.clone();
                     let (req_role, req_if_vacant, req_transient, req_lease, lease_ended) = {
-                        let st = lease_state.lock().unwrap();
+                        let st = state.lock().unwrap();
                         match &st.transient {
                             Some(tl)
                                 if tl.generation.is_some()
@@ -791,10 +903,12 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     }
                     match subscribe(&mut c, &name, req_role, req_if_vacant, req_transient, req_lease) {
                         Ok(s) => {
-                            handle.store(s.handle, Ordering::SeqCst);
-                            *writer.lock().unwrap() =
-                                c.try_clone_stream().unwrap_or_else(|e| leave(&format!("g3d: {e}"), 1));
-                            let mut st = lease_state.lock().unwrap();
+                            let new_stream = c.try_clone_stream().unwrap_or_else(|e| leave(&format!("g3d: {e}"), 1));
+                            let mut st = state.lock().unwrap();
+                            cur_conn_id += 1;
+                            st.conn_id = cur_conn_id;
+                            st.handle = s.handle;
+                            st.connected = true;
                             st.role = s.role;
                             if lease_ended {
                                 st.transient = None;
@@ -807,9 +921,11 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                             } else if req_transient {
                                 st.transient = None;
                             }
+                            handle.store(s.handle, Ordering::SeqCst);
+                            *writer.lock().unwrap() = (cur_conn_id, new_stream);
                             drop(st);
                             if lease_ended {
-                                eprintln!("g3d: {name}: transient lease ended (daemon generation changed)");
+                                queue_notice(format!("g3d: {name}: transient lease ended (daemon generation changed)"));
                             }
                         }
                         Err(ClientError::Wire(w)) if w.code == code::OWNED => {
@@ -843,15 +959,43 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                 ty::REPLY => {
                     if let Ok(head) = serde_json::from_slice::<ReplyHead>(&f.payload) {
                         let matched = {
-                            let mut guard = pending_detach.lock().unwrap();
-                            if guard.as_ref().is_some_and(|(req, _)| *req == head.req) {
-                                guard.take().map(|(_, tx)| tx)
+                            let mut st = state.lock().unwrap();
+                            if st.pending_detach.as_ref().is_some_and(|p| p.conn_id == cur_conn_id && p.req == head.req)
+                            {
+                                st.pending_detach.take()
                             } else {
                                 None
                             }
                         };
-                        if let Some(tx) = matched {
-                            let _ = tx.send(());
+                        if let Some(p) = matched {
+                            let outcome = if head.ok {
+                                DetachOutcome::Clean
+                            } else {
+                                let err = serde_json::from_slice::<ReplyErr>(&f.payload).ok().map(|r| r.error);
+                                match p.kind {
+                                    DetachKind::TransientRelease => {
+                                        if err
+                                            .as_ref()
+                                            .is_some_and(|e| e.code == code::NOT_OWNER || e.code == code::BUSY)
+                                        {
+                                            DetachOutcome::Clean
+                                        } else {
+                                            let msg = err.map_or_else(
+                                                || "release refused".into(),
+                                                |e| format!("release failed: {e}"),
+                                            );
+                                            DetachOutcome::RestoreFailed(msg)
+                                        }
+                                    }
+                                    DetachKind::FallbackResize(cols, rows) => {
+                                        let why = err.map_or_else(|| "daemon refused resize".into(), |e| e.to_string());
+                                        DetachOutcome::RestoreFailed(format!(
+                                            "detached, but could not restore {cols}x{rows} ({why})"
+                                        ))
+                                    }
+                                }
+                            };
+                            let _ = p.tx.send(outcome);
                         }
                     }
                 }
@@ -860,19 +1004,23 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                         leave(&format!("[{name} exited]"), 0);
                     }
                     Ok(Event::Role { role: Role::Attach, reason }) if reason.as_deref() == Some("upgrade") => {
-                        let mut st = lease_state.lock().unwrap();
-                        let was_own = st.role == Role::Own;
-                        st.role = Role::Attach;
-                        st.transient = None;
-                        st.fallback_size = None;
-                        drop(st);
+                        let was_own = {
+                            let mut st = state.lock().unwrap();
+                            let was_own = st.role == Role::Own;
+                            st.role = Role::Attach;
+                            st.transient = None;
+                            st.fallback_size = None;
+                            was_own
+                        };
                         if was_own {
-                            eprintln!("g3d: {name}: transient lease ended (termd upgrading)");
+                            queue_notice(format!("g3d: {name}: transient lease ended (termd upgrading)"));
                         }
                     }
                     Ok(Event::Role { role: Role::Attach, .. })
-                        if lease_state.lock().unwrap().role == Role::Own
-                            && pending_detach.lock().unwrap().is_none() =>
+                        if {
+                            let st = state.lock().unwrap();
+                            st.role == Role::Own && st.pending_detach.is_none()
+                        } =>
                     {
                         leave(&format!("[another client took {name}; attach again]"), EXIT_DEMOTED);
                     }
@@ -895,10 +1043,24 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             for _ in signals.forever() {
                 let now = local_size();
                 if now != last {
-                    if let Some((cols, rows)) = now
-                        && lease_state.lock().unwrap().role == Role::Own
-                    {
-                        send_request(writer, Op::Resize(Resize { handle: handle.load(Ordering::SeqCst), cols, rows }));
+                    if let Some((cols, rows)) = now {
+                        let target = {
+                            let st = state.lock().unwrap();
+                            (st.connected && st.role == Role::Own && st.pending_detach.is_none())
+                                .then_some((st.conn_id, st.handle))
+                        };
+                        if let Some((conn_id, h)) = target {
+                            let req = NEXT_REQ.fetch_add(1, Ordering::SeqCst);
+                            let frame = frame::encode_json(
+                                ty::REQUEST,
+                                0,
+                                &Request { req, op: Op::Resize(Resize { handle: h, cols, rows }) },
+                            );
+                            let mut w = writer.lock().unwrap();
+                            if w.0 == conn_id {
+                                let _ = w.1.write_all(&frame);
+                            }
+                        }
                     }
                     last = now;
                 }
@@ -912,7 +1074,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
     let mut armed = false;
     loop {
         let n = match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => clean_detach(id, writer, handle, lease_state, pending_detach),
+            Ok(0) | Err(_) => clean_detach(id, writer, state),
             Ok(n) => n,
         };
         let mut send = Vec::with_capacity(n + 1);
@@ -920,7 +1082,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
             if armed {
                 armed = false;
                 if b == detach {
-                    clean_detach(id, writer, handle, lease_state, pending_detach);
+                    clean_detach(id, writer, state);
                 }
                 send.push(detach);
             }
@@ -938,7 +1100,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
         }
         if !send.is_empty() {
             // While reconnecting this writes to the closed connection and the keys are dropped.
-            let _ = writer.lock().unwrap().write_all(&frame::encode(ty::INPUT, handle.load(Ordering::SeqCst), &send));
+            let _ = writer.lock().unwrap().1.write_all(&frame::encode(ty::INPUT, handle.load(Ordering::SeqCst), &send));
         }
     }
 }

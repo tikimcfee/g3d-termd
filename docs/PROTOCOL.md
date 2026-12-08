@@ -1882,7 +1882,9 @@ writes, and send keystrokes as `INPUT`.
   against an older hold-2.3 holder the brain's ring does not survive a brain restart until the
   holder is upgraded too).
   Additive: 1.9 and earlier clients never set `state_events`, `suspended`, or `last_created_at`,
-  never send `suspend`, and receive the exact 1.9 event stream and `owner_seq` unchanged.
+  never send `suspend`, and receive the exact 1.9 event stream and `owner_seq` unchanged
+  (`SubscribeReply.created_at` is also included on their `subscribe` replies as an additive JSON
+  field ignored by clients that do not read it).
 - **1.9**: vacant-only ownership checks (`if_vacant` on `subscribe` as `own` and `take`, checked
   before resizing, refusing with `owned` and `error.owner`, feature `take_if_vacant`); timerless
   transient leases (`transient` and `lease` on `subscribe` as `own` and `take`, returning `cols`,

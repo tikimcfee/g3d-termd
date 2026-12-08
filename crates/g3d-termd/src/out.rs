@@ -151,8 +151,9 @@ pub enum Kind {
     /// An event a resync restates (`title`, `modes`, `pwd`, `size`) or one that loses
     /// nothing by going (`bell`): dropped with the data.
     Event,
-    /// Never dropped: `role`, `lagged`, `exit`, `closed`, `error`. None can be produced
-    /// at a rate the program controls.
+    /// Never dropped: `role`, `lagged`, `exit`, `closed`, `error`, and (1.10) initial, resync,
+    /// unsuspend, and `exit`-reason `state` frames. None can be produced at a rate the program
+    /// controls.
     Keep,
 }
 

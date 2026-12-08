@@ -1880,24 +1880,26 @@ impl Holder {
         if let Some(t) = self.failed_since.filter(|_| !candidate) {
             last_start["failed_at"] = json!(t);
         }
-        let hold_ver = holder_protocol();
-        let mut msg = json!({
-            "m": "welcome", "hold": hold_ver, "instance": self.instance,
-            "generation": self.generation + 1, "holder_pid": std::process::id(),
-            "holder_version": self.cfg.version, "started_at": self.started_at,
-            "candidate": candidate, "max_terminals": self.cfg.max_terminals,
-            "log": self.cfg.log.display().to_string(),
-            "restarts": restarts.json(), "last_start": last_start,
-            "trees": self.trees.json(),
-            "upgrades": self.upgrades,
-            "upgrade_failed": self.upgrade_failed,
-            "leftovers": self.leftovers.iter().map(|l| json!({
-                "handle": l.handle, "id": l.id, "pid": l.pid, "tree": l.tree.json(), "since": l.since,
-            })).collect::<Vec<_>>(),
-        });
-        if hold_ver[1] >= 4 && peer_minor >= 4 {
-            msg["ended"] = json!(self.ended.iter().collect::<Vec<_>>());
-        }
+        let msg = build_welcome_json(
+            &WelcomeFields {
+                instance: &self.instance,
+                generation: self.generation + 1,
+                holder_version: &self.cfg.version,
+                started_at: self.started_at,
+                candidate,
+                max_terminals: self.cfg.max_terminals,
+                log: &self.cfg.log,
+                restarts,
+                last_start,
+                trees: &self.trees,
+                upgrades: self.upgrades,
+                upgrade_failed: self.upgrade_failed.as_deref(),
+                leftovers: &self.leftovers,
+                ended: &self.ended,
+            },
+            holder_protocol(),
+            peer_minor,
+        );
         (msg, vec![self.listener.clone(), self.marks.clone()])
     }
 
@@ -3155,11 +3157,51 @@ impl Holder {
     }
 }
 
+struct WelcomeFields<'a> {
+    instance: &'a str,
+    generation: u64,
+    holder_version: &'a str,
+    started_at: u64,
+    candidate: bool,
+    max_terminals: usize,
+    log: &'a Path,
+    restarts: Restarts,
+    last_start: Value,
+    trees: &'a Trees,
+    upgrades: u64,
+    upgrade_failed: Option<&'a str>,
+    leftovers: &'a [Leftover],
+    ended: &'a VecDeque<record::Ended>,
+}
+
+fn build_welcome_json(f: &WelcomeFields<'_>, hold_ver: [u64; 2], peer_minor: u64) -> Value {
+    let mut msg = json!({
+        "m": "welcome", "hold": hold_ver, "instance": f.instance,
+        "generation": f.generation, "holder_pid": std::process::id(),
+        "holder_version": f.holder_version, "started_at": f.started_at,
+        "candidate": f.candidate, "max_terminals": f.max_terminals,
+        "log": f.log.display().to_string(),
+        "restarts": f.restarts.json(), "last_start": f.last_start,
+        "trees": f.trees.json(),
+        "upgrades": f.upgrades,
+        "upgrade_failed": f.upgrade_failed,
+        "leftovers": f.leftovers.iter().map(|l| json!({
+            "handle": l.handle, "id": l.id, "pid": l.pid, "tree": l.tree.json(), "since": l.since,
+        })).collect::<Vec<_>>(),
+    });
+    if hold_ver[1] >= 4 && peer_minor >= 4 {
+        msg["ended"] = json!(f.ended.iter().collect::<Vec<_>>());
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_socket_dir;
+    use super::{Restarts, WelcomeFields, build_welcome_json, validate_socket_dir};
+    use crate::tree::Trees;
+    use std::collections::VecDeque;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn socket_dir_must_be_real_0700_dir_owned_by_uid() {
@@ -3198,7 +3240,7 @@ mod tests {
         use serde_json::json;
 
         let max_id = "a".repeat(64);
-        let ended: Vec<crate::record::Ended> = (0..crate::ENDED_RING_MAX)
+        let ended: VecDeque<crate::record::Ended> = (0..crate::ENDED_RING_MAX)
             .map(|i| crate::record::Ended {
                 id: max_id.clone(),
                 created_at: u64::MAX - i as u64,
@@ -3206,25 +3248,27 @@ mod tests {
                 exit: Some(json!({"signal": 15})),
             })
             .collect();
-        let welcome = json!({
-            "m": "welcome",
-            "hold": crate::HOLD,
-            "instance": "0123456789abcdef0123456789abcdef",
-            "generation": 1,
-            "holder_pid": 12345,
-            "holder_version": "0.1.0",
-            "started_at": u64::MAX,
-            "candidate": false,
-            "max_terminals": 8192,
-            "log": "/tmp/termd.log",
-            "restarts": {"crash": 0, "watchdog": 0, "upgrade": 0},
-            "last_start": {"reason": "first", "at": u64::MAX},
-            "trees": {"mode": "session", "why": "test"},
-            "upgrades": 0,
-            "upgrade_failed": null,
-            "leftovers": [],
-            "ended": ended,
-        });
+        let trees = Trees::Session { why: "test".into() };
+        let welcome = build_welcome_json(
+            &WelcomeFields {
+                instance: "0123456789abcdef0123456789abcdef",
+                generation: 1,
+                holder_version: "0.1.0",
+                started_at: u64::MAX,
+                candidate: false,
+                max_terminals: 8192,
+                log: Path::new("/tmp/termd.log"),
+                restarts: Restarts::default(),
+                last_start: json!({"reason": "first", "at": u64::MAX}),
+                trees: &trees,
+                upgrades: 0,
+                upgrade_failed: None,
+                leftovers: &[],
+                ended: &ended,
+            },
+            crate::HOLD,
+            crate::HOLD[1],
+        );
         let encoded = crate::link::encode(&welcome, 2);
         let payload_len = encoded.len() - frame::HEADER_LEN;
         assert!(

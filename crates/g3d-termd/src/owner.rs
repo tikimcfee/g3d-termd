@@ -190,13 +190,31 @@ impl Registry {
         self.next_created_at.fetch_max(v, SeqCst);
     }
 
-    /// Inserts an ended terminal into the bounded close ring keyed by `(id, created_at)`.
+    /// Inserts an ended terminal into the bounded close ring keyed by `(id, created_at)`,
+    /// overwriting any existing entry for the same key.
     pub fn record_ended(&self, id: String, created_at: u64, info: EndedInfo) {
         if self.cfg.ended_ring == 0 || created_at == 0 {
             return;
         }
         let mut ring = self.ended.lock().unwrap();
         ring.retain(|e| !(e.id == id && e.created_at == created_at));
+        ring.push_back(EndedEntry { id, created_at, info });
+        while ring.len() > self.cfg.ended_ring {
+            ring.pop_front();
+        }
+    }
+
+    /// Inserts a placeholder ended entry only when `(id, created_at)` is not already in the ring,
+    /// so a brain `finish(None)` placeholder never overwrites an authoritative holder reap that
+    /// already arrived via `route_hold_told`.
+    pub fn record_ended_if_absent(&self, id: String, created_at: u64, info: EndedInfo) {
+        if self.cfg.ended_ring == 0 || created_at == 0 {
+            return;
+        }
+        let mut ring = self.ended.lock().unwrap();
+        if ring.iter().any(|e| e.id == id && e.created_at == created_at) {
+            return;
+        }
         ring.push_back(EndedEntry { id, created_at, info });
         while ring.len() > self.cfg.ended_ring {
             ring.pop_front();
@@ -326,8 +344,13 @@ impl TermRef {
     /// its `list` entry.
     #[cfg(test)]
     pub fn for_test(id: &str, handle: u32) -> Arc<Self> {
-        let (tx, _) = mpsc::channel();
-        Arc::new(TermRef {
+        Self::for_test_with_rx(id, handle).0
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_rx(id: &str, handle: u32) -> (Arc<Self>, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let tref = Arc::new(TermRef {
             id: id.into(),
             handle,
             login: false,
@@ -350,7 +373,8 @@ impl TermRef {
                 owner: None,
             }),
             stats: TermStats::default(),
-        })
+        });
+        (tref, rx)
     }
 
     /// Posts a command to the owner thread. Fails when the terminal is gone.
@@ -4134,7 +4158,14 @@ impl Owner {
         let exit_status = (code.is_some() || signal.is_some()).then(|| ExitStatus { code, signal: signal.clone() });
         // Record in the close ring BEFORE removing from the registry and BEFORE refusing queued
         // commands so there is zero race window where `subscribe` misses `WireError.ended`.
-        self.reg.record_ended(self.tref.id.clone(), self.created_at, EndedInfo { at_ms, exit: exit_status });
+        // When `exit` is `None` (kill-grace backstop or panic), insert only if absent so we never
+        // overwrite an authoritative holder reap already recorded by `route_hold_told`.
+        let ended_info = EndedInfo { at_ms, exit: exit_status };
+        if exit.is_some() {
+            self.reg.record_ended(self.tref.id.clone(), self.created_at, ended_info);
+        } else {
+            self.reg.record_ended_if_absent(self.tref.id.clone(), self.created_at, ended_info);
+        }
         let mut how = match (code, &signal) {
             (Some(c), _) => format!("code {c}"),
             (None, Some(s)) => format!("signal {s}"),

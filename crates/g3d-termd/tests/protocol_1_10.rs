@@ -1308,26 +1308,16 @@ fn initial_state_is_keep_and_does_not_trip_lossy_on_large_history_repaint() {
 
     // Wait event-driven via StatusFollow until `c`'s flood sub lags (writer parked on full sockbuf).
     wait_status(&mut sf, |st| {
-        st.terminals.iter().any(|t| {
-            t.id == "flood" && t.subscribers.iter().any(|s| s.client == "viewer" && (s.lagging || s.queued > 0))
-        })
+        st.terminals.iter().any(|t| t.id == "flood" && t.subscribers.iter().any(|s| s.client == "viewer" && s.lagging))
     });
 
-    // Pipeline on `c` while `run_writer` is parked:
-    // (a) M1: subscribe to `hist` with `state_events: true` and `history_rows: 300`.
+    // Pipeline `Subscribe("hist")` while `run_writer` is parked, then wait on StatusFollow for
+    // `hist` to appear in `c`'s subscribers (confirming `hist`'s owner thread already queued both
+    // the initial `EVENT state` and the large `REPAINT` while `c`'s writer remained parked).
     let mut hist_sub = sub_1_10("hist", Mode::Raw, Role::Attach, None);
     hist_sub.flow = Some(Flow::Lossy);
     hist_sub.history_rows = Some(300);
     let req_hist = c.send_request(Op::Subscribe(hist_sub)).unwrap();
-
-    // Wait until `hist` is subscribed on `c` before sending `suspend { all: true }` so `hist`'s
-    // REPAINT is already queued (and NOT dropped by our L1 test's suspend!).
-    // Actually: test L1 on a separate connection `c_l1`? Even simpler: keep `hist` on `c` and
-    // test `sub_imm` + `suspend { all: true }` AFTER we finish `hist` — or just unsubscribe `hist`
-    // after reading it, wait no: keep `flood` paused/killed after draining `c`!
-    // Even cleaner: check `hist` first while `c`'s writer is parked, wait on StatusFollow for
-    // `hist` to appear in `c`'s subscribers (meaning `Subscribe("hist")` finished on `hist`'s owner
-    // thread while `c`'s writer was parked!).
     let st_after_hist = wait_status(&mut sf, |st| {
         st.terminals.iter().any(|t| t.id == "hist" && t.subscribers.iter().any(|s| s.client == "viewer"))
     });
@@ -1411,9 +1401,9 @@ fn initial_state_is_keep_and_does_not_trip_lossy_on_large_history_repaint() {
     let _ = drain_events_for(&mut c2, sf2.handle);
     gate2.write_all(b"go\n").unwrap();
     wait_status(&mut sf, |st| {
-        st.terminals.iter().any(|t| {
-            t.id == "flood2" && t.subscribers.iter().any(|s| s.client == "viewer-l1" && (s.lagging || s.queued > 0))
-        })
+        st.terminals
+            .iter()
+            .any(|t| t.id == "flood2" && t.subscribers.iter().any(|s| s.client == "viewer-l1" && s.lagging))
     });
 
     let req_imm = c2.send_request(Op::Subscribe(sub_1_10("sub_imm", Mode::Raw, Role::Attach, None))).unwrap();

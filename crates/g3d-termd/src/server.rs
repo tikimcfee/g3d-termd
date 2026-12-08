@@ -1593,17 +1593,13 @@ async fn upgrade_failed(srv: &Arc<Server>, asker: &Arc<ConnOut>, why: String) {
 }
 
 /// Routes one holder message (`exited` / `snapshot_kept` / `snapshot_lost`) to its owner thread.
-/// When an `exited` arrives after the owner thread has already left the registry (e.g. a
-/// `finish(None)` kill-grace backstop or panic), the holder's report is authoritative and
-/// overwrites any brain placeholder entry for `(id, created_at)` in the close ring.
+/// On hold 2.4+ (`id` and `created_at > 0` present), the holder's reap is always recorded in the
+/// close ring (overwriting any brain `finish(None)` placeholder) in addition to notifying the live
+/// owner thread, so the authoritative holder entry wins in every interleaving — including if
+/// `t.send` lands after `Owner::finish`'s final `try_recv` drain and before `rx` is dropped.
 fn route_hold_told(reg: &Registry, h: u32, told: Told) {
     match told {
         Told::Exited { exit, id, created_at } => {
-            if let Some(t) = reg.by_handle(h)
-                && t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Exited(exit), done: None }).is_ok()
-            {
-                return;
-            }
             if let (Some(id), Some(created_at)) = (id, created_at)
                 && created_at > 0
             {
@@ -1611,6 +1607,9 @@ fn route_hold_told(reg: &Registry, h: u32, told: Told) {
                 let exit_status = (exit.code.is_some() || exit.signal.is_some())
                     .then(|| ExitStatus { code: exit.code, signal: exit.signal.map(crate::spawn::signal_name) });
                 reg.record_ended(id, created_at, EndedInfo { at_ms, exit: exit_status });
+            }
+            if let Some(t) = reg.by_handle(h) {
+                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Exited(exit), done: None });
             }
         }
         Told::Saved { seq, kept } => {
@@ -1746,9 +1745,10 @@ mod tests {
         assert_eq!(reader.await.unwrap(), payload);
     }
 
-    /// (L5 + L7) A late authoritative holder `exited` overwrites a brain `finish(None)`
-    /// placeholder entry for `(id, created_at)` whether the handle already left `Registry` or its
-    /// owner channel closed; and `Registry::new` clamps `ended_ring` to `ENDED_RING_MAX`.
+    /// (L5 + L7 + N2) The authoritative holder `exited` entry wins over a brain `finish(None)`
+    /// placeholder in BOTH orders — even when the handle is still in `Registry` with an open `rx`
+    /// that already finished its `try_recv` drain — and `Registry::new` clamps `ended_ring` to
+    /// `ENDED_RING_MAX`.
     #[test]
     fn late_holder_exited_overwrites_brain_placeholder_and_clamps_ended_ring() {
         use super::{EndedInfo, ExitStatus, Registry, TermRef, Told, route_hold_told};
@@ -1757,8 +1757,8 @@ mod tests {
         let reg = Registry::for_test(g3d_hold::ENDED_RING_MAX + 12_345);
         assert_eq!(reg.cfg.ended_ring, g3d_hold::ENDED_RING_MAX);
 
-        // Case 1: Owner already left `Registry` after `finish(None)` recorded `exit: None`.
-        reg.record_ended("t1".into(), 100, EndedInfo { at_ms: 500, exit: None });
+        // Order A1: `finish(None)` recorded placeholder and left `Registry`, then holder `exited` arrives.
+        reg.record_ended_if_absent("t1".into(), 100, EndedInfo { at_ms: 500, exit: None });
         assert_eq!(reg.lookup_ended("t1", Some(100)), Some(EndedInfo { at_ms: 500, exit: None }));
         route_hold_told(
             &reg,
@@ -1774,10 +1774,12 @@ mod tests {
             Some(EndedInfo { at_ms: 750, exit: Some(ExitStatus { code: Some(9), signal: None }) })
         );
 
-        // Case 2: Handle is still in `Registry` momentarily, but its owner receiver already dropped.
-        let tref = TermRef::for_test("t2", 2);
-        reg.insert_for_test(tref);
-        reg.record_ended("t2".into(), 200, EndedInfo { at_ms: 600, exit: None });
+        // Order A2 (N2 race): `finish(None)` recorded placeholder, handle is still in `Registry`
+        // and `rx` is still open (after final `try_recv`, before drop), so `t.send` succeeds —
+        // `route_hold_told` must STILL overwrite the placeholder immediately.
+        let (tref2, _rx2_unpolled) = TermRef::for_test_with_rx("t2", 2);
+        reg.insert_for_test(tref2);
+        reg.record_ended_if_absent("t2".into(), 200, EndedInfo { at_ms: 600, exit: None });
         route_hold_told(
             &reg,
             2,
@@ -1790,6 +1792,25 @@ mod tests {
         assert_eq!(
             reg.lookup_ended("t2", Some(200)),
             Some(EndedInfo { at_ms: 850, exit: Some(ExitStatus { code: None, signal: Some("KILL".into()) }) })
+        );
+
+        // Order B: holder `exited` arrives via `route_hold_told` FIRST, then `finish(None)` runs
+        // `record_ended_if_absent` — the placeholder must NOT overwrite the authoritative entry.
+        let (tref3, _rx3) = TermRef::for_test_with_rx("t3", 3);
+        reg.insert_for_test(tref3);
+        route_hold_told(
+            &reg,
+            3,
+            Told::Exited {
+                exit: hold::Exit { code: Some(42), signal: None, at_ms: Some(900) },
+                id: Some("t3".into()),
+                created_at: Some(300),
+            },
+        );
+        reg.record_ended_if_absent("t3".into(), 300, EndedInfo { at_ms: 999, exit: None });
+        assert_eq!(
+            reg.lookup_ended("t3", Some(300)),
+            Some(EndedInfo { at_ms: 900, exit: Some(ExitStatus { code: Some(42), signal: None }) })
         );
     }
 }

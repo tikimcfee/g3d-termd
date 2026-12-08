@@ -323,7 +323,8 @@ mod tests {
             Event::Modes(Modes { alt: true, mouse: true, ..Default::default() }),
             Event::Bell,
             Event::Pwd { pwd: "/".into() },
-            Event::Role { role: Role::Attach },
+            Event::Role { role: Role::Attach, reason: None },
+            Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
             Event::Owner { owner: Some(OwnerInfo { conn: 12, client: "example-client/1.0".into(), transient: true }) },
             Event::Owner { owner: None },
             Event::Writer { writer: Some(WriterInfo { conn: 12, client: "example-client/1.0".into() }) },
@@ -499,9 +500,9 @@ mod tests {
         let old_err: WireError = serde_json::from_str(r#"{"code":"not_owner","message":"m"}"#).unwrap();
         assert_eq!(old_err.owner, None);
 
-        // EVENT owner and EVENT writer examples (including explicit `null`).
+        // EVENT owner, EVENT writer, and EVENT role with reason examples (including explicit `null`).
         let ev_lines: Vec<&str> = block(r#"{"ev": "owner", "owner": {"conn""#).lines().collect();
-        assert_eq!(ev_lines.len(), 4, "{ev_lines:?}");
+        assert_eq!(ev_lines.len(), 5, "{ev_lines:?}");
         for l in &ev_lines {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             let ev: Event = serde_json::from_value(v.clone()).unwrap();
@@ -509,6 +510,14 @@ mod tests {
         }
         assert_eq!(serde_json::to_string(&Event::Owner { owner: None }).unwrap(), r#"{"ev":"owner","owner":null}"#);
         assert_eq!(serde_json::to_string(&Event::Writer { writer: None }).unwrap(), r#"{"ev":"writer","writer":null}"#);
+        assert_eq!(
+            serde_json::to_string(&Event::Role { role: Role::Attach, reason: None }).unwrap(),
+            r#"{"ev":"role","role":"attach"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Event::Role { role: Role::Attach, reason: Some("upgrade".into()) }).unwrap(),
+            r#"{"ev":"role","role":"attach","reason":"upgrade"}"#
+        );
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

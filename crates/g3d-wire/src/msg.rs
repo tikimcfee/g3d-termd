@@ -1435,6 +1435,10 @@ pub enum Event {
     },
     Role {
         role: Role,
+        /// (1.9) Why the role changed when not a plain takeover by another client (e.g.
+        /// `"upgrade"` when a transient lease ends at an upgrade cut).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// (1.9, feature `owner_meta`) Current owner of the terminal (`null` when vacant).
     Owner {

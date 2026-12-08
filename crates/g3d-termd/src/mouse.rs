@@ -192,6 +192,140 @@ fn alternate_scroll(term: &Terminal<'_, '_>, up: bool) -> Vec<u8> {
     if app { vec![0x1b, b'O', dir] } else { vec![0x1b, b'[', dir] }
 }
 
+const fn is_mouse_tracking_mode(mode: u32) -> bool {
+    matches!(mode, 9 | 1000 | 1002 | 1003)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetScanState {
+    Ground,
+    Esc,
+    EscInter,
+    CsiEntry,
+    CsiPriv { cur: u32, saw_digit: bool, matched: bool },
+    CsiIgnore,
+}
+
+/// Streaming zero-allocation scanner over raw PTY output that detects any mouse-tracking reset
+/// edge: `DECRST` (`CSI ? Ps l` / 8-bit `0x9B ? Ps l`) for modes `9`, `1000`, `1002`, or `1003`
+/// (alone or inside a `;`-separated parameter list), and full terminal reset (`RIS`, `ESC c`).
+///
+/// `libghostty-vt` has `on_reset` for `RIS` but no callback for `DECRST`, so polling the mode
+/// snapshot after a read would miss `ESC[?1002l ESC[?1002h` arriving in one chunk. This scanner
+/// catches the reset edge in constant state even when a sequence is split across reads.
+#[derive(Clone, Copy, Debug)]
+pub struct MouseResetScanner {
+    st: ResetScanState,
+    utf8_rem: u8,
+}
+
+impl Default for MouseResetScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MouseResetScanner {
+    pub fn new() -> Self {
+        Self { st: ResetScanState::Ground, utf8_rem: 0 }
+    }
+
+    /// Scans `bytes` and returns `true` if any mouse-tracking reset sequence completed in this
+    /// chunk. Always advances through the full slice so carry state stays accurate.
+    pub fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut hit = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.st == ResetScanState::Ground && self.utf8_rem == 0 {
+                // Fast path: skip ordinary 7-bit ASCII bytes without ESC.
+                let rest = &bytes[i..];
+                match rest.iter().position(|&b| b == 0x1b || b >= 0x80) {
+                    None => return hit,
+                    Some(p) => i += p,
+                }
+            }
+            let b = bytes[i];
+            i += 1;
+            match self.st {
+                ResetScanState::Ground => {
+                    if self.utf8_rem > 0 {
+                        if (b & 0xc0) == 0x80 {
+                            self.utf8_rem -= 1;
+                            continue;
+                        }
+                        self.utf8_rem = 0;
+                    }
+                    match b {
+                        0x1b => self.st = ResetScanState::Esc,
+                        0x9b => self.st = ResetScanState::CsiEntry,
+                        0xc2..=0xdf => self.utf8_rem = 1,
+                        0xe0..=0xef => self.utf8_rem = 2,
+                        0xf0..=0xf4 => self.utf8_rem = 3,
+                        _ => {}
+                    }
+                }
+                ResetScanState::Esc => match b {
+                    b'[' => self.st = ResetScanState::CsiEntry,
+                    b'c' => {
+                        hit = true;
+                        self.st = ResetScanState::Ground;
+                    }
+                    0x20..=0x2f => self.st = ResetScanState::EscInter,
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
+                    0x1b => {}
+                    0x9b => self.st = ResetScanState::CsiEntry,
+                    _ => self.st = ResetScanState::Ground,
+                },
+                ResetScanState::EscInter => match b {
+                    0x20..=0x2f | 0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
+                    0x1b => self.st = ResetScanState::Esc,
+                    0x9b => self.st = ResetScanState::CsiEntry,
+                    _ => self.st = ResetScanState::Ground,
+                },
+                ResetScanState::CsiEntry => match b {
+                    b'?' => self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, matched: false },
+                    0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
+                    0x1b => self.st = ResetScanState::Esc,
+                    0x9b => {}
+                    _ => self.st = ResetScanState::CsiIgnore,
+                },
+                ResetScanState::CsiPriv { mut cur, mut saw_digit, mut matched } => match b {
+                    b'0'..=b'9' => {
+                        cur = cur.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+                        saw_digit = true;
+                        self.st = ResetScanState::CsiPriv { cur, saw_digit, matched };
+                    }
+                    b';' => {
+                        if saw_digit && is_mouse_tracking_mode(cur) {
+                            matched = true;
+                        }
+                        self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, matched };
+                    }
+                    b'l' => {
+                        if matched || (saw_digit && is_mouse_tracking_mode(cur)) {
+                            hit = true;
+                        }
+                        self.st = ResetScanState::Ground;
+                    }
+                    0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f => {}
+                    0x1b => self.st = ResetScanState::Esc,
+                    0x9b => self.st = ResetScanState::CsiEntry,
+                    _ => self.st = ResetScanState::CsiIgnore,
+                },
+                ResetScanState::CsiIgnore => match b {
+                    0x40..=0x7e | 0x18 | 0x1a => self.st = ResetScanState::Ground,
+                    0x1b => self.st = ResetScanState::Esc,
+                    0x9b => self.st = ResetScanState::CsiEntry,
+                    _ => {}
+                },
+            }
+        }
+        hit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +577,56 @@ mod tests {
         assert_eq!(synth(b"\x1b[?1002h\x1b[?1006h", G, Button::Nine, 4.0, 5.0), b"\x1b[<129;5;6m");
         assert_eq!(synth(b"\x1b[?1002h\x1b[?1015h", G, Button::Left, 4.0, 5.0), b"\x1b[35;5;6M");
         assert_eq!(synth(b"\x1b[?1003h\x1b[?1016h", G, Button::Left, 3.5, 5.25), b"\x1b[<0;28;84m");
+    }
+
+    #[test]
+    fn mouse_reset_scanner_catches_decrst_param_lists_splits_and_ignores_non_resets() {
+        let scan = |bytes: &[u8]| MouseResetScanner::new().feed(bytes);
+        // Single DECRST for each mouse tracking mode, alone and off+on in one chunk.
+        for seq in [
+            &b"\x1b[?9l"[..],
+            b"\x1b[?1000l",
+            b"\x1b[?1002l",
+            b"\x1b[?1003l",
+            b"\x1b[?01002l",
+            b"\x1b[?1002l\x1b[?1002h",
+            b"\x1b[?1006;1002l",
+            b"\x1b[?1002;1006l",
+            b"\x1b[?;1003;l",
+            b"\x9b?1002l",
+            b"\x1bc",
+            b"\x1b[?1002\rl",
+        ] {
+            assert!(scan(seq), "expected reset for {seq:?}");
+            // Must also match when split at every single byte boundary.
+            for split in 1..seq.len() {
+                let mut sc = MouseResetScanner::new();
+                let a = sc.feed(&seq[..split]);
+                let b = sc.feed(&seq[split..]);
+                assert!(a || b, "split at {split} missed {seq:?}");
+            }
+            // And when fed one byte at a time.
+            let mut sc = MouseResetScanner::new();
+            assert!(seq.iter().any(|&b| sc.feed(&[b])), "byte-by-byte missed {seq:?}");
+        }
+
+        // Non-resets must NOT trigger.
+        for seq in [
+            &b"hello world"[..],
+            b"\x1b[?1002h",
+            b"\x1b[?1006l",
+            b"\x1b[?25l\x1b[?2026l",
+            b"\x1b[1002l",
+            b"\x1b[?1002$l",
+            b"\x1b[?1002:1l",
+            b"\x1b[?1002\x18l",
+            b"\x1b(?1002l",
+            b"\x1b([?1002l",
+            // UTF-8 U+259B (`▛` = E2 96 9B) contains byte 0x9B as a continuation byte, not CSI.
+            "\u{259b}?1002l".as_bytes(),
+        ] {
+            assert!(!scan(seq), "unexpected false positive for {seq:?}");
+        }
     }
 
     /// A table cell as bytes: `ESC`/`CSI` spelled out, `·` a space, `—` nothing.

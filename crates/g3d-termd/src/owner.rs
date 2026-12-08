@@ -664,6 +664,7 @@ struct Fx {
     title: Cell<bool>,
     bells: Cell<u32>,
     pwd: Cell<bool>,
+    reset: Cell<bool>,
     /// cols, rows, cell width px, cell height px.
     size: Cell<(u16, u16, u32, u32)>,
 }
@@ -709,6 +710,15 @@ struct MouseGrab {
     conn: ConnId,
     held_buttons: Vec<libghostty_vt::mouse::Button>,
     last_pos: (f64, f64),
+}
+
+/// (1.9, feature `mouse_grab`) Buttons termd already released on `conn`'s behalf at an upgrade
+/// cut. If the upgrade fails (`TermOp::Resume`), `conn`'s later held-button `move` and matching
+/// `release` requests are dropped (`written: 0`) until `conn`'s next press (or until those
+/// buttons are released, `conn` leaves, or mouse tracking resets).
+struct CutReleased {
+    conn: ConnId,
+    buttons: Vec<libghostty_vt::mouse::Button>,
 }
 
 /// (1.9) Active timerless transient ownership lease on this terminal.
@@ -789,6 +799,12 @@ struct Owner {
     last_writer: Option<WriterInfo>,
     /// (1.9, feature `mouse_grab`) Active pointer grab while mouse tracking is enabled.
     mouse_grab: Option<MouseGrab>,
+    /// (1.9, feature `mouse_grab`) Connections whose held buttons were synthesized-released at a
+    /// cut, remembered across a failed upgrade (`TermOp::Resume`).
+    cut_released: Vec<CutReleased>,
+    /// (1.9, feature `mouse_grab`) Output scanner catching DECRST of mouse tracking modes even
+    /// when disabled and re-enabled within one PTY read.
+    mouse_reset: mouse::MouseResetScanner,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -900,6 +916,8 @@ fn configure(
     term.on_bell(move |_| f.bells.set(f.bells.get() + 1)).map_err(|x| e("callback", &x))?;
     let f = fx.clone();
     term.on_pwd_changed(move |_| f.pwd.set(true)).map_err(|x| e("callback", &x))?;
+    let f = fx.clone();
+    term.on_reset(move |_| f.reset.set(true)).map_err(|x| e("callback", &x))?;
     let f = fx.clone();
     term.on_size(move |_| {
         let (c, r, w, h) = f.size.get();
@@ -1138,6 +1156,8 @@ impl Owner {
             last_lease: None,
             last_writer: None,
             mouse_grab: None,
+            cut_released: Vec::new(),
+            mouse_reset: mouse::MouseResetScanner::new(),
         };
         o.modes = o.current_modes();
         {
@@ -1462,6 +1482,10 @@ impl Owner {
 
     fn process(&mut self, chunk: Arc<[u8]>) {
         self.term.vt_write(&chunk);
+        if self.mouse_reset.feed(&chunk) {
+            self.mouse_grab = None;
+            self.cut_released.clear();
+        }
         let start = self.seq;
         self.seq += chunk.len() as u64;
         self.last_output = Instant::now();
@@ -1549,10 +1573,15 @@ impl Owner {
             self.tref.stats.slow.lock().unwrap().pwd.clone_from(&self.pwd);
             self.event_all(false, &Event::Pwd { pwd: self.pwd.clone() });
         }
+        if self.fx.reset.take() {
+            self.mouse_grab = None;
+            self.cut_released.clear();
+        }
         let m = self.current_modes();
         if m != self.modes {
             if !m.mouse {
                 self.mouse_grab = None;
+                self.cut_released.clear();
             }
             self.modes = m;
             self.event_all(false, &Event::Modes(m));
@@ -1774,7 +1803,7 @@ impl Owner {
     /// Makes subscription `i` the owner, with the flow it asked for at subscribe, else
     /// `block`. Any other owner is demoted first.
     fn make_owner(&mut self, i: usize) {
-        self.demote_owners(Some(i));
+        self.demote_owners(Some(i), None);
         let s = &mut self.subs[i];
         s.role = Role::Own;
         s.flow = s.want_flow.unwrap_or(Flow::Block);
@@ -1791,7 +1820,7 @@ impl Owner {
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
-        self.event_to(j, true, &Event::Role { role: Role::Own });
+        self.event_to(j, true, &Event::Role { role: Role::Own, reason: None });
     }
 
     /// Timerless immediate restore when a transient lessee leaves via `unsubscribe` or EOF.
@@ -1813,6 +1842,7 @@ impl Owner {
             self.reinstate_owner(j);
             self.subs[j].conn
         });
+        self.update_counts();
         let owner = self.current_owner();
         self.event_all(false, &Event::Owner { owner });
         if let Some(r) = resized {
@@ -1847,29 +1877,29 @@ impl Owner {
                 None
             }
         };
-        self.demote_owners(None);
+        self.demote_owners(None, Some("upgrade"));
         if let Some(j) = prior_idx {
             self.reinstate_owner(j);
         }
+        self.update_counts();
         let owner = self.current_owner();
         self.event_all(false, &Event::Owner { owner });
         if let Some(r) = resized {
             self.announce_size(r);
         }
-        self.update_counts();
     }
 
     /// Demotes the owner (unless it is `except`) to an `attach` subscriber, which is lossy:
     /// a wedged owner stops holding the PTY back the moment someone takes the terminal.
-    /// It hears so in a `role` event.
-    fn demote_owners(&mut self, except: Option<usize>) {
+    /// It hears so in a `role` event (carrying `reason` when set, e.g. `"upgrade"` at cut).
+    fn demote_owners(&mut self, except: Option<usize>, reason: Option<&str>) {
         for j in 0..self.subs.len() {
             if Some(j) != except && self.subs[j].role == Role::Own {
                 let s = &mut self.subs[j];
                 s.role = Role::Attach;
                 s.flow = Flow::Lossy;
                 s.shared.paused.store(false, SeqCst);
-                self.event_to(j, true, &Event::Role { role: Role::Attach });
+                self.event_to(j, true, &Event::Role { role: Role::Attach, reason: reason.map(str::to_owned) });
             }
         }
     }
@@ -2057,14 +2087,17 @@ impl Owner {
                             self.last_lease = None;
                             (random_lease_token(), old_size, cur_owner.map(|oi| self.subs[oi].conn))
                         };
-                        self.demote_owners(None);
+                        self.demote_owners(None, None);
                         self.lease = Some(ActiveLease { token, owner: conn, pre_lease_size, prior_owner, generation });
                     } else {
                         self.lease = None;
                         self.last_lease = None;
-                        self.demote_owners(None);
+                        self.demote_owners(None, None);
                     }
                     let new_owner = OwnerInfo { conn, client: client.clone(), transient };
+                    // Publish `TermInfo.owner` before queuing `EVENT owner` so a subscriber that
+                    // calls `list` upon receiving the event sees the new owner.
+                    self.tref.info.lock().unwrap().owner = Some(new_owner.clone());
                     self.event_all(false, &Event::Owner { owner: Some(new_owner) });
                 }
                 if let Some(r) = resized {
@@ -2126,10 +2159,12 @@ impl Owner {
                     self.clear_last_writer_of(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
-                    } else if was_owner {
-                        self.event_all(false, &Event::Owner { owner: None });
+                    } else {
+                        self.update_counts();
+                        if was_owner {
+                            self.event_all(false, &Event::Owner { owner: None });
+                        }
                     }
-                    self.update_counts();
                     reply_ok(out, req, &Empty {});
                     true
                 }
@@ -2148,10 +2183,12 @@ impl Owner {
                     self.clear_last_writer_of(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
-                    } else if was_owner {
-                        self.event_all(false, &Event::Owner { owner: None });
+                    } else {
+                        self.update_counts();
+                        if was_owner {
+                            self.event_all(false, &Event::Owner { owner: None });
+                        }
                     }
-                    self.update_counts();
                 }
                 true
             }
@@ -2822,6 +2859,28 @@ impl Owner {
         let is_wheel = spec.button.is_some_and(mouse::is_wheel_button);
         let non_wheel_press = spec.action == Action::Press && spec.button.is_some() && !is_wheel;
 
+        // If termd already released `conn`'s held buttons at a failed upgrade's cut, drop `conn`'s
+        // stale held-button `move` and matching `release` requests until `conn`'s next press (or
+        // until those buttons have been released).
+        if let Some(pos) = self.cut_released.iter().position(|cr| cr.conn == conn) {
+            match spec.action {
+                Action::Motion if spec.button.is_some() => {
+                    reply_ok(out, req, &WrittenReply { written: 0 });
+                    return true;
+                }
+                Action::Release if spec.button.is_some_and(|b| self.cut_released[pos].buttons.contains(&b)) => {
+                    let btn = spec.button.expect("checked");
+                    self.cut_released[pos].buttons.retain(|&b| b != btn);
+                    if self.cut_released[pos].buttons.is_empty() {
+                        self.cut_released.remove(pos);
+                    }
+                    reply_ok(out, req, &WrittenReply { written: 0 });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // While another connection holds a grab, drop this connection's Move/Release (`written: 0`)
         // so two pointers never interleave inside one drag; wheel passes through; a non-wheel
         // press takes over below (synthesizing the old connection's release first).
@@ -2890,12 +2949,20 @@ impl Owner {
             self.mouse_grab = None;
         }
 
-        if !self.written(out, req, i, &bytes) {
+        // Accept a real release for a button currently held in `mouse_grab` even past `input_max`:
+        // overshoot is strictly bounded to one release per held button (a few bytes) because the
+        // button is removed from `held_buttons` immediately below.
+        let held_grab_release = spec.action == Action::Release
+            && spec.button.is_some_and(|btn| {
+                self.mouse_grab.as_ref().is_some_and(|g| g.conn == conn && g.held_buttons.contains(&btn))
+            });
+        if !self.written_with_limit(out, req, i, &bytes, held_grab_release) {
             return false;
         }
 
         // Update grab state and `last_writer` only after the write succeeded.
         if non_wheel_press && tracking && !bytes.is_empty() {
+            self.cut_released.retain(|cr| cr.conn != conn);
             let btn = spec.button.expect("checked");
             match &mut self.mouse_grab {
                 Some(g) if g.conn == conn => {
@@ -2930,9 +2997,8 @@ impl Owner {
         true
     }
 
-    /// Encodes synthesized releases for every button in the active `mouse_grab` at its `last_pos`.
-    fn encode_active_grab_releases(&mut self, geom: mouse::Geometry, sub_idx: Option<usize>) -> Vec<u8> {
-        let Some(grab) = &self.mouse_grab else { return Vec::new() };
+    /// Encodes synthesized releases for every button in `grab` at its `last_pos`.
+    fn encode_grab_releases(&mut self, grab: &MouseGrab, geom: mouse::Geometry, sub_idx: Option<usize>) -> Vec<u8> {
         if !self.term.is_mouse_tracking().unwrap_or(false) {
             return Vec::new();
         }
@@ -2955,9 +3021,18 @@ impl Owner {
         out
     }
 
+    /// Encodes synthesized releases for every button in the active `mouse_grab` at its `last_pos`.
+    fn encode_active_grab_releases(&mut self, geom: mouse::Geometry, sub_idx: Option<usize>) -> Vec<u8> {
+        let Some(grab) = self.mouse_grab.take() else { return Vec::new() };
+        let out = self.encode_grab_releases(&grab, geom, sub_idx);
+        self.mouse_grab = Some(grab);
+        out
+    }
+
     /// Ends `conn`'s active `mouse_grab` when its subscription leaves (`unsubscribe` or `Detach`),
     /// synthesizing button release(s) at `last_pos` (unless an upgrade cut already happened).
     fn release_mouse_grab_for(&mut self, conn: ConnId, sub_idx: usize) {
+        self.cut_released.retain(|cr| cr.conn != conn);
         if !self.mouse_grab.as_ref().is_some_and(|g| g.conn == conn) {
             return;
         }
@@ -2973,23 +3048,34 @@ impl Owner {
 
     /// Ends any active `mouse_grab` at an upgrade cut so the handoff blob carries clean releases
     /// and the program isn't left with a phantom held button after connections close on commit.
+    /// Remembers the released buttons so if the upgrade fails (`TermOp::Resume`), the former
+    /// grabber's stale held-button moves and releases are dropped until its next press.
     fn release_mouse_grab_on_cut(&mut self) {
-        let Some(conn) = self.mouse_grab.as_ref().map(|g| g.conn) else { return };
+        let Some(grab) = self.mouse_grab.take() else { return };
+        let conn = grab.conn;
         let sub_idx = self.sub_index(conn);
         let (cols, rows, cell_w, cell_h) = self.fx.size.get();
-        let synth = self.encode_active_grab_releases(mouse::Geometry { cols, rows, cell_w, cell_h }, sub_idx);
-        self.mouse_grab = None;
+        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        let synth = self.encode_grab_releases(&grab, mouse::Geometry { cols, rows, cell_w, cell_h }, sub_idx);
         self.push_grab_bytes(conn, &synth);
+        if tracking && !grab.held_buttons.is_empty() {
+            if let Some(cr) = self.cut_released.iter_mut().find(|cr| cr.conn == conn) {
+                for b in grab.held_buttons {
+                    if !cr.buttons.contains(&b) {
+                        cr.buttons.push(b);
+                    }
+                }
+            } else {
+                self.cut_released.push(CutReleased { conn, buttons: grab.held_buttons });
+            }
+        }
     }
 
     /// Queues synthesized `mouse_grab` release bytes into the terminal input stream (behind an
-    /// open streaming paste if one is active) without touching `last_writer`.
+    /// open streaming paste if one is active) without touching `last_writer`. Accepted even past
+    /// `input_max`: overshoot is bounded to one release per held button (a few bytes).
     fn push_grab_bytes(&mut self, conn: ConnId, bytes: &[u8]) {
         if bytes.is_empty() {
-            return;
-        }
-        let held = self.pasting.as_ref().map_or(0, |p| p.held_bytes);
-        if self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
             return;
         }
         self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
@@ -3022,6 +3108,17 @@ impl Owner {
     /// Queues input for the program from subscription `i`, as typed: `INPUT`'s bytes, an encoded
     /// `key` or `mouse`, a framed `paste`. Typing snaps the writer's view back to live.
     fn write_input(&mut self, i: usize, bytes: &[u8]) -> Result<(), (&'static str, String)> {
+        self.write_input_inner(i, bytes, false)
+    }
+
+    /// Like [`write_input`], optionally bypassing `input_max` (used solely for button releases of
+    /// buttons currently held in `mouse_grab`, bounding overshoot to one release per held button).
+    fn write_input_inner(
+        &mut self,
+        i: usize,
+        bytes: &[u8],
+        allow_over_max: bool,
+    ) -> Result<(), (&'static str, String)> {
         if self.cut {
             // At most once: input the handoff didn't carry is dropped, and said so.
             return Err((
@@ -3034,7 +3131,7 @@ impl Owner {
         }
         let conn = self.subs[i].conn;
         let held = self.pasting.as_ref().map_or(0, |p| p.held_bytes);
-        if self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
+        if !allow_over_max && self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
             let msg = format!(
                 "{} has {} B of unread input; {} B refused",
                 self.tref.id,
@@ -3063,11 +3160,15 @@ impl Owner {
 
     /// Writes a `key`'s, `paste`'s or `mouse`'s bytes and answers with how many.
     fn written(&mut self, out: &ConnOut, req: u64, i: usize, bytes: &[u8]) -> bool {
+        self.written_with_limit(out, req, i, bytes, false)
+    }
+
+    fn written_with_limit(&mut self, out: &ConnOut, req: u64, i: usize, bytes: &[u8], allow_over_max: bool) -> bool {
         if bytes.is_empty() {
             reply_ok(out, req, &WrittenReply { written: 0 });
             return true;
         }
-        match self.write_input(i, bytes) {
+        match self.write_input_inner(i, bytes, allow_over_max) {
             Ok(()) => {
                 reply_ok(out, req, &WrittenReply { written: bytes.len() as u64 });
                 true

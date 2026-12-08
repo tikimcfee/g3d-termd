@@ -477,7 +477,7 @@ fn take_moves_ownership_and_demotes_the_old_owner() {
     let mut seen = Seen::default();
     read_until(&mut a, &mut seen, 5, |s| s.events.iter().any(|e| matches!(e, Event::Size { cols: 70, rows: 10, .. })));
     assert!(at(&seen.trace, "role") < at(&seen.trace, "size"), "old owner saw {:?}", seen.trace);
-    assert!(seen.events.contains(&Event::Role { role: Role::Attach }));
+    assert!(seen.events.contains(&Event::Role { role: Role::Attach, reason: None }));
     assert_eq!(
         a.request::<Empty>(Op::Resize(Resize { handle: sa.handle, cols: 10, rows: 10 })).unwrap_err().code(),
         Some(code::NOT_OWNER)
@@ -489,7 +489,8 @@ fn take_moves_ownership_and_demotes_the_old_owner() {
     let mut bseen = Seen::default();
     let is_new_size = |e: &Event| matches!(e, Event::Size { cols: 60, rows: 15, .. });
     read_until(&mut b, &mut bseen, 5, |s| s.events.iter().any(is_new_size));
-    let role = bseen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).expect("a role event");
+    let role =
+        bseen.events.iter().position(|e| *e == Event::Role { role: Role::Attach, reason: None }).expect("a role event");
     assert!(role < bseen.events.iter().position(is_new_size).unwrap(), "{:?}", bseen.events);
 }
 
@@ -2690,7 +2691,7 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach, reason: None }).unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. })).unwrap();
     assert!(r_pos < s_pos, "demoted owner hears role before size: {:?}", a_seen.events);
     let st = a.request::<StatusReply>(Op::Status).unwrap().status;
@@ -2735,7 +2736,7 @@ fn protocol_1_9_transient_lease_release_and_prior_owner_reinstatement() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 127, rows: 40, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own, reason: None }).unwrap();
     let s_pos = a_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 127, rows: 40, .. })).unwrap();
     assert!(r_pos < s_pos, "reinstated prior_owner hears role(own) before size: {:?}", a_seen.events);
 
@@ -2867,7 +2868,7 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
     read_until(&mut wall, &mut w_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
-    assert!(w_seen.events.contains(&Event::Role { role: Role::Attach }));
+    assert!(w_seen.events.contains(&Event::Role { role: Role::Attach, reason: None }));
     assert_eq!(term_size(&mut wall, "t"), (48, 28));
 
     // SIGKILL the lessee process: kernel closes its socket -> immediate EOF restore.
@@ -2878,7 +2879,7 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
     read_until(&mut wall, &mut w_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    let r_pos = w_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let r_pos = w_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own, reason: None }).unwrap();
     let s_pos = w_seen.events.iter().position(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. })).unwrap();
     assert!(r_pos < s_pos);
     assert_eq!(term_size(&mut wall, "t"), (120, 35));
@@ -2907,7 +2908,7 @@ fn protocol_1_9_transient_lease_sigkill_eof_restore_and_same_gen_recall() {
     read_until(&mut wall, &mut w_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    assert!(w_seen.events.contains(&Event::Role { role: Role::Own }));
+    assert!(w_seen.events.contains(&Event::Role { role: Role::Own, reason: None }));
 
     // Recall via direct `subscribe { role: own, if_vacant: true, transient: true, lease }` works too.
     let mut sub_recall = sub_1_9("t", Mode::None, Role::Own, None, Some((46, 26)));
@@ -2958,7 +2959,7 @@ fn protocol_1_9_last_lease_invalidation_matrix() {
         let _: Empty = p.request(Op::Unsubscribe(HandleOnly { handle: rep.handle })).unwrap();
         // Wait for wall to be reinstated so ordering is deterministic.
         let mut seen = Seen::default();
-        read_until(wall, &mut seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+        read_until(wall, &mut seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own, reason: None }));
         tok
     };
     let assert_recall_owned = |d: &Daemon, tok: &str| {
@@ -3123,7 +3124,7 @@ fn protocol_1_9_chained_transients_self_resize_and_durable_guard() {
 
     // B hears demotion (`role: attach`).
     let mut b_seen = Seen::default();
-    read_until(&mut b, &mut b_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Attach }));
+    read_until(&mut b, &mut b_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Attach, reason: None }));
 
     // C self-resizes via `resize` AND self re-takes transiently: keeps token, 120x36, and prior_owner A.
     let _: Empty = c.request(Op::Resize(Resize { handle: sc.handle, cols: 44, rows: 24 })).unwrap();
@@ -3142,7 +3143,7 @@ fn protocol_1_9_chained_transients_self_resize_and_durable_guard() {
     let mut a_seen = Seen::default();
     let rel: ReleaseReply = c.request(Op::Release(Release { handle: sc.handle, restore: None })).unwrap();
     assert_eq!(rel, ReleaseReply { role: Role::Attach, cols: 120, rows: 36 });
-    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own, reason: None }));
 
     // Edge case: A (original durable owner) takes transiently while B holds transient lease ->
     // A must NOT reinstate itself on its own `release`; ownership becomes vacant at 120x36.
@@ -3255,7 +3256,7 @@ fn protocol_1_9_restore_failure_too_large_on_release_and_detach() {
     // Drop B (`Detach`) while restore still fails: drops lease, reinstates A at current size
     // (48x20), records `restore_failed` in `status.errors`, and leaves no recallable `last_lease`.
     drop(b);
-    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own }));
+    read_until(&mut a, &mut a_seen, 5, |s| s.events.contains(&Event::Role { role: Role::Own, reason: None }));
     assert_eq!(term_size(&mut a, "t"), (48, 20));
 
     let st = a.request::<StatusReply>(Op::Status).unwrap().status;
@@ -3671,7 +3672,7 @@ fn sync_held_does_not_block_eof_restore_or_other_requests() {
     let sb: SubscribeReply = b.request(Op::Subscribe(b_req)).unwrap();
     assert_eq!((sb.cols, sb.rows, sb.transient), (48, 28, Some(true)));
     read_until(&mut a, &mut a_seen, 5, |s| {
-        s.events.iter().any(|e| matches!(e, Event::Role { role: Role::Attach }))
+        s.events.iter().any(|e| matches!(e, Event::Role { role: Role::Attach, reason: None }))
             && s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
 
@@ -3696,7 +3697,7 @@ fn sync_held_does_not_block_eof_restore_or_other_requests() {
     // Wall A must immediately regain ownership and 120x35 while W's paste is still open.
     read_until(&mut a, &mut a_seen, 5, |s| {
         let recent = &s.events[ev_before_eof..];
-        recent.iter().any(|e| matches!(e, Event::Role { role: Role::Own }))
+        recent.iter().any(|e| matches!(e, Event::Role { role: Role::Own, reason: None }))
             && recent.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
     let st = a.request::<StatusReply>(Op::Status).unwrap().status;
@@ -3803,7 +3804,10 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
     assert!(
         !a_backlog.iter().any(|f| {
             f.ty == ty::EVENT
-                && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Role { role: Role::Own }))
+                && matches!(
+                    serde_json::from_slice::<Event>(&f.payload),
+                    Ok(Event::Role { role: Role::Own, reason: None })
+                )
         }),
         "A must not receive Role::Own after re-subscribing as attach: {a_backlog:?}"
     );
@@ -4300,7 +4304,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach, reason: None }).unwrap();
     let o_pos = a_seen
         .events
         .iter()
@@ -4343,7 +4347,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own, reason: None }).unwrap();
     let o_pos = a_seen
         .events
         .iter()
@@ -4366,7 +4370,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own, reason: None }).unwrap();
     let o_pos = a_seen
         .events
         .iter()
@@ -4387,7 +4391,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 48, rows: 28, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach, reason: None }).unwrap();
     let o_pos = a_seen
         .events
         .iter()
@@ -4456,7 +4460,7 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut a, &mut a_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own }).unwrap();
+    let r_pos = a_seen.events.iter().position(|e| *e == Event::Role { role: Role::Own, reason: None }).unwrap();
     let o_pos = a_seen
         .events
         .iter()
@@ -4468,7 +4472,11 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
     read_until(&mut b3, &mut b3_seen, 5, |s| {
         s.events.iter().any(|e| matches!(e, Event::Size { cols: 120, rows: 35, .. }))
     });
-    let r_pos = b3_seen.events.iter().position(|e| *e == Event::Role { role: Role::Attach }).unwrap();
+    let r_pos = b3_seen
+        .events
+        .iter()
+        .position(|e| *e == Event::Role { role: Role::Attach, reason: Some("upgrade".into()) })
+        .unwrap();
     let o_pos = b3_seen
         .events
         .iter()
@@ -4488,11 +4496,17 @@ fn event_owner_on_subscribe_resync_and_every_transition_before_size() {
         }
     }
 
-    // Durable `unsubscribe` (A leaves) -> observer hears `Owner { owner: None }`.
+    // Durable `unsubscribe` (A leaves) -> observer hears `Owner { owner: None }`, and `list`
+    // immediately reflects `owner: None` because `TermInfo.owner` is published before `EVENT owner`.
     let _ = obs.take_backlog();
     obs_seen.events.clear();
     let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa.handle })).unwrap();
     read_until(&mut obs, &mut obs_seen, 5, |s| s.events.contains(&Event::Owner { owner: None }));
+    assert_eq!(
+        obs.request::<ListReply>(Op::List).unwrap().terminals[0].owner,
+        None,
+        "TermInfo.owner must be None once EVENT owner arrived"
+    );
 
     // 7. Lag resync delivers current `Owner` and `Writer` in `send_state` after `Lagged` + `REPAINT`.
     let mut flood_ctl = Client::connect(&d.socket, "flood-owner").unwrap();
@@ -5033,9 +5047,10 @@ fn mouse_grab_per_conn_last_cell_takeover_eof_sigkill_and_tracking_off() {
         s.events[ev_after_off..].iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
     });
 
-    // Drop `holder`, then have a fresh client type sentinel `CLEAN`: no release bytes may precede it!
+    // Unsubscribe `holder` (reply-ordered on the owner thread so any stale release would strictly
+    // precede `CLEAN`), then have a fresh client type sentinel `CLEAN`: no release bytes may precede it!
     let before_drop = tog_seen.output.len();
-    drop(holder);
+    let _: Empty = holder.request(Op::Unsubscribe(HandleOnly { handle: sh.handle })).unwrap();
     let mut checker = Client::connect(&d.socket, "tog-check").unwrap();
     let sc: SubscribeReply = checker.request(sub_req("tog", Mode::None, Role::Attach, None, None)).unwrap();
     checker.input(sc.handle, b"CLEAN").unwrap();
@@ -5068,4 +5083,282 @@ fn mouse_grab_per_conn_last_cell_takeover_eof_sigkill_and_tracking_off() {
         let want = hex(want_bytes);
         read_until(&mut o, &mut s, 10, |x| contains(&x.output[start..], &want));
     }
+}
+
+/// (1.9) `mouse_grab` across both a failed upgrade (`Cut` + `Resume`) and a successful upgrade:
+/// - Failed upgrade: the cut's synthesized release reaches the program; after `Resume`, A's
+///   subsequent held-button `move` and real `release` are dropped (`written: 0`) so no duplicate
+///   release reaches the program, B's hover passes through, and A's next press starts a new grab
+///   (dropping B's hover again).
+/// - Successful upgrade: the cut's synthesized release reaches the program before handoff and is
+///   visible on generation 2.
+#[test]
+fn protocol_1_9_mouse_grab_failed_and_successful_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hexdump = "stty raw -echo; printf '\\033[?1003h\\033[?1006hREADY\\n'; \
+         while :; do b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); \
+         [ -z \"$b\" ] && exit 0; printf '[%s]' \"$b\"; done";
+    let hex = |bytes: &[u8]| -> Vec<u8> { bytes.iter().map(|b| format!("[{b:02x}]")).collect::<String>().into_bytes() };
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+
+    let d = Daemon::start();
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let instance = obs.welcome.instance.clone().expect("instance");
+    create(&mut obs, "m", &["sh", "-c", hexdump], 80, 24);
+    let _so = subscribe(&mut obs, "m", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut a = Client::connect(&d.socket, "ptr-a").unwrap();
+    let mut b = Client::connect(&d.socket, "ptr-b").unwrap();
+    let sa: SubscribeReply = a.request(sub_req("m", Mode::None, Role::Attach, None, None)).unwrap();
+    let sb: SubscribeReply = b.request(sub_req("m", Mode::None, Role::Attach, None, None)).unwrap();
+
+    // 1. A presses Left at (2, 2); B's hover is dropped while A holds the grab.
+    let w1: WrittenReply = a.request(mop(sa.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert!(w1.written > 0);
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output, &hex(b"\x1b[<0;3;3M")));
+    let b_drop: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::None, 5.0, 5.0)).unwrap();
+    assert_eq!(b_drop.written, 0, "B hover must be dropped while A holds grab");
+
+    // 2. Failed upgrade (`Cut` runs, then holder check fails -> `Resume` + `UpgradeFailed`).
+    let state = d.dir.join("fail-upg.state");
+    let wrapper = d.dir.join("fail-upg.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exec '{}' \"$@\"\nfi\nexit 1\n",
+            state.display(),
+            state.display(),
+            bin(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut asker = Client::connect(&d.socket, "asker").unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let before_cut = seen.output.len();
+    let _: UpgradeReply = asker
+        .request(Op::Upgrade(Upgrade { binary: Some(wrapper.display().to_string()), holder: Some(true) }))
+        .unwrap();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    // The cut synthesized A's release into the PTY before handoff; after Resume, the program prints it.
+    let want_cut_rel = hex(b"\x1b[<0;3;3m");
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_cut..], &want_cut_rel));
+    let after_cut_rel = seen.output.len();
+
+    // After Resume:
+    // - A's held-button drag Move is dropped (`written: 0`);
+    let a_stale_move: WrittenReply = a.request(mop(sa.handle, MouseAction::Move, MouseButton::Left, 4.0, 4.0)).unwrap();
+    assert_eq!(a_stale_move.written, 0, "A held-button move after failed-upgrade cut must be dropped");
+    // - B is free because the program already saw A's release; B's hover passes through!
+    let b_hover: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::None, 6.0, 6.0)).unwrap();
+    assert!(b_hover.written > 0, "B hover after failed-upgrade cut must pass through");
+    // - A's real Release of Left is dropped (`written: 0`), so no second release reaches the program!
+    let a_stale_rel: WrittenReply =
+        a.request(mop(sa.handle, MouseAction::Release, MouseButton::Left, 4.0, 4.0)).unwrap();
+    assert_eq!(a_stale_rel.written, 0, "A real release after failed-upgrade cut must be dropped (no second release)");
+
+    // Wait for B's hover + sentinel to arrive, and assert NO stale drag or second release arrived.
+    b.input(sb.handle, b"END1").unwrap();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[after_cut_rel..], &hex(b"END1")));
+    let slice = &seen.output[after_cut_rel..];
+    assert!(contains(slice, &hex(b"\x1b[<35;7;7M")), "B hover must reach program");
+    assert!(!contains(slice, &hex(b"\x1b[<32;5;5M")), "A stale drag must not reach program");
+    assert!(!contains(slice, &hex(b"\x1b[<0;5;5m")), "A duplicate release must not reach program");
+
+    // A's next press succeeds and re-establishes a grab (dropping B's hover again).
+    let a_press2: WrittenReply = a.request(mop(sa.handle, MouseAction::Press, MouseButton::Left, 3.0, 4.0)).unwrap();
+    assert!(a_press2.written > 0);
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[after_cut_rel..], &hex(b"\x1b[<0;4;5M")));
+    let b_drop2: WrittenReply = b.request(mop(sb.handle, MouseAction::Move, MouseButton::None, 7.0, 7.0)).unwrap();
+    assert_eq!(b_drop2.written, 0, "B hover must be dropped again once A starts a new grab");
+
+    // 3. Successful upgrade while A holds Left at (3, 4): cut synthesizes `\x1b[<0;4;5m` before
+    //    handoff, and generation 2 observes it.
+    let upg: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(upg.generation, 1);
+    loop {
+        match obs.next_frame() {
+            Ok(_) => {}
+            Err(g3d::ClientError::Wire(e)) if e.code == code::RESTART => break,
+            Err(e) => panic!("expected ERROR restart on successful upgrade, got {e}"),
+        }
+    }
+    drop(obs);
+    drop(a);
+    drop(b);
+    drop(asker);
+
+    let mut obs2 = d.reconnect(&instance);
+    obs2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(obs2.welcome.generation, Some(2));
+    let _so2 = subscribe(&mut obs2, "m", Role::Watch, None);
+    let mut seen2 = Seen::default();
+    let want_upg_rel = hex(b"\x1b[<0;4;5m");
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.bytes, &want_upg_rel));
+}
+
+/// (1.9) Mouse tracking turned OFF and back ON in one `printf` (`\x1b[?1002l\x1b[?1002h`) clears
+/// the active grab so no stale release is synthesized when the former holder unsubscribes.
+#[test]
+fn protocol_1_9_mouse_grab_off_on_in_one_read() {
+    use std::process::Command;
+
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+
+    let d = Daemon::start();
+    let go_fifo = d.dir.join("off-on-go.fifo");
+    assert!(Command::new("mkfifo").arg(&go_fifo).status().unwrap().success());
+    let script = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY\\n'; \
+         read -r _ < '{}'; printf '\\033[?1002l\\033[?1002hAFTER\\n'; exec cat",
+        go_fifo.display()
+    );
+    let mut obs = Client::connect(&d.socket, "obs").unwrap();
+    obs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs, "t", &["sh", "-c", &script], 80, 24);
+    let _so = subscribe(&mut obs, "t", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut holder = Client::connect(&d.socket, "holder").unwrap();
+    let sh: SubscribeReply = holder.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let w: WrittenReply = holder.request(mop(sh.handle, MouseAction::Press, MouseButton::Left, 2.0, 2.0)).unwrap();
+    assert!(w.written > 0);
+
+    // Emit `\x1b[?1002l\x1b[?1002hAFTER\n` in one write.
+    std::fs::write(&go_fifo, b"go\n").unwrap();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"AFTER"));
+
+    // Reply-ordered `unsubscribe` followed by `CLEAN` sentinel: no stale release may arrive.
+    let before_unsub = seen.output.len();
+    let _: Empty = holder.request(Op::Unsubscribe(HandleOnly { handle: sh.handle })).unwrap();
+    let mut checker = Client::connect(&d.socket, "checker").unwrap();
+    let sc: SubscribeReply = checker.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    checker.input(sc.handle, b"CLEAN").unwrap();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.output[before_unsub..], b"CLEAN"));
+    assert!(
+        !contains(&seen.output[before_unsub..], b"\x1b[<0;3;3m"),
+        "off+on in one read must clear grab without stale release: {:?}",
+        String::from_utf8_lossy(&seen.output[before_unsub..])
+    );
+}
+
+/// (1.9) Both a real `mouse` release and a synthesized `unsubscribe` release for held grab buttons
+/// are accepted even when the terminal input queue is already full (`--input-buffer`), while a
+/// second (non-held) release is still refused `input_full`.
+#[test]
+fn protocol_1_9_mouse_grab_release_past_input_max() {
+    use std::process::Command;
+
+    let mop = |handle, action, button, col, row| Op::Mouse(Mouse { handle, action, button, col, row, mods: vec![] });
+    const BUFFER: u64 = 4096;
+    let d = Daemon::start_with(&["--idle-exit", "0", "--input-buffer", &BUFFER.to_string()]);
+
+    let fill_to_max = |c: &mut Client, handle: u32| {
+        let refusals = |c: &mut Client| -> usize {
+            let _: SyncReply = c.request(Op::Sync(HandleOnly { handle })).unwrap();
+            c.take_backlog()
+                .iter()
+                .filter(|f| {
+                    f.ty == ty::EVENT
+                        && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Error { code, .. }) if code == code::INPUT_FULL)
+                })
+                .count()
+        };
+        let kib = [b'x'; 1024];
+        for piece in [&kib[..], &kib[..1]] {
+            let mut sent = 0usize;
+            loop {
+                c.input(handle, piece).unwrap();
+                if refusals(c) == 1 {
+                    break;
+                }
+                sent += piece.len();
+                assert!(sent < 1 << 20, "unreading PTY accepted >1 MiB");
+            }
+        }
+        // Confirm ordinary input is refused `input_full`.
+        let key = Op::Key(Key { handle, code: "KeyZ".into(), key: "z".into(), text: "z".into(), ..Default::default() });
+        assert_eq!(c.request::<WrittenReply>(key).unwrap_err().code(), Some(code::INPUT_FULL));
+    };
+
+    // 2a. Real release at full `input_max`: succeeds, clears grab, reaches program; second release
+    //     for the now-unheld button is refused `input_full` (overshoot strictly bounded).
+    let drain1 = d.dir.join("drain1.fifo");
+    assert!(Command::new("mkfifo").arg(&drain1).status().unwrap().success());
+    let script1 = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY\\n'; read -r _ < '{}'; exec cat",
+        drain1.display()
+    );
+    let mut obs1 = Client::connect(&d.socket, "obs1").unwrap();
+    obs1.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs1, "full-real", &["sh", "-c", &script1], 80, 24);
+    let _so1 = subscribe(&mut obs1, "full-real", Role::Watch, None);
+    let mut seen1 = Seen::default();
+    read_until(&mut obs1, &mut seen1, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut a1 = Client::connect(&d.socket, "a1").unwrap();
+    let sa1: SubscribeReply = a1.request(sub_req("full-real", Mode::None, Role::Attach, None, None)).unwrap();
+    let p1: WrittenReply = a1.request(mop(sa1.handle, MouseAction::Press, MouseButton::Left, 2.0, 3.0)).unwrap();
+    assert!(p1.written > 0);
+    fill_to_max(&mut a1, sa1.handle);
+
+    let r1: WrittenReply = a1.request(mop(sa1.handle, MouseAction::Release, MouseButton::Left, 2.0, 3.0)).unwrap();
+    assert!(r1.written > 0, "real release for held grab button must succeed past input_max");
+    let dup = a1.request::<WrittenReply>(mop(sa1.handle, MouseAction::Release, MouseButton::Left, 2.0, 3.0));
+    assert_eq!(
+        dup.unwrap_err().code(),
+        Some(code::INPUT_FULL),
+        "duplicate release after grab ended must obey input_max"
+    );
+
+    let before_drain1 = seen1.output.len();
+    std::fs::write(&drain1, b"go\n").unwrap();
+    read_until(&mut obs1, &mut seen1, 10, |s| contains(&s.output[before_drain1..], b"\x1b[<0;3;4m"));
+
+    // 2b. Synthesized release on `unsubscribe` at full `input_max`: queued past `input_max` and
+    //     reaches the program once it drains.
+    let drain2 = d.dir.join("drain2.fifo");
+    assert!(Command::new("mkfifo").arg(&drain2).status().unwrap().success());
+    let script2 = format!(
+        "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY\\n'; read -r _ < '{}'; exec cat",
+        drain2.display()
+    );
+    let mut obs2 = Client::connect(&d.socket, "obs2").unwrap();
+    obs2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    create(&mut obs2, "full-synth", &["sh", "-c", &script2], 80, 24);
+    let _so2 = subscribe(&mut obs2, "full-synth", Role::Watch, None);
+    let mut seen2 = Seen::default();
+    read_until(&mut obs2, &mut seen2, 10, |s| {
+        contains(&s.bytes, b"READY") && s.events.iter().any(|e| matches!(e, Event::Modes(m) if m.mouse))
+    });
+
+    let mut a2 = Client::connect(&d.socket, "a2").unwrap();
+    let sa2: SubscribeReply = a2.request(sub_req("full-synth", Mode::None, Role::Attach, None, None)).unwrap();
+    let p2: WrittenReply = a2.request(mop(sa2.handle, MouseAction::Press, MouseButton::Left, 4.0, 5.0)).unwrap();
+    assert!(p2.written > 0);
+    fill_to_max(&mut a2, sa2.handle);
+
+    let _: Empty = a2.request(Op::Unsubscribe(HandleOnly { handle: sa2.handle })).unwrap();
+    let before_drain2 = seen2.output.len();
+    std::fs::write(&drain2, b"go\n").unwrap();
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.output[before_drain2..], b"\x1b[<0;5;6m"));
 }

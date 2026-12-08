@@ -1475,7 +1475,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
         scrub_attach_env(cmd);
     });
     a.expect_poll(b"READY", 5);
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
 
     a.type_(b"\x1c\x1c");
@@ -1484,7 +1484,7 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
     assert_eq!(st.code(), Some(0), "clean --take --restore detach must exit 0; output: {out:?}");
     assert!(out.contains("[detached from t]"), "expected detach notice, got: {out:?}");
 
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
     let l = list(&d.socket);
     assert_eq!((l[0].cols, l[0].rows), (120, 35));
@@ -1505,9 +1505,9 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
         .spawn()
         .unwrap();
     let eof_stdin = eof_child.stdin.take().unwrap();
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     drop(eof_stdin);
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     let eof_out = eof_child.wait_with_output().unwrap();
     let eof_err = String::from_utf8_lossy(&eof_out.stderr);
     assert_eq!(eof_out.status.code(), Some(0), "stdin EOF detach must exit 0; stderr: {eof_err:?}");
@@ -1518,13 +1518,13 @@ fn attach_take_restore_clean_detach_eof_and_sigkill() {
         scrub_attach_env(cmd);
     });
     killed.expect_poll(b"READY", 5);
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
 
     killed.child.kill().unwrap();
     let _ = killed.child.wait().unwrap();
 
-    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     wait_event(&mut wall, sub.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
     let l = list(&d.socket);
     assert_eq!((l[0].cols, l[0].rows), (120, 35));
@@ -2022,23 +2022,23 @@ fn attach_take_restore_reconnect_same_gen_recall_and_diff_gen_end() {
         |cmd, _| scrub_attach_env(cmd),
     );
     a.expect_poll(b"READY", 5);
-    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
 
     // Drop proxy conn 1 -> termd restores 120x35 + wall-a immediately and saves last_lease.
     drop_conn1_tx.send(()).unwrap();
-    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
 
     // Let g3d's automatic redial connect to the same generation -> recalls the transient lease.
     allow_conn2_tx.send(()).unwrap();
-    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach });
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Attach, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 48, rows: 28, .. }));
 
     // Clean detach after recall still restores 120x35 + prior owner wall-a and exits 0.
     a.type_(b"\x1c\x1c");
     assert_eq!(a.wait_exit_event(5).code(), Some(0));
-    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own });
+    wait_event(&mut wall, sub_wall.handle, |e| *e == Event::Role { role: Role::Own, reason: None });
     wait_event(&mut wall, sub_wall.handle, |e| matches!(e, Event::Size { cols: 120, rows: 35, .. }));
 
     let (tok1, req_tok2, rep_tok2) = tokens_rx.recv_timeout(Duration::from_secs(5)).unwrap();

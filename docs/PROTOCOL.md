@@ -1007,12 +1007,20 @@ zero timers:
 - While connection A holds the grab, `move` and `release` requests from any other connection B are
   dropped (`ok: true, written: 0`) so two pointers never interleave inside one drag. `wheel-*`
   notches from B pass through without disturbing A's grab.
-- A non-wheel `press` from B ends A's grab first: termd synthesizes a release for each of A's held
-  buttons at A's `last_cell` in the terminal's current mouse format, writes those bytes ahead of B's
-  press, and starts B's grab.
-- The grab ends when A releases all held buttons, when the program turns mouse tracking off (dropped
-  without synthesizing), or when A unsubscribes, disconnects (EOF), or an upgrade cut runs (termd
-  synthesizes the release(s) at A's `last_cell`).
+- A non-wheel `press` from B that writes bytes ends A's grab first: termd synthesizes a release for
+  each of A's held buttons at A's `last_cell` in the terminal's current mouse format, writes those
+  bytes ahead of B's press, and starts B's grab.
+- The grab ends when A releases all held buttons, when the program turns mouse tracking off (any
+  `DECRST` of `?9`/`?1000`/`?1002`/`?1003` or full reset clears it without synthesizing, even if
+  re-enabled within the same read), or when A unsubscribes, disconnects (EOF), or an upgrade cut
+  runs (termd synthesizes the release(s) at A's `last_cell`).
+- After a failed upgrade (cut followed by resume), termd keeps the cut's synthesized release and
+  remembers A's released buttons: A's later held-button `move` and matching `release` requests are
+  dropped (`ok: true, written: 0`) until A's next press (or until those buttons are released),
+  while B is free because the program already saw the release.
+- Button releases for currently held grab buttons — real or synthesized — are accepted even past
+  the terminal's input buffer limit (`--input-buffer`), so a full input queue never traps a button
+  held. The overshoot is bounded at one release per held button (a few bytes).
 
 ### `ping`
 
@@ -1363,7 +1371,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (1000, 1002 or 1003) |
 | `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
-| `role` | `role` | your role changed (another client took ownership, or (1.9) `release`/reinstatement) |
+| `role` | `role`, optional `reason` | your role changed (another client took ownership, or (1.9) `release`/reinstatement, or an upgrade cut ending a transient lease, which carries `"reason": "upgrade"`; `reason` is omitted on other transitions and ignored by 1.8 clients) |
 | `owner` | `owner` (`{"conn", "client", "transient"}` or `null`) | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync |
 | `writer` | `writer` (`{"conn", "client"}` or `null`) | (1.9, feature `writer_meta`) edge-triggered last interactive writer: sent when a different connection writes (`INPUT`, `key`, `paste`, or non-wheel `mouse` press; not focus-only `\x1b[I`/`\x1b[O`, wheel, or daemon query replies), and as `null` when that writer unsubscribes, disconnects or the terminal closes (before `exit`/`closed`); no decay timer and no rate limit; also sent as current state (`WriterInfo` or `null`) on subscribe and after a lag resync |
 | `lagged` | `dropped` (bytes), `seq` | you fell behind and were resynced (see [Flow control](#flow-control)) |
@@ -1390,13 +1398,14 @@ began reaches it only as state: a new subscriber is told the terminal's `modes`,
 a program rings between its `create` and the first `subscribe` is heard by nobody (`create` does not
 subscribe).
 
-(1.9) `owner` and `writer` event payloads (one per line):
+(1.9) `owner`, `writer`, and `role` (with `reason`) event payloads (one per line):
 
 ```json
 {"ev": "owner", "owner": {"conn": 12, "client": "example-client/1.0", "transient": true}}
 {"ev": "owner", "owner": null}
 {"ev": "writer", "writer": {"conn": 12, "client": "example-client/1.0"}}
 {"ev": "writer", "writer": null}
+{"ev": "role", "role": "attach", "reason": "upgrade"}
 ```
 
 Clients must ignore events they don't know.

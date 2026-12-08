@@ -859,7 +859,7 @@ fn attach(target: &Target, id: &str, opts: AttachOpts, detach: u8, window: Durat
                     Ok(Event::Closed) => {
                         leave(&format!("[{name} exited]"), 0);
                     }
-                    Ok(Event::Role { role: Role::Attach })
+                    Ok(Event::Role { role: Role::Attach, .. })
                         if lease_state.lock().unwrap().role == Role::Own
                             && pending_detach.lock().unwrap().is_none() =>
                     {

@@ -349,6 +349,9 @@ pub fn start(fd: i32, engine: &str) -> Start {
             other => crate::log(&format!("hold link: {other:?} before terms_done; ignored")),
         }
     }
+    // Prune any pre-`terms_done` `exited` whose `term` arrived later in the same handoff (its
+    // exit status is already carried on `Held`).
+    early_exited.retain(|(h, _)| !terms.iter().any(|t| t.handle == *h));
     let (ctl_tx, ctl) = mpsc::unbounded_channel();
     let hold = Arc::new(Hold {
         sock,
@@ -572,19 +575,53 @@ mod tests {
                 "ended": [],
             });
             link::send_blocking(holder_end.as_fd(), &welcome, &[listener.as_fd(), marks.as_fd()]).unwrap();
-            // An `exited` arriving before `terms_done` for a handle the candidate was never sent.
+            // 1. An `exited` arriving before `terms_done` for a handle the candidate was never sent.
             link::send_blocking(
                 holder_end.as_fd(),
                 &json!({"m": "exited", "handle": 99, "code": 42, "at_ms": 5555, "id": "killed-t", "created_at": 777}),
                 &[],
             )
             .unwrap();
-            link::send_blocking(holder_end.as_fd(), &json!({"m": "terms_done", "count": 0}), &[]).unwrap();
+            // 2. An `exited` arriving before its own `term` (live terminal exiting during Cutting):
+            //    must be pruned after `terms_done` because `Held` already carries its exit status.
+            link::send_blocking(
+                holder_end.as_fd(),
+                &json!({"m": "exited", "handle": 7, "code": 0, "at_ms": 5556, "id": "live-t", "created_at": 778}),
+                &[],
+            )
+            .unwrap();
+            let term_fd =
+                rustix::net::socket(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, None).unwrap();
+            link::send_blocking(
+                holder_end.as_fd(),
+                &json!({
+                    "m": "term",
+                    "handle": 7,
+                    "slot": 0,
+                    "id": "live-t",
+                    "pid": 1234,
+                    "meta": {"created_at": 778},
+                    "exit": {"code": 0},
+                    "ended_at": 5556,
+                }),
+                &[term_fd.as_fd()],
+            )
+            .unwrap();
+            link::send_blocking(holder_end.as_fd(), &json!({"m": "terms_done", "count": 1}), &[]).unwrap();
+            // 3. A post-`terms_done` `exited` arriving before `go` must follow the replayed one.
+            link::send_blocking(
+                holder_end.as_fd(),
+                &json!({"m": "exited", "handle": 100, "code": 9, "at_ms": 5557, "id": "later-t", "created_at": 779}),
+                &[],
+            )
+            .unwrap();
             link::send_blocking(holder_end.as_fd(), &json!({"m": "go"}), &[]).unwrap();
         });
 
         let mut started = start(brain_end.into_raw_fd(), "test-engine");
-        assert!(started.terms.is_empty());
+        assert_eq!(started.terms.len(), 1);
+        assert_eq!(started.terms[0].handle, 7);
+        assert_eq!(started.terms[0].exit, Some(Exit { code: Some(0), signal: None, at_ms: Some(5556) }));
         let seen = Mutex::new(Vec::new());
         started.wait_go(&|h, told| {
             seen.lock().unwrap().push((h, told));
@@ -592,13 +629,22 @@ mod tests {
         peer.join().unwrap();
 
         let got = seen.into_inner().unwrap();
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, 99);
         match &got[0].1 {
             Told::Exited { exit, id, created_at } => {
                 assert_eq!(*exit, Exit { code: Some(42), signal: None, at_ms: Some(5555) });
                 assert_eq!(id.as_deref(), Some("killed-t"));
                 assert_eq!(*created_at, Some(777));
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+        assert_eq!(got[1].0, 100);
+        match &got[1].1 {
+            Told::Exited { exit, id, created_at } => {
+                assert_eq!(*exit, Exit { code: Some(9), signal: None, at_ms: Some(5557) });
+                assert_eq!(id.as_deref(), Some("later-t"));
+                assert_eq!(*created_at, Some(779));
             }
             other => panic!("expected Exited, got {other:?}"),
         }

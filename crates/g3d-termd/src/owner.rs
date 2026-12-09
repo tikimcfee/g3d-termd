@@ -4296,7 +4296,7 @@ impl Owner {
         let skip_wait = false;
         if !skip_wait {
             let until = Instant::now() + self.reg.cfg.kill_grace + Duration::from_secs(3);
-            let mut master_eof = false;
+            let mut master_eof = self.eof;
             let mut drain_buf = [0u8; 8192];
             while self.exit.is_none() {
                 while let Ok(cmd) = self.rx.try_recv() {

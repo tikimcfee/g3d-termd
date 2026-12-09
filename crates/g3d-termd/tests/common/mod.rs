@@ -154,13 +154,18 @@ impl Daemon {
             "--daemon failed: {}",
             std::fs::read_to_string(dir.join("start.log")).unwrap_or_default()
         );
-        let until = Instant::now() + Duration::from_secs(5);
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-            assert!(Instant::now() < until, "daemon did not come up");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let lock = std::fs::read_to_string(format!("{}.lock", socket.display())).unwrap();
-        let pid: u32 = lock.trim().parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut c = loop {
+            match Client::connect(&socket, "start-daemonized") {
+                Ok(c) => break c,
+                Err(e) => {
+                    assert!(Instant::now() < until, "daemon did not come up: {e}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let pid = c.request::<StatusReply>(Op::Status).unwrap().status.daemon.holder.pid;
         Daemon { dir, socket, child: None, detached: Some(pid) }
     }
 

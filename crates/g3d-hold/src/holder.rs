@@ -194,7 +194,46 @@ fn advertise_holder(socket: &Path, version: &str, instance: &str, upgrades: u64)
 }
 
 /// Double-forks into the background (DESIGN.md, "Who starts it"). Runs before anything else.
-fn daemonize(log_path: &Path, keep: &[i32]) {
+/// Writes `<pid>\n` at offset 0 of `<socket>.lock` and trims any trailing bytes from a prior run.
+/// Uses plain syscalls (`pwrite` + `ftruncate`) with no heap allocation so it is safe to call
+/// between `fork` and `_exit` in [`daemonize`].
+fn write_lock_pid(fd: i32, pid: u32) {
+    let mut buf = [0u8; 24];
+    let mut n = pid;
+    let mut digits = [0u8; 20];
+    let mut k = 0usize;
+    loop {
+        digits[k] = b'0' + (n % 10) as u8;
+        k += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in 0..k {
+        buf[i] = digits[k - 1 - i];
+    }
+    buf[k] = b'\n';
+    let len = k + 1;
+    let mut off = 0usize;
+    while off < len {
+        // SAFETY: `fd` is our open lock file and `buf[off..len]` is valid initialized memory.
+        let w = unsafe { libc::pwrite(fd, buf[off..len].as_ptr().cast(), len - off, off as libc::off_t) };
+        if w > 0 {
+            off += w as usize;
+        } else if w < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
+    }
+    // SAFETY: truncates any stale bytes past the written pid on our open lock file.
+    unsafe {
+        let _ = libc::ftruncate(fd, off as libc::off_t);
+    }
+}
+
+fn daemonize(log_path: &Path, keep: &[i32], lock_fd: i32) {
     use std::os::unix::fs::PermissionsExt;
     // SAFETY: called before any other thread exists, so fork is safe; the intermediate
     // processes only make plain syscalls.
@@ -214,7 +253,12 @@ fn daemonize(log_path: &Path, keep: &[i32]) {
         match libc::fork() {
             -1 => die(&format!("fork: {}", std::io::Error::last_os_error())),
             0 => {}
-            _ => libc::_exit(0),
+            grandchild => {
+                // Record the daemonized holder's pid in `<socket>.lock` before exiting so any
+                // caller waiting for `--daemon` to return observes the pid immediately.
+                write_lock_pid(lock_fd, grandchild as u32);
+                libc::_exit(0);
+            }
         }
         libc::umask(0o077);
         let _ = std::env::set_current_dir("/");
@@ -923,7 +967,13 @@ pub fn run(mut cfg: Config) -> ! {
         die(&format!("socket path {} is too long for a Unix socket", cfg.socket.display()));
     }
     let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("own executable: {e}")));
-    let mut lock = take_lock(&cfg.socket);
+    let lock = take_lock(&cfg.socket);
+    // Write our pid into `<socket>.lock` BEFORE binding `<socket>` when not double-forking
+    // (foreground and systemd user services) so any observer that sees the socket already sees
+    // the pid; `--daemon` writes the grandchild's pid in `daemonize` before returning.
+    if !cfg.daemon {
+        write_lock_pid(lock.as_raw_fd(), std::process::id());
+    }
     // We hold the lock, so a socket file left here is stale.
     let _ = std::fs::remove_file(&cfg.socket);
     let listener = std::os::unix::net::UnixListener::bind(&cfg.socket)
@@ -935,7 +985,7 @@ pub fn run(mut cfg: Config) -> ! {
     let listener: OwnedFd = listener.into();
     rustix::fs::fcntl_setfl(&listener, rustix::fs::OFlags::NONBLOCK).unwrap_or_else(|e| die(&format!("listener: {e}")));
     if cfg.daemon {
-        daemonize(&cfg.log, &[listener.as_raw_fd(), lock.as_raw_fd()]);
+        daemonize(&cfg.log, &[listener.as_raw_fd(), lock.as_raw_fd()], lock.as_raw_fd());
     } else if cfg.unit.is_some() {
         // A systemd user service: the manager made it a daemon (its own session, no terminal, the
         // log on stdout and stderr); what it doesn't set, the holder does.
@@ -944,9 +994,6 @@ pub fn run(mut cfg: Config) -> ! {
         let _ = std::env::set_current_dir("/");
     }
     crate::log::set_file(&cfg.log, cfg.log_max_bytes);
-    let _ = lock.set_len(0);
-    let _ = lock.rewind();
-    let _ = writeln!(lock, "{}", std::process::id());
     let nofile = raise_nofile(false);
     let sig = install_signals();
     // A starter may inherit a blocked signal mask (e.g. SIGUSR1 blocked); unblock every signal we

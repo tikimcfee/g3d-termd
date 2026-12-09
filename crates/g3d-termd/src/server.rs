@@ -514,6 +514,30 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
             start.hold.send(&json!({"m": "upgrade_abort", "why": why}), &[]);
             std::process::exit(1);
         }
+        // Test hook: pause the candidate after `terms_done` validation before sending `ready`,
+        // writing `"validating\n"` to `G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE` and reading one
+        // control byte from `G3D_TERMD_TEST_CANDIDATE_HOLD_FILE` (`'a'` -> `upgrade_abort` + exit,
+        // anything else / EOF -> proceed to `ready`).
+        #[cfg(feature = "test-hooks")]
+        if test_hooks
+            && let Ok(hold_path) = std::env::var("G3D_TERMD_TEST_CANDIDATE_HOLD_FILE")
+            && std::path::Path::new(&hold_path).exists()
+        {
+            use std::io::{Read, Write};
+            if let Ok(entered_path) = std::env::var("G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE")
+                && let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&entered_path)
+            {
+                let _ = f.write_all(b"validating\n");
+            }
+            let mut b = [0u8; 1];
+            let n = std::fs::File::open(&hold_path).ok().and_then(|mut f| f.read(&mut b).ok()).unwrap_or(0);
+            if n > 0 && b[0] == b'a' {
+                let why = "test hook aborted candidate during validation";
+                crate::log(&format!("upgrade candidate refuses: {why}"));
+                start.hold.send(&json!({"m": "upgrade_abort", "why": why}), &[]);
+                std::process::exit(1);
+            }
+        }
         start.hold.send(&json!({"m": "ready"}), &[]);
         // Test hook: a candidate that dies after the running brain was told to commit.
         #[cfg(feature = "test-hooks")]

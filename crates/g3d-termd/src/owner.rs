@@ -1492,6 +1492,7 @@ impl Owner {
                 return;
             }
             if let Some(at) = self.killing
+                && (!self.cut || self.leaving_kill)
                 && at.elapsed() > self.reg.cfg.kill_grace + Duration::from_secs(3)
             {
                 crate::log(&format!(
@@ -4281,21 +4282,30 @@ impl Owner {
         }
     }
 
-    /// After a panic: hang up the program, wait for the holder to reap it, tell subscribers,
-    /// leave the registry. The libghostty terminal is not touched again.
+    /// After a panic: ask the holder to run the close rule, wait for it to reap the program, tell
+    /// subscribers, leave the registry. The libghostty terminal is not touched again; `finish`
+    /// drops our copy of the master once the program has exited (and the holder keeps its own dup
+    /// until reap).
     fn abandon(&mut self) {
         self.reg.hold.send(&json!({"m": "kill", "handle": self.tref.handle, "signal": libc::SIGHUP}), &[]);
-        self.master = None;
-        let until = Instant::now() + self.reg.cfg.kill_grace + Duration::from_secs(3);
-        while self.exit.is_none() {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match self.rx.recv_timeout(left) {
-                Ok(Cmd { op: TermOp::Exited(e), .. }) => self.exit = Some(e),
-                Ok(cmd) => self.refuse(cmd),
-                Err(_) => break,
+        #[cfg(feature = "test-hooks")]
+        let skip_wait = crate::test_hooks_armed()
+            && std::env::var_os("G3D_TERMD_TEST_ABANDON_NO_WAIT_FILE")
+                .is_some_and(|p| std::path::Path::new(&p).exists());
+        #[cfg(not(feature = "test-hooks"))]
+        let skip_wait = false;
+        if !skip_wait {
+            let until = Instant::now() + self.reg.cfg.kill_grace + Duration::from_secs(3);
+            while self.exit.is_none() {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match self.rx.recv_timeout(left) {
+                    Ok(Cmd { op: TermOp::Exited(e), .. }) => self.exit = Some(e),
+                    Ok(cmd) => self.refuse(cmd),
+                    Err(_) => break,
+                }
             }
         }
         let message = format!("termd's owner thread for {} failed; the terminal is closed", self.tref.id);

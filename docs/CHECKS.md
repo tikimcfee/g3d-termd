@@ -90,10 +90,14 @@ temporary directory.
   idle `mode: none` and post-`WELCOME` connections not holding up an `upgrade` cut (completing well
   under 900 ms while still delivering buffered `ERROR restart`), a half-closed leaving connection
   draining its queued frames intact across an `upgrade` cut, a user `kill` racing an `upgrade` cut
-  deferring `finish` until `Resume`, single-signal `kill` delivery (one `SIGHUP` per process for a
+  deferring `finish` (and the killing backstop past `kill_grace + 3 s`) until `Resume` while keeping
+  exact exit status across an aborted brain upgrade whether reaped during validation or after abort,
+  single-signal `kill` delivery (one `SIGHUP` per process for a
   single fg process, a two-process fg group, and a background pgrp stray; single `SIGTERM` step for
   `kill --signal TERM` with zero `SIGHUP`s; post-`HUP` shutdown output drained and captured while
-  the PTY master stays open until exit; plus `g3d-hold`'s `tree::tests` dispatch units), and a
+  the PTY master stays open until exit; the holder keeping its master dup until reap with zero extra
+  kernel `SIGHUP`s on namespace end, brain crash mid-kill, completed upgrade mid-kill, `Owner::abandon`,
+  and brain `release` before reap; plus `g3d-hold`'s `tree::tests` dispatch units), and a
   full-buffer stuck viewer
   tripping the 1 s no-progress backstop and logged with its `conn` id and sanitized `HELLO.client`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet

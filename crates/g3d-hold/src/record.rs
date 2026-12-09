@@ -77,7 +77,8 @@ pub struct Term {
     pub slot: u32,
     pub id: String,
     pub pid: i32,
-    /// The holder's copy of the PTY master; absent once `kill` closed it.
+    /// The holder's copy of the PTY master; kept until the program is reaped (or released after
+    /// a natural exit).
     pub master: Option<i32>,
     pub meta: Value,
     pub exit: Option<Value>,

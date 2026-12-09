@@ -337,8 +337,10 @@ struct Term {
     slot: u32,
     id: String,
     pid: i32,
-    /// The holder's copy; closed by `kill` (so the brain's close hangs the PTY up). Shared with a
-    /// message that carries it to a brain ([`Kept`]).
+    /// The holder's copy of the PTY master. Kept open across `kill`, `release`, and namespace end
+    /// until the program is reaped so closing the brain's copy never injects a kernel hangup
+    /// `SIGHUP`; for natural un-killed exits, kept until `release` so a restarting brain can drain
+    /// it. Shared with messages carrying it to a brain ([`Kept`]).
     master: Option<Kept>,
     meta: Value,
     exit: Option<Value>,
@@ -354,8 +356,10 @@ struct Term {
     snap_lost: bool,
     /// The brain released it; it goes once its program has been reaped.
     released: bool,
-    /// The current brain (or the candidate) knows this terminal.
+    /// The current running brain (`self.brain`) knows this terminal.
     known: bool,
+    /// The current upgrade candidate (`self.candidate`) was sent this terminal in `send_terms`.
+    candidate_known: bool,
 }
 
 /// A descriptor the holder keeps and also sends to its brains: the listener, the `seq_marks` page,
@@ -1109,6 +1113,7 @@ pub fn resume(mut cfg: Config, fd: i32) -> ! {
                 snap_lost: false,
                 released: t.released,
                 known: false,
+                candidate_known: false,
             },
         );
     }
@@ -1913,10 +1918,15 @@ impl Holder {
         let strip = false;
         let mut out = Vec::new();
         for t in self.terms.values_mut() {
-            let Some(master) = &t.master else {
-                t.known = false; // killed under the last brain; it goes when reaped
+            let skip = t.killed || t.released || t.master.is_none();
+            if skip {
+                match w {
+                    Who::Brain => t.known = false, // killed/released under the last brain; goes when reaped
+                    Who::Candidate => t.candidate_known = false,
+                }
                 continue;
-            };
+            }
+            let master = t.master.as_ref().expect("checked above");
             if !strip && holder_protocol()[1] >= 4 {
                 ensure_term_created_at(&mut t.meta, &mut self.next_created_at);
             }
@@ -1930,7 +1940,10 @@ impl Holder {
             if send_ended_at && let Some(at) = t.ended_at {
                 m["ended_at"] = json!(at);
             }
-            t.known = true;
+            match w {
+                Who::Brain => t.known = true,
+                Who::Candidate => t.candidate_known = true,
+            }
             out.push((m, fds));
         }
         let n = out.len();
@@ -2046,7 +2059,9 @@ impl Holder {
                 let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let Some(t) = self.terms.get_mut(&handle) {
                     t.released = true;
-                    t.master = None;
+                    // Keep `t.master` open until `reap()` if the program is still running so
+                    // closing the last master fd cannot inject a kernel SIGHUP; once already
+                    // reaped, `self.remove(handle)` drops `Term` and its master right away.
                     if t.exit.is_some() {
                         self.remove(handle);
                     }
@@ -2197,6 +2212,7 @@ impl Holder {
                 snap_lost: false,
                 released: false,
                 known: true,
+                candidate_known: false,
             },
         );
         Ok((handle, slot, pid, master))
@@ -2205,6 +2221,21 @@ impl Holder {
     fn remove(&mut self, handle: u32) {
         if let Some(t) = self.terms.remove(&handle) {
             self.free_slots.push(t.slot);
+        }
+    }
+
+    /// Removes terminals that were killed or released under a brain that is gone and whose
+    /// program has already been reaped (leaving live killed terminals holding their master dup
+    /// until reap, and naturally-exited un-released terminals for the next brain to drain).
+    fn sweep_unowned_reaped(&mut self) {
+        let gone: Vec<u32> = self
+            .terms
+            .values()
+            .filter(|t| (t.killed || t.released || t.master.is_none()) && t.exit.is_some())
+            .map(|t| t.handle)
+            .collect();
+        for h in gone {
+            self.remove(h);
         }
     }
 
@@ -2266,11 +2297,10 @@ impl Holder {
         if let Some(b) = &mut self.brain {
             b.queue(json!({"m": "upgrade_abort", "why": why}), vec![]);
         }
-        // The brain keeps the terminals the candidate was shown.
+        // `self.brain`'s `t.known` was never modified for the candidate (including mid-kill
+        // terminals), so only clear the aborted candidate's knowledge.
         for t in self.terms.values_mut() {
-            if t.master.is_some() {
-                t.known = true;
-            }
+            t.candidate_known = false;
         }
     }
 
@@ -2569,7 +2599,9 @@ impl Holder {
             self.failed = None;
             for t in self.terms.values_mut() {
                 t.known = false;
+                t.candidate_known = false;
             }
+            self.sweep_unowned_reaped();
             self.exec_due = Some(ExecDue { binary: self.exe.clone(), old_brain: None, handoff: false });
             return;
         }
@@ -2752,9 +2784,15 @@ impl Holder {
                          a new brain starts from the handoff once it has gone"
                     ));
                     self.candidate_lost = Some((text, status));
+                    for t in self.terms.values_mut() {
+                        t.candidate_known = false;
+                    }
                 } else if self.upgrade.is_some() {
                     self.abort_upgrade(&format!("the candidate exited ({text})"));
                 } else {
+                    for t in self.terms.values_mut() {
+                        t.candidate_known = false;
+                    }
                     log(&format!("upgrade: candidate pid {pid} ended ({text})"));
                 }
             } else if let Some(t) = self.terms.values_mut().find(|t| t.pid == pid) {
@@ -2763,8 +2801,14 @@ impl Holder {
                 t.ended_at = Some(at_ms);
                 let handle = t.handle;
                 let created_at = t.meta.get("created_at").and_then(Value::as_u64).unwrap_or(0);
-                let (known, released) = (t.known, t.released);
+                let (known, candidate_known, released) = (t.known, t.candidate_known, t.released);
                 let (killed, tree, id) = (t.killed, t.tree.clone(), t.id.clone());
+                // Close the holder's master dup now that the killed/released program is reaped
+                // (a live brain still owns its own dup until `finish()` drains; natural un-killed
+                // exits keep `t.master` until `release` so a restarting brain can still drain).
+                if killed || released {
+                    t.master = None;
+                }
                 if !killed {
                     self.program_ended(handle, &id, pid, tree);
                 }
@@ -2776,18 +2820,27 @@ impl Holder {
                     }
                 }
                 let send_at_ms = holder_protocol()[1] >= 4;
-                if known {
-                    for p in [&mut self.brain, &mut self.candidate].into_iter().flatten() {
-                        let mut m = msg.clone();
-                        if send_at_ms && p.hold_minor >= 4 {
-                            m["at_ms"] = json!(at_ms);
-                            m["id"] = json!(&id);
-                            m["created_at"] = json!(created_at);
-                        }
-                        p.queue(m, vec![]);
+                if known && let Some(b) = &mut self.brain {
+                    let mut m = msg.clone();
+                    if send_at_ms && b.hold_minor >= 4 {
+                        m["at_ms"] = json!(at_ms);
+                        m["id"] = json!(&id);
+                        m["created_at"] = json!(created_at);
                     }
+                    b.queue(m, vec![]);
                 }
-                if released || !known {
+                if let Some(c) = &mut self.candidate
+                    && (candidate_known || (send_at_ms && c.hold_minor >= 4))
+                {
+                    let mut m = msg;
+                    if send_at_ms && c.hold_minor >= 4 {
+                        m["at_ms"] = json!(at_ms);
+                        m["id"] = json!(&id);
+                        m["created_at"] = json!(created_at);
+                    }
+                    c.queue(m, vec![]);
+                }
+                if released || (!known && !candidate_known) {
                     self.remove(handle);
                 }
             }
@@ -2822,12 +2875,9 @@ impl Holder {
             self.next_start = json!({"reason": "crash", "exit": describe_status(status).0});
             for t in self.terms.values_mut() {
                 t.known = false;
+                t.candidate_known = false;
             }
-            let gone: Vec<u32> =
-                self.terms.values().filter(|t| t.master.is_none() && t.exit.is_some()).map(|t| t.handle).collect();
-            for h in gone {
-                self.remove(h);
-            }
+            self.sweep_unowned_reaped();
             self.start_rescue_check();
             return;
         }
@@ -2840,7 +2890,9 @@ impl Holder {
             self.upgrade = None;
             for t in self.terms.values_mut() {
                 t.known = false;
+                t.candidate_known = false;
             }
+            self.sweep_unowned_reaped();
             self.restarts.upgrade += 1;
             self.exec_due = Some(ExecDue { binary, old_brain: Some(old.pid), handoff: true });
             return;
@@ -2850,6 +2902,18 @@ impl Holder {
             self.upgrade = None;
             let mut c = self.candidate.take().expect("a candidate");
             c.candidate = false;
+            for t in self.terms.values_mut() {
+                t.known = std::mem::take(&mut t.candidate_known);
+            }
+            let gone: Vec<u32> = self
+                .terms
+                .values()
+                .filter(|t| (!t.known || t.released) && t.exit.is_some())
+                .map(|t| t.handle)
+                .collect();
+            for h in gone {
+                self.remove(h);
+            }
             self.generation += 1;
             self.restarts.upgrade += 1;
             self.next_start = json!({"reason": "upgrade"});
@@ -2905,13 +2969,10 @@ impl Holder {
         }
         for t in self.terms.values_mut() {
             t.known = false;
+            t.candidate_known = false;
         }
-        // A terminal killed under the dead brain, whose program has already gone, is done.
-        let gone: Vec<u32> =
-            self.terms.values().filter(|t| t.master.is_none() && t.exit.is_some()).map(|t| t.handle).collect();
-        for h in gone {
-            self.remove(h);
-        }
+        // A terminal killed or released under the dead brain, whose program has already gone, is done.
+        self.sweep_unowned_reaped();
         self.schedule_restart();
     }
 
@@ -2936,12 +2997,12 @@ impl Holder {
         if let Some(c) = self.check.take() {
             c.kill();
         }
+        // Keep each live terminal's master dup open until `reap()` removes it, so killing the
+        // brain does not close the last master fd and inject a kernel SIGHUP on top of the close
+        // rule's signal.
         let live: Vec<u32> = self.terms.values().filter(|t| t.exit.is_none() && !t.killed).map(|t| t.handle).collect();
         for h in live {
             self.close(h, libc::SIGHUP);
-        }
-        for t in self.terms.values_mut() {
-            t.master = None;
         }
         for l in std::mem::take(&mut self.leftovers) {
             self.start_closing(l.handle, l.id, l.tree, None, libc::SIGHUP, None);
@@ -2952,9 +3013,9 @@ impl Holder {
 
     /// `kill`: the close rule on a terminal's tree. The asked signal goes once per process (the
     /// PTY's foreground group via `kill(-fg)`, plus per-PID signals only for strays in the tree
-    /// outside `fg`), the holder drops its copy of the PTY master, then `SIGTERM` goes to what is
-    /// left after `kill_term_after` (skipped when the asked signal was already `SIGTERM`), and
-    /// `SIGKILL` after `kill_grace`.
+    /// outside `fg`), the holder keeps its copy of the PTY master until the program is reaped,
+    /// then `SIGTERM` goes to what is left after `kill_term_after` (skipped when the asked signal
+    /// was already `SIGTERM`), and `SIGKILL` after `kill_grace`.
     fn close(&mut self, handle: u32, sig: i32) {
         let Some(t) = self.terms.get_mut(&handle) else { return };
         if t.exit.is_some() || t.killed {
@@ -2966,7 +3027,6 @@ impl Holder {
         // member alive at the kill and the tcgetpgrp -> kill(-fg) window doesn't span the scan.
         let who = self.trees.members(&tree);
         let fg = t.master.as_ref().and_then(|m| rustix::termios::tcgetpgrp(m).ok()).map(|p| p.as_raw_nonzero().get());
-        t.master = None;
         self.start_closing(handle, id, tree, Some(who), sig, fg);
     }
 

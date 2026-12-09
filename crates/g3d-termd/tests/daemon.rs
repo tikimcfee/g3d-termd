@@ -7907,3 +7907,579 @@ fn kill_term_delivers_no_hup_while_program_runs() {
     assert_eq!(res["hup"], 0, "kill --signal TERM must deliver zero SIGHUPs: {res:?}");
     assert_eq!(res["term"], 1, "kill --signal TERM must deliver exactly 1 SIGTERM: {res:?}");
 }
+
+/// Event-driven FIFO gate for `G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE` /
+/// `G3D_TERMD_TEST_CANDIDATE_HOLD_FILE`: pauses an upgrade candidate after `terms_done` validation
+/// (`Stage::Validating`), then releases it with `'g'` (proceed to `ready`) or `'a'` (`upgrade_abort`).
+struct CandidateGate {
+    entered: std::fs::File,
+    hold: std::fs::File,
+    released: bool,
+}
+
+impl CandidateGate {
+    fn new(dir: &std::path::Path) -> Self {
+        let entered = sigcount::mkfifo_rw(&dir.join("cand-entered.fifo"));
+        let hold = sigcount::mkfifo_rw(&dir.join("cand-hold.fifo"));
+        Self { entered, hold, released: false }
+    }
+
+    fn wait_validating(&mut self) {
+        use std::io::Read;
+        let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: 15, tv_nsec: 0 };
+        loop {
+            match rustix::event::poll(&mut pfds, Some(&ts)) {
+                Ok(n) => {
+                    assert_eq!(n, 1, "timed out waiting for candidate validation");
+                    break;
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => panic!("poll cand-entered.fifo: {e}"),
+            }
+        }
+        let mut mark = [0u8; 11];
+        self.entered.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"validating\n");
+    }
+
+    fn abort(&mut self) {
+        use std::io::Write;
+        if !self.released {
+            self.released = true;
+            let _ = self.hold.write_all(b"a");
+        }
+    }
+}
+
+impl Drop for CandidateGate {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn spawn_sigcount_leaf(
+    c: &mut Client,
+    id: &str,
+    event_path: &std::path::Path,
+    exit_path: &std::path::Path,
+    res_path: &std::path::Path,
+    spin: &str,
+) -> CreateReply {
+    use std::collections::BTreeMap;
+    let env: BTreeMap<String, Option<String>> = [
+        ("TEST_SIGCOUNT_ROLE", "leaf"),
+        ("TEST_SIGCOUNT_TAG", "P"),
+        ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_EXIT_FIFO", exit_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_RESULT", res_path.to_str().unwrap()),
+        ("TEST_SIGCOUNT_SPIN", spin),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), Some(v.into())))
+    .collect();
+    c.request(Op::Create(Create {
+        id: id.into(),
+        argv: Some(sigcount::helper_argv()),
+        env: Some(env),
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    }))
+    .unwrap()
+}
+
+/// On namespace end (`Holder::end`), the holder keeps its PTY master dup open until the program is
+/// reaped, so closing the brain does not inject a kernel hangup `SIGHUP` on top of the close rule.
+#[test]
+fn namespace_end_delivers_one_hup_with_no_kernel_hangup() {
+    let mut d = Daemon::start_env(
+        &["--idle-exit", "0", "--kill-term-after-ms", "0", "--kill-grace", "10"],
+        &[("G3D_TERMD_TEST_BRAIN_HANG_FILE", "brain-hang")],
+    );
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    let brain_pid = c.welcome.pid.unwrap();
+    spawn_sigcount_leaf(&mut c, "t", &event_path, &exit_path, &res_path, "T");
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    // Park any replacement brain before `hello`, SIGKILL the current brain, wait for socket EOF,
+    // then SIGTERM the holder so `Holder::end` runs directly with no brain holding the master fd.
+    std::fs::write(d.dir.join("brain-hang"), b"").unwrap();
+    unsafe { libc::kill(brain_pid as i32, libc::SIGKILL) };
+    assert!(c.next_frame().is_err(), "expected EOF after brain SIGKILL");
+    unsafe { libc::kill(d.pid() as i32, libc::SIGTERM) };
+
+    loop {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" | b"PT" => {}
+            b"PD" => break,
+            other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    exit_guard.release();
+    let st = d.child.take().unwrap().wait().unwrap();
+    assert!(st.success(), "holder exited with {st}\n{}", d.log());
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open until reap on namespace end: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP on namespace end: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM from escalation: {res:?}");
+}
+
+/// If the brain crashes mid-kill, the holder still holds its PTY master dup until the program is
+/// reaped (no kernel `SIGHUP` on brain exit), does not revive the killed terminal on the next
+/// brain, and closes the master and frees the slot on reap.
+#[test]
+fn brain_crash_mid_kill_delivers_no_kernel_hup() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--kill-term-after-ms",
+        "0",
+        "--kill-grace",
+        "10",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain_pid = c.welcome.pid.unwrap();
+    spawn_sigcount_leaf(&mut c, "t", &event_path, &exit_path, &res_path, "N");
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("TERM".into()) }))
+    });
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PT");
+
+    // SIGKILL the brain while `t` is still mid-kill and reconnect to gen 2.
+    unsafe { libc::kill(brain_pid as i32, libc::SIGKILL) };
+    let mut c2 = d.reconnect(&instance);
+    assert_eq!(c2.welcome.generation, Some(2));
+    let list: ListReply = c2.request(Op::List).unwrap();
+    assert!(!list.terminals.iter().any(|t| t.id == "t"), "killed terminal must not revive on new brain: {list:?}");
+
+    let mut sf = follow_status(&d);
+    exit_guard.release();
+    wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+    let _ = killer.join().unwrap();
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open across brain crash mid-kill: {res:?}");
+    assert_eq!(res["hup"], 0, "brain crash mid-kill(TERM) must not inject kernel SIGHUP: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM: {res:?}");
+
+    // Confirm the slot and id are freed on reap.
+    create(&mut c2, "t", &["sleep", "100"], 80, 24);
+}
+
+/// If a brain upgrade completes mid-kill, the old brain's exit must not close the last PTY master
+/// fd (the holder keeps its dup until reap), the candidate must not revive the killed terminal,
+/// and the program must receive zero kernel `SIGHUP`s.
+#[test]
+fn completed_upgrade_mid_kill_delivers_no_kernel_hup() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--kill-term-after-ms",
+        "0",
+        "--kill-grace",
+        "10",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    create(&mut c, "keep", &["sleep", "100"], 80, 24);
+    spawn_sigcount_leaf(&mut c, "t", &event_path, &exit_path, &res_path, "N");
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("TERM".into()) }))
+    });
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PT");
+
+    // Complete a brain upgrade while `t` is still alive mid-kill.
+    let r: UpgradeReply = c.request(Op::Upgrade(Upgrade::default())).unwrap();
+    assert_eq!(r.generation, 1);
+    assert_eq!(c.next_frame().unwrap_err().code(), Some(code::RESTART));
+    let mut c2 = d.reconnect(&instance);
+    assert_eq!(c2.welcome.generation, Some(2));
+    let list: ListReply = c2.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "keep"), "live terminal kept across upgrade: {list:?}");
+    assert!(!list.terminals.iter().any(|t| t.id == "t"), "killed terminal must not carry into new brain: {list:?}");
+
+    let mut sf = follow_status(&d);
+    exit_guard.release();
+    wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+    let _ = killer.join().unwrap();
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open across completed upgrade mid-kill: {res:?}");
+    assert_eq!(res["hup"], 0, "completed upgrade mid-kill(TERM) must not inject kernel SIGHUP: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM: {res:?}");
+
+    // Confirm the slot and id are freed on reap.
+    create(&mut c2, "t", &["sleep", "100"], 80, 24);
+}
+
+/// On an owner-thread panic (`Owner::abandon`), both holder and brain keep the PTY master open
+/// until the program is reaped so the program receives only one `SIGHUP` (no kernel hangup).
+#[test]
+fn owner_abandon_delivers_one_hup_with_no_kernel_hangup() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "0", "--kill-grace", "10"]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    spawn_sigcount_leaf(&mut c, "t", &event_path, &exit_path, &res_path, "T");
+    let sub = subscribe(&mut c, "t", Role::Own, None);
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    c.input(sub.handle, b"\x00g3d-termd-test-panic\x00").unwrap();
+    loop {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" | b"PT" => {}
+            b"PD" => break,
+            other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    exit_guard.release();
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| s.closed);
+    assert!(
+        seen.events.iter().any(|e| matches!(e, Event::Error { code, .. } if code == code::PANIC)),
+        "expected panic error event: {:?}",
+        seen.events
+    );
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open until reap on Owner::abandon: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP on Owner::abandon: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM from escalation: {res:?}");
+}
+
+/// When a brain `release` arrives at the holder while the killed program has not yet been reaped
+/// (`t.exit.is_none()`), the holder marks `t.released` (allowing id reuse) while keeping its PTY
+/// master dup open until reap so closing the brain's master does not add a kernel `SIGHUP`.
+#[test]
+fn release_before_exit_keeps_holder_master_until_reap() {
+    let d = Daemon::start_env(
+        &[
+            "--idle-exit",
+            "0",
+            "--kill-term-after-ms",
+            "0",
+            "--kill-grace",
+            "10",
+            "--status-min-interval-ms",
+            "20",
+            "--status-interval-ms",
+            "20",
+        ],
+        &[("G3D_TERMD_TEST_ABANDON_NO_WAIT_FILE", "abandon-now")],
+    );
+    std::fs::write(d.dir.join("abandon-now"), b"").unwrap();
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    spawn_sigcount_leaf(&mut c, "t", &event_path, &exit_path, &res_path, "T");
+    let sub = subscribe(&mut c, "t", Role::Own, None);
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    // Abandon without waiting: brain drops its master and sends `release` while `t` is still alive.
+    c.input(sub.handle, b"\x00g3d-termd-test-panic\x00").unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| s.closed);
+
+    // Reusing id `"t"` succeeds immediately, proving the holder already processed `release` while
+    // the old process is still running.
+    let mut c2 = d.client();
+    create(&mut c2, "t", &["sleep", "100"], 80, 24);
+
+    loop {
+        match &sigcount::read_event(&mut ev_fd) {
+            b"PH" | b"PT" => {}
+            b"PD" => break,
+            other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
+        }
+    }
+    let mut sf = follow_status(&d);
+    exit_guard.release();
+    wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["pty_hup"], 0, "holder must keep master open after release until reap: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP across release-before-exit: {res:?}");
+    assert_eq!(res["term"], 1, "expected 1 SIGTERM from escalation: {res:?}");
+}
+
+/// The owner's killing backstop (`kill_grace + 3 s`) is guarded by `!self.cut || self.leaving_kill`:
+/// an upgrade cut that lasts past `kill_grace + 3 s` must not finish a mid-kill terminal inside
+/// the cut, and `Resume` must finish it with its real exit status rather than backstop `None`.
+#[test]
+fn killing_backstop_waits_for_upgrade_cut_to_resume() {
+    use std::io::Read;
+
+    // `--kill-grace 1` puts the backstop at 4 000 ms; waiting for daemon-stamped `doc.at` at least
+    // 4 600 ms past `close.at` (driven by 2 300 ms status keepalives, zero sleeps) proves the
+    // backstop deadline and a full 500 ms owner poll cycle elapsed inside the cut.
+    let d = Daemon::start_env(
+        &[
+            "--idle-exit",
+            "0",
+            "--kill-term-after-ms",
+            "10000",
+            "--kill-grace",
+            "1",
+            "--upgrade-deadline",
+            "20",
+            "--status-min-interval-ms",
+            "250",
+            "--status-interval-ms",
+            "250",
+            "--status-keepalive-ms",
+            "2300",
+        ],
+        &[
+            ("G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE", "cand-entered.fifo"),
+            ("G3D_TERMD_TEST_CANDIDATE_HOLD_FILE", "cand-hold.fifo"),
+        ],
+    );
+    let mut cand_gate = CandidateGate::new(&d.dir);
+    let hup_path = d.dir.join("hup.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let mut hup_fd = sigcount::mkfifo_rw(&hup_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut obs = d.client();
+    let script = format!(
+        "got=0; trap 'trap \"\" HUP; got=1; kill $sp 2>/dev/null; printf h > \"{}\"' HUP; trap '' TERM; \
+         sleep 60 & sp=$!; printf READY; while [ $got = 0 ]; do wait $sp 2>/dev/null; done; \
+         dd bs=1 count=1 < '{}' >/dev/null 2>&1; exit 42",
+        hup_path.display(),
+        exit_path.display()
+    );
+    create(&mut obs, "t", &["sh", "-c", &script], 80, 24);
+    let _so = subscribe(&mut obs, "t", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut obs, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut probe = d.client();
+    let mut asker = d.client();
+    let mut sf = d.client();
+    let _: StatusFollowReply = sf.request(Op::StatusFollow(StatusFollow { interval_ms: Some(250) })).unwrap();
+
+    // 1. Start user kill (`HUP`) and wait for the shell to catch it.
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+    let mut hb = [0u8; 1];
+    hup_fd.read_exact(&mut hb).unwrap();
+    assert_eq!(&hb, b"h");
+
+    // 2. Start a brain upgrade and pause the candidate in `Stage::Validating` (`self.cut == true`).
+    let _: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    cand_gate.wait_validating();
+
+    // 3. Let `t` exit with code 42 while cut and learn `close.at` from status.
+    exit_guard.release();
+    let closed_doc = wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+    let close_at = closed_doc.daemon.closes.iter().find(|cl| cl.id == "t").unwrap().at;
+
+    // 4. Advance past `kill_grace + 3 s` (4 000 ms) + one 500 ms poll cycle via daemon keepalives.
+    let past = wait_status(&mut sf, |st| st.at.saturating_sub(close_at) >= 4600);
+    assert!(
+        past.at.saturating_sub(close_at) >= 4600,
+        "keepalive stamp {} ms did not clear backstop past close_at {}",
+        past.at,
+        close_at
+    );
+
+    // 5. While still cut, `t` must remain cut (`BUSY`, still in `List`) with no backstop log.
+    let err = probe.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: None })).unwrap_err();
+    assert_eq!(err.code(), Some(code::BUSY), "backstop must not finish mid-kill terminal inside cut: {err}");
+    let list: ListReply = probe.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "t"), "terminal t must stay in list until Resume");
+    assert!(!d.log().contains("the holder never reported"), "backstop fired inside cut:\n{}", d.log());
+
+    // 6. Abort upgrade (`Resume`): `t` finishes with real exit status (code 42 or KILL, never None).
+    cand_gate.abort();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+    killer.join().unwrap().expect("original kill reply succeeds after Resume");
+    read_until(&mut obs, &mut seen, 10, |s| s.closed);
+    let exit_ev = seen
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Exit { code, signal, .. } => Some((*code, signal.clone())),
+            _ => None,
+        })
+        .expect("expected Exit event");
+    assert!(
+        exit_ev.0.is_some() || exit_ev.1.is_some(),
+        "expected real exit status after Resume, got unknown status (backstop None): {exit_ev:?}"
+    );
+}
+
+/// Across an aborted brain upgrade with mid-kill terminals, `send_terms(Who::Candidate)` must not
+/// clear `Term.known` for the running brain: exact exit status is preserved both when the killed
+/// program exits during `Stage::Validating` and when it exits after `abort_upgrade` / `Resume`.
+#[test]
+fn aborted_brain_upgrade_mid_kill_preserves_exit_status() {
+    use std::io::Read;
+
+    let d = Daemon::start_env(
+        &[
+            "--idle-exit",
+            "0",
+            "--kill-term-after-ms",
+            "10000",
+            "--kill-grace",
+            "15",
+            "--status-min-interval-ms",
+            "20",
+            "--status-interval-ms",
+            "20",
+        ],
+        &[
+            ("G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE", "cand-entered.fifo"),
+            ("G3D_TERMD_TEST_CANDIDATE_HOLD_FILE", "cand-hold.fifo"),
+        ],
+    );
+    let mut cand_gate = CandidateGate::new(&d.dir);
+    let hup1_path = d.dir.join("hup1.fifo");
+    let hup2_path = d.dir.join("hup2.fifo");
+    let exit1_path = d.dir.join("exit1.fifo");
+    let exit2_path = d.dir.join("exit2.fifo");
+    let mut hup1_fd = sigcount::mkfifo_rw(&hup1_path);
+    let mut hup2_fd = sigcount::mkfifo_rw(&hup2_path);
+    let mut exit1_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit1_path)]);
+    let mut exit2_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit2_path)]);
+
+    let make_script = |hup: &std::path::Path, exit: &std::path::Path, code: u8| {
+        format!(
+            "got=0; trap 'trap \"\" HUP; got=1; kill $sp 2>/dev/null; printf h > \"{}\"' HUP; trap '' TERM; \
+             sleep 60 & sp=$!; printf READY; while [ $got = 0 ]; do wait $sp 2>/dev/null; done; \
+             dd bs=1 count=1 < '{}' >/dev/null 2>&1; exit {code}",
+            hup.display(),
+            exit.display()
+        )
+    };
+
+    let mut obs1 = d.client();
+    let mut obs2 = d.client();
+    create(&mut obs1, "t_during", &["sh", "-c", &make_script(&hup1_path, &exit1_path, 42)], 80, 24);
+    create(&mut obs2, "t_after", &["sh", "-c", &make_script(&hup2_path, &exit2_path, 43)], 80, 24);
+    let _s1 = subscribe(&mut obs1, "t_during", Role::Watch, None);
+    let _s2 = subscribe(&mut obs2, "t_after", Role::Watch, None);
+    let mut seen1 = Seen::default();
+    let mut seen2 = Seen::default();
+    read_until(&mut obs1, &mut seen1, 10, |s| contains(&s.bytes, b"READY"));
+    read_until(&mut obs2, &mut seen2, 10, |s| contains(&s.bytes, b"READY"));
+
+    let mut asker = d.client();
+    let mut sf = follow_status(&d);
+
+    let spawn_killer = |sock: std::path::PathBuf, id: &'static str| {
+        std::thread::spawn(move || {
+            let mut k = Client::connect(&sock, "killer").unwrap();
+            k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            k.request::<Empty>(Op::Kill(Kill { id: id.into(), signal: Some("HUP".into()) }))
+        })
+    };
+    let killer1 = spawn_killer(d.socket.clone(), "t_during");
+    let killer2 = spawn_killer(d.socket.clone(), "t_after");
+
+    let mut b = [0u8; 1];
+    hup1_fd.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"h");
+    hup2_fd.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"h");
+
+    // Brain upgrade reaches `Stage::Validating` (after `send_terms(Who::Candidate)`).
+    let _: UpgradeReply = asker.request(Op::Upgrade(Upgrade::default())).unwrap();
+    cand_gate.wait_validating();
+
+    // 1. `t_during` exits with code 42 while candidate is validating (before `abort_upgrade`).
+    exit1_guard.release();
+    wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t_during"));
+
+    // 2. Abort the brain upgrade (`Resume`).
+    cand_gate.abort();
+    loop {
+        let f = asker.next_frame().unwrap();
+        if f.stream == 0
+            && f.ty == ty::EVENT
+            && matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::UpgradeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    // `t_during` must finish immediately on `Resume` with code 42.
+    killer1.join().unwrap().expect("t_during kill succeeds after aborted brain upgrade");
+    read_until(&mut obs1, &mut seen1, 10, |s| s.closed);
+    assert!(
+        seen1.events.iter().any(|e| matches!(e, Event::Exit { code: Some(42), signal: None, .. })),
+        "t_during must preserve exit code 42 across Stage::Validating reap + abort: {:?}",
+        seen1.events
+    );
+
+    // 3. `t_after` exits with code 43 after `abort_upgrade` / `Resume`.
+    exit2_guard.release();
+    killer2.join().unwrap().expect("t_after kill succeeds after aborted brain upgrade");
+    read_until(&mut obs2, &mut seen2, 10, |s| s.closed);
+    assert!(
+        seen2.events.iter().any(|e| matches!(e, Event::Exit { code: Some(43), signal: None, .. })),
+        "t_after must preserve exit code 43 across abort_upgrade: {:?}",
+        seen2.events
+    );
+    assert!(!d.log().contains("the holder never reported"), "backstop must not fire:\n{}", d.log());
+}

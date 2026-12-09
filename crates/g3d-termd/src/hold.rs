@@ -192,6 +192,10 @@ pub struct Start {
     pub ctl: Ctl,
     reader: Reader,
     ctl_tx: mpsc::UnboundedSender<Value>,
+    /// `exited` messages received before `terms_done` for handles not in `terms` (e.g., a
+    /// terminal killed under the old brain that exited during `Stage::Cutting`), replayed through
+    /// `wait_go`'s `exited` callback so the new brain's close ring stays current.
+    early_exited: Vec<(u32, Told)>,
 }
 
 /// What the brain does when the holder is gone, before it exits (`on_holder_gone`).
@@ -306,6 +310,7 @@ pub fn start(fd: i32, engine: &str) -> Start {
     let marks = Marks::map(&fds.next().expect("marks"), welcome.max_terminals)
         .unwrap_or_else(|e| fail(format!("seq_marks: {e}")));
     let mut terms = Vec::new();
+    let mut early_exited = Vec::new();
     loop {
         let (m, fds) = whole(recv(&sock, &mut rd));
         match link::name(&m) {
@@ -337,6 +342,8 @@ pub fn start(fd: i32, engine: &str) -> Start {
                 let h = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let Some(t) = terms.iter_mut().find(|t| t.handle == h) {
                     t.exit = Some(Exit::from_msg(&m));
+                } else {
+                    early_exited.push((h, Told::exited_from_msg(&m)));
                 }
             }
             other => crate::log(&format!("hold link: {other:?} before terms_done; ignored")),
@@ -350,13 +357,17 @@ pub fn start(fd: i32, engine: &str) -> Start {
         pending: Mutex::new(HashMap::new()),
         welcome,
     });
-    Start { hold, listener, marks: Arc::new(marks), terms, ctl, reader: rd, ctl_tx }
+    Start { hold, listener, marks: Arc::new(marks), terms, ctl, reader: rd, ctl_tx, early_exited }
 }
 
 impl Start {
-    /// Waits for `go` (the holder's word that no other brain reads the PTYs any more), passing
-    /// `exited` on through `exited`, then starts the reader thread.
+    /// Waits for `go` (the holder's word that no other brain reads the PTYs any more), replaying
+    /// any pre-`terms_done` `exited` messages for unknown handles and passing live `exited`
+    /// messages through `exited`, then starts the reader thread.
     pub fn wait_go(&mut self, exited: &dyn Fn(u32, Told)) {
+        for (h, told) in self.early_exited.drain(..) {
+            exited(h, told);
+        }
         loop {
             let m = recv(&self.hold.sock, &mut self.reader).body;
             match link::name(&m) {
@@ -526,6 +537,68 @@ mod tests {
                 assert_eq!(exit, Exit { code: None, signal: Some(15), at_ms: None });
                 assert_eq!(id, None);
                 assert_eq!(created_at, None);
+            }
+            other => panic!("expected Exited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn early_exited_before_terms_done_is_replayed_in_wait_go() {
+        use std::os::fd::{AsFd, IntoRawFd};
+
+        let (holder_end, brain_end) = link::pair().unwrap();
+        let listener =
+            rustix::net::socket(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, None).unwrap();
+        let marks = g3d_hold::shm::create("g3d-hold-test-marks", 4096).unwrap();
+
+        let peer = std::thread::spawn(move || {
+            let mut rd = link::Reader::default();
+            let _hello = recv(&holder_end, &mut rd);
+            let welcome = json!({
+                "m": "welcome",
+                "hold": g3d_hold::HOLD,
+                "instance": "test-inst",
+                "generation": 2,
+                "holder_pid": 1,
+                "holder_version": "test",
+                "started_at": 1,
+                "max_terminals": 4,
+                "log": "",
+                "restarts": {"crash": 0, "watchdog": 0, "upgrade": 1},
+                "last_start": {"reason": "upgrade", "at": 1},
+                "trees": {"mode": "session", "why": "test"},
+                "leftovers": [],
+                "upgrades": 0,
+                "ended": [],
+            });
+            link::send_blocking(holder_end.as_fd(), &welcome, &[listener.as_fd(), marks.as_fd()]).unwrap();
+            // An `exited` arriving before `terms_done` for a handle the candidate was never sent.
+            link::send_blocking(
+                holder_end.as_fd(),
+                &json!({"m": "exited", "handle": 99, "code": 42, "at_ms": 5555, "id": "killed-t", "created_at": 777}),
+                &[],
+            )
+            .unwrap();
+            link::send_blocking(holder_end.as_fd(), &json!({"m": "terms_done", "count": 0}), &[]).unwrap();
+            link::send_blocking(holder_end.as_fd(), &json!({"m": "go"}), &[]).unwrap();
+        });
+
+        let mut started = start(brain_end.into_raw_fd(), "test-engine");
+        assert!(started.terms.is_empty());
+        let seen = Mutex::new(Vec::new());
+        started.wait_go(&|h, told| {
+            seen.lock().unwrap().push((h, told));
+        });
+        peer.join().unwrap();
+
+        let got = seen.into_inner().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 99);
+        match &got[0].1 {
+            Told::Exited { exit, id, created_at } => {
+                assert_eq!(*exit, Exit { code: Some(42), signal: None, at_ms: Some(5555) });
+                assert_eq!(id.as_deref(), Some("killed-t"));
+                assert_eq!(*created_at, Some(777));
             }
             other => panic!("expected Exited, got {other:?}"),
         }

@@ -4296,15 +4296,62 @@ impl Owner {
         let skip_wait = false;
         if !skip_wait {
             let until = Instant::now() + self.reg.cfg.kill_grace + Duration::from_secs(3);
+            let mut master_eof = false;
+            let mut drain_buf = [0u8; 8192];
             while self.exit.is_none() {
+                while let Ok(cmd) = self.rx.try_recv() {
+                    match cmd {
+                        Cmd { op: TermOp::Exited(e), .. } => {
+                            self.exit = Some(e);
+                            break;
+                        }
+                        other => self.refuse(other),
+                    }
+                }
+                if self.exit.is_some() {
+                    break;
+                }
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                match self.rx.recv_timeout(left) {
-                    Ok(Cmd { op: TermOp::Exited(e), .. }) => self.exit = Some(e),
-                    Ok(cmd) => self.refuse(cmd),
-                    Err(_) => break,
+                let ts = Timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
+                let (wake_ready, pty_flags) = {
+                    let wake = PollFd::new(self.wake.fd(), PollFlags::IN);
+                    let mut fds = match self.master.as_ref().filter(|_| !master_eof) {
+                        Some(m) => vec![wake, PollFd::new(m, PollFlags::IN)],
+                        None => vec![wake],
+                    };
+                    match poll(&mut fds, Some(&ts)) {
+                        Ok(_) => {}
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(_) => break,
+                    }
+                    (fds[0].revents().contains(PollFlags::IN), fds.get(1).map_or(PollFlags::empty(), |f| f.revents()))
+                };
+                if wake_ready {
+                    self.wake.drain();
+                }
+                if pty_flags.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                    && let Some(m) = self.master.as_ref()
+                {
+                    // Drain and discard while waiting for `Exited` so a flooding program never
+                    // blocks in `write(2)` until `SIGKILL` after an owner-thread panic.
+                    for _ in 0..8 {
+                        match rustix::io::read(m, &mut drain_buf) {
+                            Ok(0) => {
+                                master_eof = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(rustix::io::Errno::AGAIN) => break,
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(_) => {
+                                master_eof = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

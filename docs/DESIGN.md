@@ -51,8 +51,13 @@ What the first daemon had, and where it departs from the plan below:
   while the peer hasn't read (the link-full test); `G3D_TERMD_TEST_SEND_REFUSE=<name>:<n>` makes
   the holder's send of that message with more than n fds fail with `EINVAL` (the refused-send
   tests); `G3D_TERMD_TEST_HOLD_2_3=1` lowers the holder's advertised hold minor to `2.3` (the
-  mixed-version brain-only upgrade test); and `G3D_TERMD_TEST_STRIP_CREATED_AT_FILE` omits
-  `created_at` from restored terminal metadata while that file exists (the pre-1.10 restore test).
+  mixed-version brain-only upgrade test); `G3D_TERMD_TEST_STRIP_CREATED_AT_FILE` omits
+  `created_at` from restored terminal metadata while that file exists (the pre-1.10 restore test);
+  `G3D_TERMD_TEST_CANDIDATE_HOLD_FILE` (and optional `G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE`, FIFOs)
+  pauses an upgrade candidate after `terms_done` validation before sending `ready` (aborted-upgrade
+  and cut-backstop tests); and `G3D_TERMD_TEST_ABANDON_NO_WAIT_FILE` skips `Owner::abandon`'s wait
+  for `Exited` so `finish(None)` sends `release` while the killed program is still alive (the
+  release-before-exit test).
   The scrub removes these from programs' environments.
   `exit` carries a signal by name. `on_xtversion` answers `g3d-termd <version>`.
 - **Client** (`crates/g3d`): `attach` (raw tty, query filter, `Ctrl-\` twice to detach,
@@ -1180,10 +1185,13 @@ spawn, the holder (single-threaded, so `fork` is safe):
 Signals go through the holder: `kill` is the [close rule](#process-trees) on the terminal's tree, run
 by the holder. Both the holder and the brain keep their copies of the PTY master open until the
 program exits (the holder drops its copy on `reap` for killed or released terminals, and on `release`
-after a natural exit; the brain drops its copy in `finish`), so closing the master never injects a
-kernel hangup `SIGHUP` on top of the close rule — including on namespace end, a brain crash or
-completed upgrade mid-kill, `Owner::abandon`, or a brain `release` before reap. Resize (`TIOCSWINSZ`)
-and I/O stay in the brain, on its own copy of the fd.
+after a natural exit; the brain drops its copy in `finish`), so closing the master does not inject a
+kernel hangup `SIGHUP` on top of the close rule during normal cleanup, namespace end, a brain crash
+or completed upgrade mid-kill, `Owner::abandon`, or a brain `release` before reap (the only
+exceptions are `Holder::end`'s final bound expiring with trees still running, or the holder's own
+death). Resize (`TIOCSWINSZ`) and I/O stay in the brain, on its own copy of the fd. A holder
+downgrade (re-exec to an older holder binary that expects `master: None` for killed terminals)
+mid-kill is unsupported.
 
 ### Open files
 
@@ -1330,15 +1338,24 @@ all of it, and the status says what runs (PROTOCOL.md's `daemon.trees`, `termina
   their copies of the PTY master open until the program is reaped (and the brain finishes draining in
   `finish`), so closing the last master fd cannot inject an extra kernel `SIGHUP` during cleanup, on
   `kill --signal TERM`, on namespace end (`Holder::end`), on a brain crash or completed upgrade
-  mid-kill, on `Owner::abandon`, or on a brain `release` arriving before reap: while open, a killed
-  terminal still accepts `INPUT`, `paste` and `resize` until `exited`, a program that ignores `HUP`
-  and `TERM` and exits only on PTY EOF waits for the `TERM` and `KILL` escalation, and with a paused
-  `Flow::Block` subscriber a dying program blocked writing its shutdown output waits for `TERM` or
-  `KILL` at `--kill-grace` instead of getting `EIO` at 100 ms. `Term.known` tracks only the running
-  brain while `Term.candidate_known` tracks an upgrade candidate, so an aborted brain upgrade keeps
-  delivering `exited` with exact exit status for mid-kill terminals, and the owner's killing backstop
-  waits for an active upgrade `cut` to `Resume`. What each step reached is in the log and the status
-  document, and a close that needed `SIGKILL` is an error (`killed`).
+  mid-kill, on `Owner::abandon`, or on a brain `release` arriving before reap (except if
+  `Holder::end`'s final bound expires with trees still alive, or the holder itself dies): while
+  open, a killed terminal still accepts `INPUT`, `paste` and `resize` until `exited`, a program
+  that ignores `HUP` and `TERM` and exits only on PTY EOF waits for the `TERM` and `KILL`
+  escalation, and with a paused `Flow::Block` subscriber a dying program blocked writing its
+  shutdown output waits for `TERM` or `KILL` at `--kill-grace` instead of getting `EIO` at 100 ms.
+  Whenever no live brain owner is reading a killed terminal's master (namespace end, a brain crash
+  or completed upgrade mid-kill, or `release` before reap), the holder polls its master dup on
+  `POLLIN` and reads-and-discards until EOF or reap so a flooding program finishes its signal
+  handler instead of blocking in `write(2)` until `SIGKILL` (never draining a master a live brain
+  owner is still reading); `Owner::abandon` similarly polls and drains its own dup while waiting
+  for `Exited`. `Term.known` tracks only the running brain while `Term.candidate_known` tracks an
+  upgrade candidate, so an aborted brain upgrade keeps delivering `exited` with exact exit status
+  for mid-kill terminals, pre-`terms_done` `exited` messages for unknown handles are stashed and
+  replayed into the new brain's close ring on `go`, and the owner's killing backstop waits for an
+  active upgrade `cut` to `Resume`. A holder downgrade (re-exec to an older holder) mid-kill is
+  unsupported. What each step reached is in the log and the status document, and a close that
+  needed `SIGKILL` is an error (`killed`).
 - **A program that exits on its own** leaves its `nohup` jobs running, as every terminal does
   (tmux, screen, Ghostty): they are the person's. termd lists them as **leftovers** until they end,
   and ends them with the namespace (the session's end, as logind's `KillUserProcesses=` ends a

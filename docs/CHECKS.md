@@ -97,7 +97,9 @@ temporary directory.
   `kill --signal TERM` with zero `SIGHUP`s; post-`HUP` shutdown output drained and captured while
   the PTY master stays open until exit; the holder keeping its master dup until reap with zero extra
   kernel `SIGHUP`s on namespace end, brain crash mid-kill, completed upgrade mid-kill, `Owner::abandon`,
-  and brain `release` before reap; plus `g3d-hold`'s `tree::tests` dispatch units), and a
+  and brain `release` before reap, plus unread-master draining (>64 KiB post-signal flood exiting
+  cleanly without `SIGKILL` on namespace end, brain crash mid-kill, and `Owner::abandon`), early
+  pre-`terms_done` `exited` replay in `hold::tests`, and `g3d-hold`'s `tree::tests` dispatch units), and a
   full-buffer stuck viewer
   tripping the 1 s no-progress backstop and logged with its `conn` id and sanitized `HELLO.client`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet

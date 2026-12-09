@@ -342,6 +342,8 @@ struct Term {
     /// `SIGHUP`; for natural un-killed exits, kept until `release` so a restarting brain can drain
     /// it. Shared with messages carrying it to a brain ([`Kept`]).
     master: Option<Kept>,
+    /// Unread-master drain hit EOF/`EIO` (stop polling `master` until reap).
+    master_eof: bool,
     meta: Value,
     exit: Option<Value>,
     /// (hold 2.4 / record 1.1) Epoch ms when the program was reaped.
@@ -1104,6 +1106,7 @@ pub fn resume(mut cfg: Config, fd: i32) -> ! {
                 id: t.id.clone(),
                 pid: t.pid,
                 master: t.master.map(|m| Rc::new(own(m))),
+                master_eof: false,
                 meta,
                 exit: t.exit.clone(),
                 ended_at: t.ended_at,
@@ -1305,21 +1308,42 @@ impl Holder {
             for (c, _) in &self.refused {
                 fds.push(pfd(c.as_fd(), libc::POLLIN));
             }
-            let listening = self.failed.is_some();
-            if listening {
+            let listening_at = self.failed.is_some().then(|| {
+                let idx = fds.len();
                 fds.push(pfd(self.listener.as_fd(), libc::POLLIN));
-            }
-            let watching = self.inotify.is_some();
-            if let Some(ino) = &self.inotify {
+                idx
+            });
+            let ino_at = self.inotify.as_ref().map(|ino| {
+                let idx = fds.len();
                 fds.push(pfd(ino.as_fd(), libc::POLLIN));
-            }
-            let checking = self.check.as_ref().is_some_and(|c| !c.eof);
-            if let Some(c) = self.check.as_ref().filter(|_| checking) {
+                idx
+            });
+            let check_at = self.check.as_ref().filter(|c| !c.eof).map(|c| {
+                let idx = fds.len();
                 fds.push(pfd(c.out.as_fd(), libc::POLLIN));
-            }
-            let exiting = self.exits.fd().is_some();
-            if let Some(e) = self.exits.fd() {
+                idx
+            });
+            let exit_at = self.exits.fd().map(|e| {
+                let idx = fds.len();
                 fds.push(pfd(e, libc::POLLIN));
+                idx
+            });
+            let first_drain = fds.len();
+            let drain_handles: Vec<u32> = self
+                .terms
+                .values()
+                .filter(|t| {
+                    t.killed
+                        && t.exit.is_none()
+                        && !t.master_eof
+                        && t.master.is_some()
+                        && (t.released || self.ending.is_some() || (!t.known && !t.candidate_known))
+                })
+                .map(|t| t.handle)
+                .collect();
+            for &h in &drain_handles {
+                let m = self.terms.get(&h).and_then(|t| t.master.as_ref()).expect("checked");
+                fds.push(pfd(m.as_fd(), libc::POLLIN));
             }
             let ms = timeout.map_or(-1, |t| t.as_millis().min(60_000) as i32);
             // SAFETY: poll over a vector of pollfds we own.
@@ -1345,19 +1369,24 @@ impl Holder {
             let ready: Vec<bool> =
                 fds[first_refused..first_refused + self.refused.len()].iter().map(|f| f.revents != 0).collect();
             self.drain_refused(&ready);
-            let ino_at = fds.len() - usize::from(watching) - usize::from(checking) - usize::from(exiting);
-            if listening && fds[ino_at - 1].revents & libc::POLLIN != 0 {
+            if listening_at.is_some_and(|i| fds[i].revents & libc::POLLIN != 0) {
                 self.refuse_connections();
             }
-            if watching && fds[ino_at].revents != 0 {
+            if ino_at.is_some_and(|i| fds[i].revents != 0) {
                 self.leaf_events();
             }
-            if checking && fds[ino_at + usize::from(watching)].revents != 0 {
+            if check_at.is_some_and(|i| fds[i].revents != 0) {
                 self.read_check();
             }
-            if exiting && fds.last().is_some_and(|f| f.revents != 0) {
+            if exit_at.is_some_and(|i| fds[i].revents != 0) {
                 self.exits.drain();
                 self.check_trees();
+            }
+            for (i, &h) in drain_handles.iter().enumerate() {
+                let rev = fds[first_drain + i].revents;
+                if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    self.drain_unread_master(h);
+                }
             }
             if let Some(due) = self.exec_due.take() {
                 self.reexec(due);
@@ -1369,6 +1398,40 @@ impl Holder {
         match w {
             Who::Brain => self.brain.as_mut(),
             Who::Candidate => self.candidate.as_mut(),
+        }
+    }
+
+    /// Reads and discards output from a killed terminal's PTY master while no live brain owner is
+    /// reading it, so a flooding program finishes its signal handler instead of blocking in
+    /// `write(2)` until `SIGKILL`. Bounded per poll turn so signals and peers are never starved.
+    fn drain_unread_master(&mut self, handle: u32) {
+        let ending = self.ending.is_some();
+        let Some(t) = self.terms.get_mut(&handle) else { return };
+        if !t.killed || t.exit.is_some() || t.master_eof || !(t.released || ending || (!t.known && !t.candidate_known))
+        {
+            return;
+        }
+        let Some(m) = t.master.as_ref() else { return };
+        if let Ok(fl) = rustix::fs::fcntl_getfl(m)
+            && !fl.contains(rustix::fs::OFlags::NONBLOCK)
+        {
+            let _ = rustix::fs::fcntl_setfl(m, fl | rustix::fs::OFlags::NONBLOCK);
+        }
+        let mut buf = [0u8; 8192];
+        for _ in 0..8 {
+            match rustix::io::read(m, &mut buf) {
+                Ok(0) => {
+                    t.master_eof = true;
+                    return;
+                }
+                Ok(_) => {}
+                Err(rustix::io::Errno::AGAIN) => return,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => {
+                    t.master_eof = true;
+                    return;
+                }
+            }
         }
     }
 
@@ -2203,6 +2266,7 @@ impl Holder {
                 id,
                 pid,
                 master: Some(master.clone()),
+                master_eof: false,
                 meta,
                 exit: None,
                 ended_at: None,

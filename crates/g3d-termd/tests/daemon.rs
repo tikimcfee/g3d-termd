@@ -7255,6 +7255,8 @@ mod sigcount {
         let result_path = std::env::var("TEST_SIGCOUNT_RESULT").unwrap();
         let spin = std::env::var("TEST_SIGCOUNT_SPIN").unwrap_or_else(|_| "T".into());
         let post_hup_print = std::env::var("TEST_SIGCOUNT_POST_HUP_PRINT").ok();
+        let post_flood_bytes: usize =
+            std::env::var("TEST_SIGCOUNT_POST_SIG_FLOOD_BYTES").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let mut child = if role == "fg_pair" || role == "fg_and_bg" {
             let child_tag = if role == "fg_pair" { "C" } else { "B" };
@@ -7361,6 +7363,18 @@ mod sigcount {
                     }
                 } else {
                     wait_exit_byte(xfd);
+                    if post_flood_bytes > 0 {
+                        let chunk = [b'A'; 4096];
+                        let mut left = post_flood_bytes;
+                        while left > 0 {
+                            let n = left.min(chunk.len());
+                            if !write_all_raw(1, &chunk[..n]) {
+                                write_ok = false;
+                                break;
+                            }
+                            left -= n;
+                        }
+                    }
                 }
             }
             other => panic!("unknown TEST_SIGCOUNT_SPIN={other:?}"),
@@ -7958,16 +7972,17 @@ impl Drop for CandidateGate {
     }
 }
 
-fn spawn_sigcount_leaf(
+fn spawn_sigcount_leaf_extra(
     c: &mut Client,
     id: &str,
     event_path: &std::path::Path,
     exit_path: &std::path::Path,
     res_path: &std::path::Path,
     spin: &str,
+    extra: &[(&str, &str)],
 ) -> CreateReply {
     use std::collections::BTreeMap;
-    let env: BTreeMap<String, Option<String>> = [
+    let mut env: BTreeMap<String, Option<String>> = [
         ("TEST_SIGCOUNT_ROLE", "leaf"),
         ("TEST_SIGCOUNT_TAG", "P"),
         ("TEST_SIGCOUNT_EVENT_FIFO", event_path.to_str().unwrap()),
@@ -7978,6 +7993,9 @@ fn spawn_sigcount_leaf(
     .into_iter()
     .map(|(k, v)| (k.into(), Some(v.into())))
     .collect();
+    for &(k, v) in extra {
+        env.insert(k.into(), Some(v.into()));
+    }
     c.request(Op::Create(Create {
         id: id.into(),
         argv: Some(sigcount::helper_argv()),
@@ -7987,6 +8005,17 @@ fn spawn_sigcount_leaf(
         ..Default::default()
     }))
     .unwrap()
+}
+
+fn spawn_sigcount_leaf(
+    c: &mut Client,
+    id: &str,
+    event_path: &std::path::Path,
+    exit_path: &std::path::Path,
+    res_path: &std::path::Path,
+    spin: &str,
+) -> CreateReply {
+    spawn_sigcount_leaf_extra(c, id, event_path, exit_path, res_path, spin, &[])
 }
 
 /// On namespace end (`Holder::end`), the holder keeps its PTY master dup open until the program is
@@ -8222,10 +8251,16 @@ fn release_before_exit_keeps_holder_master_until_reap() {
     let sub = subscribe(&mut c, "t", Role::Own, None);
     assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
 
+    // Start status_follow while `t` is live so we can wait for a status snapshot without `t`
+    // before reusing id `"t"`.
+    let mut sf = follow_status(&d);
+    wait_status(&mut sf, |st| st.terminals.iter().any(|t| t.id == "t"));
+
     // Abandon without waiting: brain drops its master and sends `release` while `t` is still alive.
     c.input(sub.handle, b"\x00g3d-termd-test-panic\x00").unwrap();
     let mut seen = Seen::default();
     read_until(&mut c, &mut seen, 10, |s| s.closed);
+    wait_status(&mut sf, |st| !st.terminals.iter().any(|t| t.id == "t"));
 
     // Reusing id `"t"` succeeds immediately, proving the holder already processed `release` while
     // the old process is still running.
@@ -8239,7 +8274,6 @@ fn release_before_exit_keeps_holder_master_until_reap() {
             other => panic!("unexpected event {:?}", std::str::from_utf8(other)),
         }
     }
-    let mut sf = follow_status(&d);
     exit_guard.release();
     wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
 
@@ -8256,9 +8290,10 @@ fn release_before_exit_keeps_holder_master_until_reap() {
 fn killing_backstop_waits_for_upgrade_cut_to_resume() {
     use std::io::Read;
 
-    // `--kill-grace 1` puts the backstop at 4 000 ms; waiting for daemon-stamped `doc.at` at least
-    // 4 600 ms past `close.at` (driven by 2 300 ms status keepalives, zero sleeps) proves the
-    // backstop deadline and a full 500 ms owner poll cycle elapsed inside the cut.
+    // `--kill-grace 3` leaves ample headroom for candidate fork/exec/hello/cut under load and puts
+    // the backstop at 6 000 ms; waiting for daemon-stamped `doc.at` at least 6 600 ms past
+    // `close.at` (driven by 3 300 ms status keepalives, zero sleeps) proves the backstop deadline
+    // and a full 500 ms owner poll cycle elapsed inside the cut.
     let d = Daemon::start_env(
         &[
             "--idle-exit",
@@ -8266,7 +8301,7 @@ fn killing_backstop_waits_for_upgrade_cut_to_resume() {
             "--kill-term-after-ms",
             "10000",
             "--kill-grace",
-            "1",
+            "3",
             "--upgrade-deadline",
             "20",
             "--status-min-interval-ms",
@@ -8274,7 +8309,7 @@ fn killing_backstop_waits_for_upgrade_cut_to_resume() {
             "--status-interval-ms",
             "250",
             "--status-keepalive-ms",
-            "2300",
+            "3300",
         ],
         &[
             ("G3D_TERMD_TEST_CANDIDATE_ENTERED_FILE", "cand-entered.fifo"),
@@ -8325,10 +8360,10 @@ fn killing_backstop_waits_for_upgrade_cut_to_resume() {
     let closed_doc = wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
     let close_at = closed_doc.daemon.closes.iter().find(|cl| cl.id == "t").unwrap().at;
 
-    // 4. Advance past `kill_grace + 3 s` (4 000 ms) + one 500 ms poll cycle via daemon keepalives.
-    let past = wait_status(&mut sf, |st| st.at.saturating_sub(close_at) >= 4600);
+    // 4. Advance past `kill_grace + 3 s` (6 000 ms) + one 500 ms poll cycle via daemon keepalives.
+    let past = wait_status(&mut sf, |st| st.at.saturating_sub(close_at) >= 6600);
     assert!(
-        past.at.saturating_sub(close_at) >= 4600,
+        past.at.saturating_sub(close_at) >= 6600,
         "keepalive stamp {} ms did not clear backstop past close_at {}",
         past.at,
         close_at
@@ -8482,4 +8517,159 @@ fn aborted_brain_upgrade_mid_kill_preserves_exit_status() {
         seen2.events
     );
     assert!(!d.log().contains("the holder never reported"), "backstop must not fire:\n{}", d.log());
+}
+
+/// On namespace end with the brain gone (`Holder::end`), the holder drains the unread PTY master
+/// until reap so a program flooding >64 KiB after catching `SIGHUP` finishes its write and exits
+/// cleanly with one `SIGHUP` instead of blocking in `write(2)` until `SIGKILL`.
+#[test]
+fn namespace_end_drains_flooding_program_for_clean_exit() {
+    let mut d = Daemon::start_env(
+        &["--idle-exit", "0", "--kill-term-after-ms", "10000", "--kill-grace", "5"],
+        &[("G3D_TERMD_TEST_BRAIN_HANG_FILE", "brain-hang")],
+    );
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    let brain_pid = c.welcome.pid.unwrap();
+    spawn_sigcount_leaf_extra(
+        &mut c,
+        "t",
+        &event_path,
+        &exit_path,
+        &res_path,
+        "N",
+        &[("TEST_SIGCOUNT_POST_SIG_FLOOD_BYTES", "262144")],
+    );
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    std::fs::write(d.dir.join("brain-hang"), b"").unwrap();
+    unsafe { libc::kill(brain_pid as i32, libc::SIGKILL) };
+    assert!(c.next_frame().is_err(), "expected EOF after brain SIGKILL");
+    unsafe { libc::kill(d.pid() as i32, libc::SIGTERM) };
+
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PH");
+    exit_guard.release();
+    let st = d.child.take().unwrap().wait().unwrap();
+    assert!(st.success(), "holder exited with {st}\n{}", d.log());
+    assert!(!d.log().contains("SIGKILL"), "flooding program must exit cleanly without SIGKILL:\n{}", d.log());
+
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["write_ok"], 1, "256 KiB post-HUP write must complete: {res:?}");
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open until reap: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP: {res:?}");
+    assert_eq!(res["term"], 0, "clean exit before TERM escalation: {res:?}");
+}
+
+/// After a brain crash mid-kill, the holder drains the unread PTY master until reap so a program
+/// flooding >64 KiB after catching `SIGHUP` finishes cleanly with one `SIGHUP` (not `SIGKILL`).
+#[test]
+fn brain_crash_mid_kill_drains_flooding_program_for_clean_exit() {
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--kill-term-after-ms",
+        "10000",
+        "--kill-grace",
+        "5",
+        "--status-min-interval-ms",
+        "20",
+        "--status-interval-ms",
+        "20",
+    ]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain_pid = c.welcome.pid.unwrap();
+    spawn_sigcount_leaf_extra(
+        &mut c,
+        "t",
+        &event_path,
+        &exit_path,
+        &res_path,
+        "N",
+        &[("TEST_SIGCOUNT_POST_SIG_FLOOD_BYTES", "262144")],
+    );
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    let sock = d.socket.clone();
+    let killer = std::thread::spawn(move || {
+        let mut k = Client::connect(&sock, "killer").unwrap();
+        k.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        k.request::<Empty>(Op::Kill(Kill { id: "t".into(), signal: Some("HUP".into()) }))
+    });
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PH");
+
+    unsafe { libc::kill(brain_pid as i32, libc::SIGKILL) };
+    let mut c2 = d.reconnect(&instance);
+    assert_eq!(c2.welcome.generation, Some(2));
+    let mut sf = follow_status(&d);
+    exit_guard.release();
+    let doc = wait_status(&mut sf, |st| st.daemon.closes.iter().any(|cl| cl.id == "t"));
+    let _ = killer.join().unwrap();
+
+    let close = doc.daemon.closes.iter().find(|cl| cl.id == "t").unwrap();
+    assert!(
+        !close.steps.iter().any(|s| s.signal == "KILL"),
+        "flooding program must exit cleanly without SIGKILL: {close:?}\n{}",
+        d.log()
+    );
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["write_ok"], 1, "256 KiB post-HUP write must complete: {res:?}");
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open until reap: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP: {res:?}");
+    assert_eq!(res["term"], 0, "clean exit before TERM escalation: {res:?}");
+    let _: ListReply = c2.request(Op::List).unwrap();
+}
+
+/// On an owner-thread panic (`Owner::abandon`), `abandon` drains its PTY master dup while waiting
+/// for `Exited` so a program flooding >64 KiB after catching `SIGHUP` finishes cleanly with code 0
+/// and one `SIGHUP` instead of blocking in `write(2)` until `SIGKILL`.
+#[test]
+fn owner_abandon_drains_flooding_program_for_clean_exit() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "10000", "--kill-grace", "5"]);
+    let event_path = d.dir.join("ev.fifo");
+    let exit_path = d.dir.join("exit.fifo");
+    let res_path = d.dir.join("p.res");
+    let mut ev_fd = sigcount::mkfifo_rw(&event_path);
+    let mut exit_guard = sigcount::ExitGuard::new(vec![sigcount::mkfifo_rw(&exit_path)]);
+
+    let mut c = d.client();
+    spawn_sigcount_leaf_extra(
+        &mut c,
+        "t",
+        &event_path,
+        &exit_path,
+        &res_path,
+        "N",
+        &[("TEST_SIGCOUNT_POST_SIG_FLOOD_BYTES", "262144")],
+    );
+    let sub = subscribe(&mut c, "t", Role::Own, None);
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PR");
+
+    c.input(sub.handle, b"\x00g3d-termd-test-panic\x00").unwrap();
+    assert_eq!(sigcount::read_event(&mut ev_fd), *b"PH");
+    exit_guard.release();
+
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| s.closed);
+    assert!(
+        seen.events.iter().any(|e| matches!(e, Event::Exit { code: Some(0), signal: None, .. })),
+        "flooding program must exit cleanly with code 0 (not SIGKILL): {:?}",
+        seen.events
+    );
+    let res = sigcount::parse_result(&res_path);
+    assert_eq!(res["write_ok"], 1, "256 KiB post-HUP write must complete: {res:?}");
+    assert_eq!(res["pty_hup"], 0, "PTY master must stay open until reap: {res:?}");
+    assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP: {res:?}");
+    assert_eq!(res["term"], 0, "clean exit before TERM escalation: {res:?}");
 }

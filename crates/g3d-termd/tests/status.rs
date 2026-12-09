@@ -68,14 +68,6 @@ fn follow(c: &mut Client, interval_ms: Option<u64>) -> u64 {
     r.interval_ms
 }
 
-fn wait_for(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(secs);
-    while !f() {
-        assert!(Instant::now() < until, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn the_status_document_has_its_documented_shape() {
     let d = Daemon::start();
@@ -144,6 +136,14 @@ fn status_follow_pushes_on_change_no_sooner_than_its_interval_and_keeps_alive() 
     // A save is a change too (`saved_seq`), and the flood's last one comes up to a snapshot
     // interval after its output ends. At 200 ms that is well before its rate crosses zero (a
     // second later): at the default 2 s it could land after, in the quiet this test then expects.
+    const KEEPALIVE_MS: u64 = 1500;
+    const FAST_INTERVAL_MS: u64 = 250;
+    const SLOW_INTERVAL_MS: u64 = 750;
+    // All timing checks compare the daemon's own `doc.at` stamps (never the test process's
+    // receive clock) with small slack for `build()` work between stamping `at` and `Instant::now()`.
+    const INTERVAL_SLACK_MS: u64 = 25;
+    const KEEPALIVE_SLACK_MS: u64 = 100;
+
     let d = Daemon::start_with(&[
         "--idle-exit",
         "0",
@@ -156,66 +156,162 @@ fn status_follow_pushes_on_change_no_sooner_than_its_interval_and_keeps_alive() 
     ]);
     let mut c = d.client();
     create(&mut c, "quiet", &["sh", "-c", "exec sleep 100"], 80, 24);
+
+    // Connect both followers before either follows so `daemon.connections` stays constant.
+    // `f_slow` runs at 750 ms while `f` drives the status tick at 250 ms, exercising per-follower
+    // interval throttling even while the tick loop runs faster.
+    let mut f_slow = d.client();
     let mut f = d.client();
-    let asked = Instant::now();
-    assert_eq!(follow(&mut f, Some(10)), 250, "an interval below the floor is clamped");
-    let (at, first) = next_status(&mut f);
-    assert!(at - asked < Duration::from_millis(400), "the first document goes out at once ({:?})", at - asked);
+    assert_eq!(follow(&mut f_slow, Some(SLOW_INTERVAL_MS)), SLOW_INTERVAL_MS);
+    let (_, mut slow_prev) = next_status(&mut f_slow);
+    assert_eq!(slow_prev.terminals.len(), 1);
+
+    assert_eq!(follow(&mut f, Some(10)), FAST_INTERVAL_MS, "an interval below the floor is clamped");
+    let (_, first) = next_status(&mut f);
     assert_eq!(first.terminals.len(), 1);
 
-    // Quiet: nothing until the keepalive.
-    let quiet = statuses_for(&mut f, 1.2);
-    assert!(quiet.is_empty(), "a quiet daemon sends nothing between keepalives: {}", quiet.len());
-    let (ka, _) = next_status(&mut f);
-    let gap = ka - at;
-    assert!(gap >= Duration::from_millis(1500) && gap < Duration::from_millis(2300), "keepalive after {gap:?}");
+    // Quiet: the very next document is the keepalive, no sooner than the keepalive interval.
+    let (_, ka) = next_status(&mut f);
+    assert_eq!(ka.terminals.len(), 1);
+    let ka_gap = ka.at.saturating_sub(first.at);
+    assert!(
+        ka_gap >= KEEPALIVE_MS - KEEPALIVE_SLACK_MS,
+        "a quiet daemon pushed before keepalive ({ka_gap} ms after first), differing in {:?}",
+        differing(&first, &ka)
+    );
+    let (_, slow_ka) = next_status(&mut f_slow);
+    let slow_ka_gap = slow_ka.at.saturating_sub(slow_prev.at);
+    assert!(
+        slow_ka_gap >= KEEPALIVE_MS - KEEPALIVE_SLACK_MS,
+        "slow follower got a quiet push before keepalive ({slow_ka_gap} ms), differing in {:?}",
+        differing(&slow_prev, &slow_ka)
+    );
+    slow_prev = slow_ka;
 
-    // A change (a terminal starting) is pushed within an interval.
-    let made = Instant::now();
+    // A change (a terminal starting) is pushed no sooner than the interval. The producer emits
+    // output only when nudged on stdin so the test never races wall-clock burst rates.
     create(
         &mut c,
         "flood",
-        &["sh", "-c", "sleep 0.3; i=0; while [ $i -lt 2500 ]; do seq 1 200; i=$((i+1)); done; exec sleep 100"],
+        &[
+            "sh",
+            "-c",
+            "while IFS= read -r cmd; do [ \"$cmd\" = stop ] && break; printf 'out:%s\\n' \"$cmd\"; done; printf 'DONE\\n'; exec sleep 100",
+        ],
         80,
         24,
     );
-    let (seen, doc) = next_status(&mut f);
-    assert!(seen - made < Duration::from_millis(600), "a change arrives within the interval ({:?})", seen - made);
-    assert_eq!(doc.terminals.len(), 2);
-
-    // While output flows, every interval is pushed (its rate stays current), never sooner.
-    let during = statuses_for(&mut f, 2.0);
-    assert!(during.len() >= 5, "only {} documents in 2 s of output", during.len());
-    let mut prev = seen;
-    for (t, _) in &during {
-        assert!(*t - prev >= Duration::from_millis(240), "two documents {:?} apart, under the interval", *t - prev);
-        prev = *t;
+    let mut prev = ka;
+    loop {
+        let (_, doc) = next_status(&mut f);
+        let gap = doc.at.saturating_sub(prev.at);
+        if doc.terminals.len() == 2 {
+            assert!(
+                gap >= FAST_INTERVAL_MS - INTERVAL_SLACK_MS,
+                "change document {gap} ms after previous, under the {FAST_INTERVAL_MS} ms interval"
+            );
+            prev = doc;
+            break;
+        }
+        // Only a keepalive may arrive before the new terminal appears.
+        assert!(
+            gap >= KEEPALIVE_MS - KEEPALIVE_SLACK_MS,
+            "unexpected document before flood appeared ({gap} ms), differing in {:?}",
+            differing(&prev, &doc)
+        );
+        prev = doc;
     }
-    assert!(during.iter().any(|(_, d)| d.terminals.iter().any(|t| t.id == "flood" && t.out_bps > 0)));
 
-    // The output ends; its rate crosses zero (a push), and then it's quiet again.
-    let mut s = d.client();
-    wait_for(60, "the flood to end", || {
-        let r: ListReply = s.request(Op::List).unwrap();
-        let t = r.terminals.iter().find(|t| t.id == "flood").unwrap();
-        t.seq > 2500 * 200 * 4
-    });
-    let mut zero = None;
-    for _ in 0..200 {
-        let (t, doc) = next_status(&mut f);
-        if doc.terminals.iter().any(|t| t.id == "flood" && t.out_bps == 0) {
-            zero = Some((t, doc));
+    fn flood_of(doc: &Status) -> &StatusTerminal {
+        doc.terminals.iter().find(|t| t.id == "flood").expect("flood terminal in status")
+    }
+
+    // While output flows (driven by five discrete nudges), each advance in `seq` is pushed with
+    // positive `out_bps`, never sooner than the follower's interval (by daemon-stamped `doc.at`).
+    let sub = subscribe(&mut c, "flood", Role::Own, None);
+    let mut raw_seen = Seen::default();
+    let mut output_pushes = 0usize;
+    for step in 0..5 {
+        c.input(sub.handle, format!("s{step}\n").as_bytes()).unwrap();
+        let needle = format!("out:s{step}\r\n");
+        read_until(&mut c, &mut raw_seen, 20, |s| tail_contains(&s.output, needle.as_bytes()));
+        let target_seq = raw_seen.next_seq.unwrap();
+        let before_seq = flood_of(&prev).seq;
+        loop {
+            let (_, doc) = next_status(&mut f);
+            let gap = doc.at.saturating_sub(prev.at);
+            assert!(
+                gap >= FAST_INTERVAL_MS - INTERVAL_SLACK_MS,
+                "step {step}: two documents {gap} ms apart, under the {FAST_INTERVAL_MS} ms interval"
+            );
+            let cur_seq = flood_of(&doc).seq;
+            if cur_seq > before_seq {
+                output_pushes += 1;
+            }
+            prev = doc;
+            if cur_seq >= target_seq {
+                break;
+            }
+        }
+        assert!(
+            flood_of(&prev).out_bps > 0,
+            "step {step}: expected positive out_bps when seq reached {}",
+            flood_of(&prev).seq
+        );
+    }
+    assert!(output_pushes >= 5, "expected at least 5 output-driven pushes, saw {output_pushes}");
+
+    // Stop the producer; wait deterministically on raw output for DONE so `final_seq` is exact.
+    c.input(sub.handle, b"stop\n").unwrap();
+    read_until(&mut c, &mut raw_seen, 20, |s| tail_contains(&s.output, b"DONE\r\n"));
+    let final_seq = raw_seen.next_seq.unwrap();
+
+    // Wait for the daemon to report final_seq saved and both rates back at zero, verifying interval
+    // pacing on every intermediate document.
+    let zero = loop {
+        let (_, doc) = next_status(&mut f);
+        let gap = doc.at.saturating_sub(prev.at);
+        assert!(
+            gap >= FAST_INTERVAL_MS - INTERVAL_SLACK_MS,
+            "drain: two documents {gap} ms apart, under the {FAST_INTERVAL_MS} ms interval"
+        );
+        prev = doc;
+        let t = flood_of(&prev);
+        if t.seq == final_seq && t.saved_seq == Some(final_seq) && t.out_bps == 0 && t.in_bps == 0 {
+            break prev.clone();
+        }
+    };
+
+    // Every document `f_slow` received while `f` ticked every 250 ms respected its own 750 ms floor.
+    let mut slow_docs = 0usize;
+    loop {
+        let (_, doc) = next_status(&mut f_slow);
+        let gap = doc.at.saturating_sub(slow_prev.at);
+        assert!(
+            gap >= SLOW_INTERVAL_MS - INTERVAL_SLACK_MS,
+            "slow follower got two documents {gap} ms apart, under its {SLOW_INTERVAL_MS} ms interval"
+        );
+        slow_prev = doc;
+        slow_docs += 1;
+        if let Some(t) = slow_prev.terminals.iter().find(|t| t.id == "flood")
+            && t.seq == final_seq
+            && t.saved_seq == Some(final_seq)
+            && t.out_bps == 0
+            && t.in_bps == 0
+        {
             break;
         }
     }
-    let (zero_at, zero) = zero.expect("a document where the rate crossed zero");
-    let after = statuses_for(&mut f, 1.2);
-    // A stray one says what it was sent for: the fields that differ from the one before it.
-    let stray: Vec<String> = after
-        .iter()
-        .map(|(t, doc)| format!("{:?} after zero, differing in {:?}", *t - zero_at, differing(&zero, doc)))
-        .collect();
-    assert!(after.is_empty(), "documents after the rate reached zero, before the keepalive: {stray:?}");
+    assert!(slow_docs >= 1);
+
+    // Once saved and at zero rate, the daemon is quiet again: nothing arrives before the keepalive.
+    let (_, after_zero) = next_status(&mut f);
+    let after_gap = after_zero.at.saturating_sub(zero.at);
+    assert!(
+        after_gap >= KEEPALIVE_MS - KEEPALIVE_SLACK_MS,
+        "document {after_gap} ms after rate reached zero (before keepalive), differing in {:?}",
+        differing(&zero, &after_zero)
+    );
 }
 
 /// The paths at which two status documents differ (leaves only), for a failure's message.

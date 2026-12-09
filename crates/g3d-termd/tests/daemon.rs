@@ -3805,11 +3805,37 @@ fn sync_held_does_not_block_eof_restore_or_other_requests() {
 /// the same connection as `attach` is never reinstated to `own` by `release`, EOF, or recall.
 #[test]
 fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
-    let d = Daemon::start_with(&["--idle-exit", "0", "--status-min-interval-ms", "20", "--status-interval-ms", "20"]);
-    let mut sf = follow_status(&d);
+    let d = Daemon::start();
     let mut a = Client::connect(&d.socket, "owner-a").unwrap();
     a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     create(&mut a, "t", &["sleep", "100"], 120, 35);
+
+    // Wait directly on A's subscriber stream for the `EVENT owner` (strictly past `after_seq`)
+    // and its paired `EVENT size` emitted by `restore_lease_on_leave`, rather than polling or
+    // reading `status_follow` (which can deliver stale pre-EOF snapshots under load).
+    let wait_owner_and_size = |c: &mut Client, after_seq: u64| -> (Option<OwnerInfo>, u64, (u16, u16)) {
+        let mut backlog = std::collections::VecDeque::from(c.take_backlog());
+        let mut next = || backlog.pop_front().unwrap_or_else(|| c.next_frame().unwrap());
+        let (owner, seq) = loop {
+            let f = next();
+            if f.ty == ty::EVENT
+                && let Ok(Event::Owner { owner, owner_seq: Some(seq), .. }) =
+                    serde_json::from_slice::<Event>(&f.payload)
+                && seq > after_seq
+            {
+                break (owner, seq);
+            }
+        };
+        let size = loop {
+            let f = next();
+            if f.ty == ty::EVENT
+                && let Ok(Event::Size { cols, rows, .. }) = serde_json::from_slice::<Event>(&f.payload)
+            {
+                break (cols, rows);
+            }
+        };
+        (owner, seq, size)
+    };
 
     // Learn A's conn id once.
     let sa: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Own, None, Some((120, 35)))).unwrap();
@@ -3826,7 +3852,7 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
     let sa2: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
     let rel: ReleaseReply = b.request(Op::Release(Release { handle: sb.handle, restore: None })).unwrap();
     assert_eq!((rel.role, rel.cols, rel.rows), (Role::Attach, 120, 35));
-    let _: Empty = a.request(Op::Ping).unwrap();
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa2.handle })).unwrap();
     let a_backlog = a.take_backlog();
     assert!(
         !a_backlog.iter().any(|f| {
@@ -3842,6 +3868,7 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
     let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
     assert!(term.subscribers.iter().all(|s| s.role != Role::Own), "terminal must be vacant: {:?}", term.subscribers);
     assert_eq!(term.subscribers.iter().find(|s| s.conn == a_conn).unwrap().role, Role::Attach);
+    let _: Empty = b.request(Op::Unsubscribe(HandleOnly { handle: sb.handle })).unwrap();
     drop(b);
 
     // 2. EOF path + recall: A owns -> B2 takes transiently -> A unsubscribes & re-subscribes as attach ->
@@ -3862,18 +3889,24 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
     b2_req.transient = Some(true);
     let sb2: SubscribeReply = b2.request(Op::Subscribe(b2_req)).unwrap();
     let tok1 = sb2.lease.clone().unwrap();
+    let b2_owner_seq = sb2.owner_seq.unwrap();
     let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa2.handle })).unwrap();
     let sa3: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
     drop(b2);
-    let doc = wait_status(&mut sf, |st| {
-        st.terminals.iter().any(|t| t.id == "t" && t.cols == 120 && t.rows == 35 && t.subscribers.len() == 1)
-    });
-    let term = doc.terminals.iter().find(|t| t.id == "t").unwrap();
+    let (owner, owner_seq, size) = wait_owner_and_size(&mut a, b2_owner_seq);
+    assert_eq!((owner_seq, size), (b2_owner_seq + 1, (120, 35)));
+    assert!(owner.is_none(), "EOF must leave terminal vacant: {owner:?}");
+    // Owner-thread barrier: `TermOp::Detach` has stored `last_lease` and published `subs`.
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa3.handle })).unwrap();
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!((term.cols, term.rows), (120, 35));
     assert!(
         term.subscribers.iter().all(|s| s.role != Role::Own),
         "EOF must leave terminal vacant: {:?}",
         term.subscribers
     );
+    assert_eq!(term.subscribers.iter().find(|s| s.conn == a_conn).unwrap().role, Role::Attach);
 
     let mut b3 = Client::connect(&d.socket, "lessee-b3").unwrap();
     let mut b3_req = sub_1_9("t", Mode::None, Role::Own, None, Some((48, 28)));
@@ -3891,6 +3924,7 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
         "recall release must leave vacant: {:?}",
         term.subscribers
     );
+    let _: Empty = b3.request(Op::Unsubscribe(HandleOnly { handle: sb3.handle })).unwrap();
     drop(b3);
 
     // 3. Post-EOF `last_lease` path: A owns -> B4 takes transiently -> B4 disconnects (A reinstated,
@@ -3912,15 +3946,16 @@ fn prior_owner_cleared_on_unsubscribe_across_release_eof_and_recall() {
     b4_req.transient = Some(true);
     let sb4: SubscribeReply = b4.request(Op::Subscribe(b4_req)).unwrap();
     let tok2 = sb4.lease.clone().unwrap();
+    let b4_owner_seq = sb4.owner_seq.unwrap();
     drop(b4);
-    wait_status(&mut sf, |st| {
-        st.terminals.iter().any(|t| {
-            t.id == "t"
-                && t.cols == 120
-                && t.rows == 35
-                && t.subscribers.iter().any(|s| s.conn == a_conn && s.role == Role::Own)
-        })
-    });
+    let (owner, owner_seq, size) = wait_owner_and_size(&mut a, b4_owner_seq);
+    assert_eq!((owner_seq, size), (b4_owner_seq + 1, (120, 35)));
+    assert_eq!(owner.as_ref().map(|o| o.conn), Some(a_conn), "EOF must reinstate A: {owner:?}");
+    let _: SyncReply = a.request(Op::Sync(HandleOnly { handle: sa3.handle })).unwrap();
+    let st = a.request::<StatusReply>(Op::Status).unwrap().status;
+    let term = st.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!((term.cols, term.rows), (120, 35));
+    assert_eq!(term.subscribers.iter().find(|s| s.conn == a_conn).unwrap().role, Role::Own);
     let _: Empty = a.request(Op::Unsubscribe(HandleOnly { handle: sa3.handle })).unwrap();
     let _sa4: SubscribeReply = a.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
 

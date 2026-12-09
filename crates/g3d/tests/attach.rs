@@ -4354,10 +4354,18 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         assert_eq!(caps.proto, g3d_wire::PROTO);
         assert_eq!(caps.build_revision, g3d::BUILD_REVISION);
         assert_eq!(caps.local_changes, g3d::LOCAL_CHANGES);
-        assert_eq!(caps.build_revision.len(), 40, "expected 40-hex git SHA: {:?}", caps.build_revision);
-        assert!(caps.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
         let raw_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(raw_json["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+        if caps.build_revision.is_empty() {
+            assert!(!caps.local_changes, "no-VCS build must not report local_changes");
+            assert!(
+                raw_json.get("build_revision").is_none(),
+                "empty build_revision must be omitted from JSON: {raw_json}"
+            );
+        } else {
+            assert_eq!(caps.build_revision.len(), 40, "expected 40-hex git SHA: {:?}", caps.build_revision);
+            assert!(caps.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(raw_json["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+        }
         assert_eq!(raw_json["local_changes"].as_bool(), Some(g3d::LOCAL_CHANGES));
         assert!(caps.has(g3d::CAP_FD));
         assert!(caps.has(g3d::CAP_FD_LIVE_EXIT));

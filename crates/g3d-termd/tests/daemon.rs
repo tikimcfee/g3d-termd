@@ -8701,9 +8701,16 @@ fn daemon_version_and_json_report_build_revision_offline() {
     assert_eq!(v["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(v["proto"], serde_json::json!(g3d_wire::PROTO));
     assert_eq!(v["hold"], serde_json::json!(g3d_hold::HOLD));
-    assert_eq!(v["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+    let info = g3d::BuildInfo::current();
+    if info.build_revision.is_empty() {
+        assert!(!info.local_changes, "no-VCS build must not report local_changes");
+        assert!(v.get("build_revision").is_none(), "empty build_revision must be omitted from JSON: {v}");
+    } else {
+        assert_eq!(info.build_revision.len(), 40, "expected 40-hex git SHA: {:?}", info.build_revision);
+        assert!(info.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(v["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+    }
     assert_eq!(v["local_changes"].as_bool(), Some(g3d::LOCAL_CHANGES));
-    assert_eq!(g3d::BUILD_REVISION.len(), 40);
 
     // `--json` alone without `--version` is rejected by clap.
     let bad = Command::new(bin).arg("--json").stdin(Stdio::null()).output().unwrap();

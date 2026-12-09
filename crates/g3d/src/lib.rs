@@ -148,12 +148,47 @@ mod tests {
         assert!(!old.local_changes);
         assert!(old.has(CAP_FD));
 
+        // Outside a git checkout, `build_revision` is omitted from JSON and
+        // round-trips back to an empty string with `local_changes: false`.
+        let no_vcs = ClientCapabilities {
+            version: "0.1.0".into(),
+            proto: g3d_wire::PROTO,
+            build_revision: String::new(),
+            local_changes: false,
+            capabilities: vec![CAP_FD.into()],
+        };
+        let no_vcs_val = serde_json::to_value(&no_vcs).unwrap();
+        assert!(no_vcs_val.get("build_revision").is_none(), "empty build_revision must be omitted: {no_vcs_val}");
+        assert_eq!(no_vcs_val["local_changes"].as_bool(), Some(false));
+        let no_vcs_decoded: ClientCapabilities = serde_json::from_value(no_vcs_val).unwrap();
+        assert_eq!(no_vcs_decoded, no_vcs);
+
         let cur = ClientCapabilities::current();
         assert_eq!(cur.build_revision, BUILD_REVISION);
         assert_eq!(cur.local_changes, LOCAL_CHANGES);
-        assert_eq!(cur.build_revision.len(), 40, "expected 40-hex git SHA in checkout: {:?}", cur.build_revision);
-        assert!(cur.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(BuildInfo::current().display_version(), DISPLAY_VERSION);
+
+        let cur_val = serde_json::to_value(&cur).unwrap();
+        if cur.build_revision.is_empty() {
+            assert!(!cur.local_changes, "no-VCS build must not report local_changes");
+            assert_eq!(DISPLAY_VERSION, env!("CARGO_PKG_VERSION"));
+            assert!(cur_val.get("build_revision").is_none(), "empty build_revision must be omitted: {cur_val}");
+        } else {
+            assert_eq!(cur.build_revision.len(), 40, "expected 40-hex git SHA: {:?}", cur.build_revision);
+            assert!(cur.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(cur_val["build_revision"].as_str(), Some(BUILD_REVISION));
+        }
+        assert_eq!(cur_val["local_changes"].as_bool(), Some(LOCAL_CHANGES));
+
+        // When running inside a real git checkout, verify `build.rs` actually
+        // populated `BUILD_REVISION`; outside git (source tarball), skip.
+        let in_git_checkout = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "--no-optional-locks", "rev-parse", "HEAD"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+        if in_git_checkout {
+            assert!(!cur.build_revision.is_empty(), "expected build.rs to record BUILD_REVISION inside git checkout");
+        }
 
         let raw = serde_json::to_string(&cur).unwrap();
         let decoded: ClientCapabilities = serde_json::from_str(&raw).unwrap();

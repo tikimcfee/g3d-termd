@@ -35,6 +35,55 @@ pub const CAP_RESTORE: &str = "restore";
 /// Sorted list of all client capabilities advertised by `g3d capabilities`.
 pub const CLIENT_CAPABILITIES: &[&str] = &[CAP_FD, CAP_FD_LIVE_EXIT, CAP_IF_VACANT, CAP_RESTORE];
 
+/// Full canonical VCS revision recorded at build time (40-hex for git), or `""`
+/// when built outside a checkout.
+pub const BUILD_REVISION: &str = env!("G3D_BUILD_REVISION");
+
+/// True when this binary was built from a checkout with uncommitted changes.
+pub const LOCAL_CHANGES: bool = matches!(env!("G3D_BUILD_LOCAL_CHANGES").as_bytes(), b"true");
+
+/// Human-readable version string (`"<version> <short-rev>[-dirty]"` when a
+/// revision was recorded, else `"<version>"`).
+pub const DISPLAY_VERSION: &str = env!("G3D_BUILD_DISPLAY_VERSION");
+
+/// Structured build metadata shared by `g3d` and `g3d-termd`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub proto: [u32; 2],
+    /// Full canonical VCS revision recorded at build time (40-hex for git),
+    /// or empty when built outside a checkout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build_revision: String,
+    /// True when built from a working tree with uncommitted changes.
+    #[serde(default)]
+    pub local_changes: bool,
+}
+
+impl BuildInfo {
+    /// Build metadata for this binary.
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            proto: g3d_wire::PROTO,
+            build_revision: BUILD_REVISION.to_owned(),
+            local_changes: LOCAL_CHANGES,
+        }
+    }
+
+    /// Formats `<version> <short-rev>[-dirty]`, or `<version>` when no VCS
+    /// revision was recorded.
+    pub fn display_version(&self) -> String {
+        if self.build_revision.is_empty() {
+            return self.version.clone();
+        }
+        let short: String = self.build_revision.chars().take(7).collect();
+        if self.local_changes { format!("{} {short}-dirty", self.version) } else { format!("{} {short}", self.version) }
+    }
+}
+
 /// Structured output of `g3d capabilities --json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClientCapabilities {
@@ -42,6 +91,13 @@ pub struct ClientCapabilities {
     pub version: String,
     #[serde(default)]
     pub proto: [u32; 2],
+    /// Full canonical VCS revision recorded at build time (40-hex for git),
+    /// or empty when built outside a checkout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build_revision: String,
+    /// True when this binary was built from a working tree with uncommitted changes.
+    #[serde(default)]
+    pub local_changes: bool,
     pub capabilities: Vec<String>,
 }
 
@@ -51,6 +107,8 @@ impl ClientCapabilities {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             proto: g3d_wire::PROTO,
+            build_revision: BUILD_REVISION.to_owned(),
+            local_changes: LOCAL_CHANGES,
             capabilities: CLIENT_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -58,5 +116,47 @@ impl ClientCapabilities {
     /// Returns true if `cap` is advertised in `self.capabilities`.
     pub fn has(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_info_display_version_formats_clean_dirty_and_untracked() {
+        let clean = BuildInfo {
+            version: "0.1.0".into(),
+            proto: g3d_wire::PROTO,
+            build_revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            local_changes: false,
+        };
+        assert_eq!(clean.display_version(), "0.1.0 0123456");
+
+        let dirty = BuildInfo { local_changes: true, ..clean.clone() };
+        assert_eq!(dirty.display_version(), "0.1.0 0123456-dirty");
+
+        let no_vcs = BuildInfo { build_revision: String::new(), local_changes: false, ..clean };
+        assert_eq!(no_vcs.display_version(), "0.1.0");
+    }
+
+    #[test]
+    fn client_capabilities_backwards_compat_and_build_revision_round_trip() {
+        let old: ClientCapabilities =
+            serde_json::from_str(r#"{"version":"0.1.0","proto":[1,10],"capabilities":["fd"]}"#).unwrap();
+        assert_eq!(old.build_revision, "");
+        assert!(!old.local_changes);
+        assert!(old.has(CAP_FD));
+
+        let cur = ClientCapabilities::current();
+        assert_eq!(cur.build_revision, BUILD_REVISION);
+        assert_eq!(cur.local_changes, LOCAL_CHANGES);
+        assert_eq!(cur.build_revision.len(), 40, "expected 40-hex git SHA in checkout: {:?}", cur.build_revision);
+        assert!(cur.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(BuildInfo::current().display_version(), DISPLAY_VERSION);
+
+        let raw = serde_json::to_string(&cur).unwrap();
+        let decoded: ClientCapabilities = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, cur);
     }
 }

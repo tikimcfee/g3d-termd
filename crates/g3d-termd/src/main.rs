@@ -33,8 +33,14 @@ use std::time::Duration;
 pub const VERSION: &str = concat!("g3d-termd/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Parser, Clone)]
-#[command(name = "g3d-termd", version, about = "The termd terminal daemon")]
+#[command(name = "g3d-termd", disable_version_flag = true, about = "The termd terminal daemon")]
 pub struct Args {
+    /// Print version and build revision, then exit.
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+    /// With --version: output version and build revision as JSON.
+    #[arg(long = "json", requires = "version")]
+    json: bool,
     /// The namespace: its socket is <runtime dir>/g3d/termd-<ns>.sock.
     #[arg(long)]
     ns: Option<String>,
@@ -279,6 +285,33 @@ fn check(args: &Args) {
 
 fn main() {
     let args = Args::parse();
+    if args.version {
+        let info = g3d::BuildInfo::current();
+        if args.json {
+            #[derive(serde::Serialize)]
+            struct DaemonVersionJson {
+                daemon: &'static str,
+                version: String,
+                proto: [u32; 2],
+                hold: [u64; 2],
+                #[serde(skip_serializing_if = "String::is_empty")]
+                build_revision: String,
+                local_changes: bool,
+            }
+            let out = DaemonVersionJson {
+                daemon: VERSION,
+                version: info.version,
+                proto: info.proto,
+                hold: g3d_hold::HOLD,
+                build_revision: info.build_revision,
+                local_changes: info.local_changes,
+            };
+            println!("{}", serde_json::to_string(&out).expect("version serialize"));
+        } else {
+            println!("g3d-termd {}", info.display_version());
+        }
+        return;
+    }
     check(&args);
     let (ns, socket, log_path) = paths(&args);
     if let Some(fd) = args.check_holder_record {

@@ -8673,3 +8673,39 @@ fn owner_abandon_drains_flooding_program_for_clean_exit() {
     assert_eq!(res["hup"], 1, "expected exactly 1 SIGHUP: {res:?}");
     assert_eq!(res["term"], 0, "clean exit before TERM escalation: {res:?}");
 }
+
+#[test]
+fn daemon_version_and_json_report_build_revision_offline() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_g3d-termd");
+
+    let plain = Command::new(bin)
+        .env("G3D_TERMD_SOCKET", "/nonexistent/ver-ignored.sock")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "g3d-termd --version failed: {}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), format!("g3d-termd {}", g3d::DISPLAY_VERSION));
+
+    let json = Command::new(bin)
+        .env("G3D_TERMD_SOCKET", "/nonexistent/ver-ignored.sock")
+        .args(["--version", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "g3d-termd --version --json failed: {}", String::from_utf8_lossy(&json.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).expect("valid version JSON");
+    assert_eq!(v["daemon"].as_str(), Some(concat!("g3d-termd/", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(v["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(v["proto"], serde_json::json!(g3d_wire::PROTO));
+    assert_eq!(v["hold"], serde_json::json!(g3d_hold::HOLD));
+    assert_eq!(v["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+    assert_eq!(v["local_changes"].as_bool(), Some(g3d::LOCAL_CHANGES));
+    assert_eq!(g3d::BUILD_REVISION.len(), 40);
+
+    // `--json` alone without `--version` is rejected by clap.
+    let bad = Command::new(bin).arg("--json").stdin(Stdio::null()).output().unwrap();
+    assert!(!bad.status.success(), "--json without --version must fail");
+}

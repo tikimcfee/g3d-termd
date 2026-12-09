@@ -4342,7 +4342,7 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         t.join().unwrap();
     }
 
-    // 8. `g3d capabilities` and `g3d capabilities --json` work without any daemon or socket.
+    // 8. `g3d capabilities`, `g3d capabilities --json`, and `g3d --version` work without any daemon or socket.
     {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
         scrub_attach_env(&mut cmd);
@@ -4352,6 +4352,13 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         let caps: g3d::ClientCapabilities = serde_json::from_slice(&out.stdout).expect("valid capabilities JSON");
         assert_eq!(caps, g3d::ClientCapabilities::current());
         assert_eq!(caps.proto, g3d_wire::PROTO);
+        assert_eq!(caps.build_revision, g3d::BUILD_REVISION);
+        assert_eq!(caps.local_changes, g3d::LOCAL_CHANGES);
+        assert_eq!(caps.build_revision.len(), 40, "expected 40-hex git SHA: {:?}", caps.build_revision);
+        assert!(caps.build_revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        let raw_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(raw_json["build_revision"].as_str(), Some(g3d::BUILD_REVISION));
+        assert_eq!(raw_json["local_changes"].as_bool(), Some(g3d::LOCAL_CHANGES));
         assert!(caps.has(g3d::CAP_FD));
         assert!(caps.has(g3d::CAP_FD_LIVE_EXIT));
         assert!(caps.has(g3d::CAP_IF_VACANT));
@@ -4364,5 +4371,12 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         assert!(out_plain.status.success(), "capabilities failed: {}", String::from_utf8_lossy(&out_plain.stderr));
         let lines: Vec<&str> = std::str::from_utf8(&out_plain.stdout).unwrap().lines().collect();
         assert_eq!(lines, g3d::CLIENT_CAPABILITIES);
+
+        let mut cmd_ver = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd_ver);
+        cmd_ver.env("G3D_TERMD_SOCKET", "/nonexistent/caps-ignored.sock");
+        let out_ver = cmd_ver.args(["--version"]).stdin(Stdio::null()).output().unwrap();
+        assert!(out_ver.status.success(), "g3d --version failed: {}", String::from_utf8_lossy(&out_ver.stderr));
+        assert_eq!(String::from_utf8_lossy(&out_ver.stdout).trim(), format!("g3d {}", g3d::DISPLAY_VERSION));
     }
 }

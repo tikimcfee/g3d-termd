@@ -31,7 +31,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "g3d", version, about = "Attach to, watch and manage g3d-termd terminals")]
+#[command(name = "g3d", version = g3d::DISPLAY_VERSION, about = "Attach to, watch and manage g3d-termd terminals")]
 struct Cli {
     /// The daemon's namespace (default: the daemon of the terminal this runs in, by
     /// $G3D_TERMD_SOCKET, else "default").
@@ -206,7 +206,7 @@ enum Cmd {
         #[arg(long)]
         interval: Option<u64>,
     },
-    /// Print this g3d binary's client capabilities (no daemon or tty contact).
+    /// Print this g3d binary's client capabilities and build revision (no daemon or tty contact).
     Capabilities {
         /// Output as JSON.
         #[arg(long)]

@@ -1,0 +1,72 @@
+# AGENTS.md — termd for agents
+
+termd is a terminal multiplexer daemon: `g3d-termd` holds PTYs, process trees and one
+libghostty-vt emulator per terminal; `g3d` is its client; `docs/PROTOCOL.md` is the public wire.
+Rust only, Linux and macOS. Read `docs/DESIGN.md` before changing a subsystem; it names the
+section each part is designed in.
+
+## Layout
+
+```
+Cargo.toml            workspace (members crates/*): shared versions, the libghostty-rs pin
+.cargo/config.toml    points libghostty-vt-sys at vendor/ (relative paths), caps build jobs
+crates/
+  g3d-wire/           the protocol: frame codec, op/event types, query filter. No I/O.
+                      Its tests read PROTOCOL.md's hex examples and error table straight
+                      out of the doc (include_str), so the doc and the codec can't drift.
+  g3d-hold/           the holder: the shells' parent, their PTY fds, the screen store,
+                      brain supervision, the holder record (tests/fixtures/holder-record-v1.bin)
+  g3d-termd/          the daemon binary: holder entry + the brain (owner threads, libghostty,
+                      the socket server, status, env, keys, paste, mouse)
+    tests/            integration tests, each against a private daemon (tests/common/)
+  g3d/                client library (client, start, paths) + the `g3d` binary
+  g3d-vendor/         the minisign check tools/vendor.sh runs on each download
+tools/vendor.sh       fill vendor/ (gitignored) with libghostty-vt + Zig, verified
+docs/                 PROTOCOL.md (public), DESIGN.md, MACOS.md, CHECKS.md
+Makefile              `make` = release build + install into G3D_BIN_DIR; `make check`
+```
+
+Known clients outside this repository: rmuxai's `agent-termd` (its terminal backend, on the
+`g3d` and `g3d-wire` crates by git rev) and glyph3d-rs's `termd-client` (its own codec). A change
+to the wire or to those crates' public API is a change for them too.
+
+## How to test
+
+From the repository root (`docs/CHECKS.md` has what each suite covers):
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features g3d-termd/test-hooks -- -D warnings
+cargo test --workspace --features g3d-termd/test-hooks
+```
+
+- The daemon's tests need `--features g3d-termd/test-hooks`; without it they fail loud saying so.
+  Release builds (`make`) never have the hooks.
+- A bare `cargo build` before `vendor/` exists fails inside libghostty-vt-sys's build script
+  ("GHOSTTY_SOURCE_DIR does not contain build.zig"): run `tools/vendor.sh` (or `make`) once.
+- Builds are heavy (libghostty's Zig build): keep `CARGO_BUILD_JOBS` at 8 or below.
+- To build without replacing the installed binaries: `G3D_BIN_DIR=$PWD/bin make`.
+
+## The scratch-daemon rule
+
+A daemon started for a test, by a test or by hand, never shares a namespace or socket with a
+person's live daemons. `g3d stop` ends every shell in a namespace.
+
+- Give it its own directory and namespace: `G3D_TERMD_DIR=/tmp/<short> g3d --ns <name> new …`
+  (and the same `G3D_TERMD_DIR` and `--ns` for every `g3d` call against it). `G3D_TERMD_DIR` moves
+  the socket and log there.
+- Keep the socket path under 100 bytes: `g3d-termd` refuses a longer one at start (macOS caps a
+  Unix socket path at 104). That is why it is `/tmp/<short>`, not a deep temporary directory.
+- Stop it when done: `G3D_TERMD_DIR=/tmp/<short> g3d --ns <name> stop`.
+- The cargo tests already do this (a private socket under `CARGO_TARGET_TMPDIR` per daemon).
+
+## Conventions
+
+- `docs/PROTOCOL.md` is the contract: if the daemon and the page disagree, the daemon has a bug.
+  A wire change bumps the protocol minor there and in `g3d-wire`; the hold protocol (holder ↔
+  brain) is versioned separately (`g3d_hold::HOLD`).
+- No compatibility shims or aliases: rename cleanly and update every caller in the same change.
+- Fail loud at seams: a fallback logs its true cause and what it degraded from.
+- `rustfmt.toml`: 120 columns.
+- No machine names or personal home paths in tracked files; fixtures use neutral names.

@@ -3706,9 +3706,10 @@ fn fd_flag_after_transport_preamble_ls_new_attach_and_ignores_env() {
     }
 }
 
-/// `g3d --fd <N>` exit codes: 75 (`EX_TEMPFAIL`) on `ERROR restart` or abrupt stream EOF (both
-/// mid-session and during `HELLO`), 0 on `Event::Closed` and `ERROR exiting`, and 1 on
-/// `ERROR brain_failed` — always restoring cooked mode on PTY exit.
+/// `g3d --fd <N>` exit codes: 75 (`EX_TEMPFAIL`) on `ERROR restart` or abrupt stream EOF after
+/// reaching Live (`attach`, `watch`, `status --follow`), 76 (`EX_PROTOCOL`) before Live (e.g.
+/// during `HELLO`), 0 on `Event::Closed` and `ERROR exiting`, and 1 on `ERROR brain_failed` —
+/// always restoring cooked mode on PTY exit.
 #[test]
 fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
     use g3d_wire::frame::{self, ty};
@@ -3748,8 +3749,40 @@ fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
         let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
         assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on exit 75: {modes:?}");
         assert!(
-            String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            String::from_utf8_lossy(&o.seen).contains("connection lost; the caller may reconnect"),
             "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        assert!(
+            !String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            "old wording must be gone; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+    }
+
+    // 1b. Abrupt stream EOF mid-session on `g3d --fd <N> watch a` -> exit 75 + cooked mode restored.
+    {
+        let (fd, proxy) = StreamProxy::dial(&d.socket);
+        let mut o = spawn_outer_fd(fd.as_fd(), &["watch", "a"], 80, 24, |_| {});
+        drop(fd);
+        o.expect_poll(b"READY", 5);
+        proxy.cut();
+        assert_eq!(
+            o.wait_exit_event(5).code(),
+            Some(g3d::EXIT_RECONNECT),
+            "abrupt EOF on --fd watch must exit 75; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
+        assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on exit 75: {modes:?}");
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("connection lost; the caller may reconnect"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        assert!(
+            !String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            "old wording must be gone; seen: {:?}",
             String::from_utf8_lossy(&o.seen)
         );
     }
@@ -3839,8 +3872,13 @@ fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
         let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
         assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on restart: {modes:?}");
         assert!(
-            String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            String::from_utf8_lossy(&o.seen).contains("connection lost; the caller may reconnect"),
             "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        assert!(
+            !String::from_utf8_lossy(&o.seen).contains("cannot reconnect over --fd"),
+            "old wording must be gone; seen: {:?}",
             String::from_utf8_lossy(&o.seen)
         );
         assert_eq!(st_child.wait().unwrap().code(), Some(75), "ERROR restart on --fd status --follow must exit 75");
@@ -3980,17 +4018,351 @@ fn fd_flag_exit_codes_restart_eof_closed_and_exiting() {
         t.join().unwrap();
     }
 
-    //    (d) Abrupt EOF during `HELLO` -> exit 75 (caller should redial).
-    for args in [&["ls"][..], &["attach", "mock"]] {
+    //    (d) Abrupt EOF during `HELLO` (before Live) -> exit 76 (`EXIT_RECONNECT_PRE_LIVE`).
+    for (args, quiet) in [
+        (&["ls"][..], false),
+        (&["attach", "mock"][..], false),
+        (&["watch", "mock"][..], false),
+        (&["status", "--follow", "--json"][..], true),
+    ] {
         let (client_fd, srv) = UnixStream::pair().unwrap();
         drop(srv);
         let out = run_g3d_fd(client_fd.as_fd(), args, |_| {});
         drop(client_fd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
-            Some(75),
-            "EOF during HELLO on --fd {args:?} must exit 75; stderr: {}",
+            Some(g3d::EXIT_RECONNECT_PRE_LIVE),
+            "EOF during HELLO on --fd {args:?} must exit 76; stderr: {stderr}"
+        );
+        if !quiet {
+            assert!(
+                stderr.contains("connection lost; the caller may reconnect"),
+                "missing reworded message on --fd {args:?}: {stderr:?}"
+            );
+            assert!(
+                !stderr.contains("cannot reconnect over --fd"),
+                "old wording must be gone on --fd {args:?}: {stderr:?}"
+            );
+        }
+    }
+}
+
+/// Deterministic wire-level verification of the exact Live boundary (`75` vs `76`) across `attach`,
+/// `watch`, `attach --take --restore` (1.8 fallback `list`), and `status --follow`, plus
+/// `g3d capabilities [--json]`.
+#[test]
+fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
+    use g3d_wire::frame::{self, ty};
+    use rustix::termios::LocalModes;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let read_one = |s: &mut UnixStream, dec: &mut FrameDecoder, buf: &mut [u8]| -> Frame {
+        loop {
+            if let Some(f) = dec.next_frame().unwrap() {
+                return f;
+            }
+            let n = s.read(buf).unwrap();
+            assert!(n > 0, "unexpected EOF from g3d");
+            dec.feed(&buf[..n]);
+        }
+    };
+    let make_welcome = |features: Vec<&str>| Welcome {
+        proto: PROTO,
+        daemon: "mock".into(),
+        engine: "mock".into(),
+        ns: None,
+        pid: Some(1),
+        features: features.into_iter().map(str::to_owned).collect(),
+        max_frame: 16 * 1024 * 1024,
+        instance: Some("inst-1".into()),
+        generation: Some(1),
+        holder: None,
+        conn: Some(1),
+    };
+
+    // 1. Live starts strictly at `WELCOME` + `subscribe` ok (even before any `REPAINT`):
+    //    immediate `ERROR restart` right after `subscribe` REPLY ok exits 75 and restores tty.
+    {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec!["status"]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sub_f = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sub_f.payload).unwrap();
+            let sub_body = SubscribeReply {
+                handle: 1,
+                seq: 0,
+                cols: 80,
+                rows: 24,
+                role: Role::Attach,
+                owner_seq: Some(1),
+                transient: None,
+                lease: None,
+                generation: Some(1),
+                created_at: Some(1),
+            };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sub_body }))
+                .unwrap();
+            // Send ERROR restart immediately without sending REPAINT.
+            let err = WireError::new(code::RESTART, "engine upgrading");
+            srv.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        });
+        let mut o = spawn_outer_fd(client_fd.as_fd(), &["attach", "mock"], 80, 24, |_| {});
+        drop(client_fd);
+        assert_eq!(
+            o.wait_exit_event(5).code(),
+            Some(g3d::EXIT_RECONNECT),
+            "ERROR restart immediately after subscribe ok must exit 75; seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        let modes = rustix::termios::tcgetattr(&o.master).unwrap().local_modes;
+        assert!(modes.contains(LocalModes::ICANON | LocalModes::ECHO), "tty not restored on exit 75: {modes:?}");
+        assert!(
+            String::from_utf8_lossy(&o.seen).contains("connection lost; the caller may reconnect"),
+            "seen: {:?}",
+            String::from_utf8_lossy(&o.seen)
+        );
+        t.join().unwrap();
+    }
+
+    // 2. `status --follow --json`: Live starts at `WELCOME` + `status_follow` ok (even before the
+    //    first `Event::Status` frame) -> `ERROR restart` exits 75.
+    {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec!["status"]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sf = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sf.payload).unwrap();
+            let sf_body = StatusFollowReply { interval_ms: 250 };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &ReplyOk { req: req.req, ok: true, body: &sf_body }))
+                .unwrap();
+            let err = WireError::new(code::RESTART, "engine upgrading");
+            srv.write_all(&frame::encode_json(ty::ERROR, 0, &err)).unwrap();
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["status", "--follow", "--json"], |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(g3d::EXIT_RECONNECT),
+            "ERROR restart immediately after status_follow ok must exit 75; stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        t.join().unwrap();
+    }
+
+    // 3. `ERROR restart` during `HELLO` -> exit 76 across `attach`, `watch`, `status --follow`.
+    for (args, quiet) in [
+        (&["attach", "mock"][..], false),
+        (&["watch", "mock"][..], false),
+        (&["status", "--follow", "--json"][..], true),
+    ] {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let err = WireError::new(code::RESTART, "engine upgrading");
+            let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), args, |_| {});
+        drop(client_fd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(g3d::EXIT_RECONNECT_PRE_LIVE),
+            "ERROR restart during HELLO on {args:?} must exit 76; stderr: {stderr}"
+        );
+        if !quiet {
+            assert!(stderr.contains("connection lost; the caller may reconnect"), "stderr: {stderr:?}");
+            assert!(!stderr.contains("cannot reconnect over --fd"), "stderr: {stderr:?}");
+        }
+        t.join().unwrap();
+    }
+
+    // 4. After `WELCOME`, EOF or `ERROR restart` during `subscribe` (`attach` and `watch`) -> exit 76.
+    for args in [&["attach", "mock"][..], &["watch", "mock"][..]] {
+        for send_restart in [false, true] {
+            let (client_fd, mut srv) = UnixStream::pair().unwrap();
+            let w = make_welcome(vec!["status"]);
+            let t = std::thread::spawn(move || {
+                let mut dec = FrameDecoder::default();
+                let mut buf = [0u8; 4096];
+                assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+                srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+                let _sub = read_one(&mut srv, &mut dec, &mut buf);
+                if send_restart {
+                    let err = WireError::new(code::RESTART, "engine upgrading");
+                    let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+                }
+                // Otherwise drop srv for abrupt EOF.
+            });
+            let out = run_g3d_fd(client_fd.as_fd(), args, |_| {});
+            drop(client_fd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(g3d::EXIT_RECONNECT_PRE_LIVE),
+                "pre-Live subscribe failure (restart={send_restart}) on {args:?} must exit 76; stderr: {stderr}"
+            );
+            assert!(stderr.contains("connection lost; the caller may reconnect"), "stderr: {stderr:?}");
+            t.join().unwrap();
+        }
+    }
+
+    // 5. After `WELCOME` (simulated 1.8 daemon without `transient_take`), EOF or `ERROR restart`
+    //    on pre-subscribe `Op::List` (`attach --take --restore`) -> exit 76.
+    for send_restart in [false, true] {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec![]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let list_f = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&list_f.payload).unwrap();
+            assert!(matches!(req.op, Op::List), "expected pre-subscribe Op::List, got {:?}", req.op);
+            if send_restart {
+                let err = WireError::new(code::RESTART, "engine upgrading");
+                let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+            }
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["attach", "mock", "--take", "--restore"], |_| {});
+        drop(client_fd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(g3d::EXIT_RECONNECT_PRE_LIVE),
+            "1.8 pre-subscribe Op::List failure (restart={send_restart}) must exit 76; stderr: {stderr}"
+        );
+        assert!(stderr.contains("connection lost; the caller may reconnect"), "stderr: {stderr:?}");
+        t.join().unwrap();
+    }
+
+    // 6. After `WELCOME`, EOF or `ERROR restart` on `Op::StatusFollow` -> exit 76.
+    for send_restart in [false, true] {
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec!["status"]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let _sf = read_one(&mut srv, &mut dec, &mut buf);
+            if send_restart {
+                let err = WireError::new(code::RESTART, "engine upgrading");
+                let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+            }
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["status", "--follow", "--json"], |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(g3d::EXIT_RECONNECT_PRE_LIVE),
+            "pre-Live status_follow failure (restart={send_restart}) must exit 76; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t.join().unwrap();
+    }
+
+    // 7. Non-reconnectable pre-Live errors keep their existing codes:
+    //    `owned` -> 4, `no_terminal` -> 1, `exiting` on HELLO or subscribe -> 0.
+    {
+        // (a) `owned` on `attach --take --if-vacant` -> 4.
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec!["take_if_vacant"]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sub_f = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sub_f.payload).unwrap();
+            let reply = ReplyErr { req: req.req, ok: false, error: WireError::new(code::OWNED, "already owned") };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &reply)).unwrap();
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["attach", "mock", "--take", "--if-vacant"], |_| {});
+        drop(client_fd);
+        assert_eq!(out.status.code(), Some(4), "owned must still exit 4: {}", String::from_utf8_lossy(&out.stderr));
+        t.join().unwrap();
+    }
+    {
+        // (b) `no_terminal` on `subscribe` -> 1.
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec![]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+            let sub_f = read_one(&mut srv, &mut dec, &mut buf);
+            let req: Request = serde_json::from_slice(&sub_f.payload).unwrap();
+            let reply = ReplyErr { req: req.req, ok: false, error: WireError::new(code::NO_TERMINAL, "missing") };
+            srv.write_all(&frame::encode_json(ty::REPLY, 0, &reply)).unwrap();
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["attach", "mock"], |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "no_terminal must still exit 1: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t.join().unwrap();
+    }
+    for on_subscribe in [false, true] {
+        // (c) `ERROR exiting` during `HELLO` or `subscribe` -> 0.
+        let (client_fd, mut srv) = UnixStream::pair().unwrap();
+        let w = make_welcome(vec![]);
+        let t = std::thread::spawn(move || {
+            let mut dec = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            assert_eq!(read_one(&mut srv, &mut dec, &mut buf).ty, ty::HELLO);
+            if on_subscribe {
+                srv.write_all(&frame::encode_json(ty::WELCOME, 0, &w)).unwrap();
+                let _sub = read_one(&mut srv, &mut dec, &mut buf);
+            }
+            let err = WireError::new(code::EXITING, "namespace leaving: stop");
+            let _ = srv.write_all(&frame::encode_json(ty::ERROR, 0, &err));
+        });
+        let out = run_g3d_fd(client_fd.as_fd(), &["attach", "mock"], |_| {});
+        drop(client_fd);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "ERROR exiting (on_subscribe={on_subscribe}) must exit 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t.join().unwrap();
+    }
+
+    // 8. `g3d capabilities` and `g3d capabilities --json` work without any daemon or socket.
+    {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd);
+        cmd.env("G3D_TERMD_SOCKET", "/nonexistent/caps-ignored.sock");
+        let out = cmd.args(["capabilities", "--json"]).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "capabilities --json failed: {}", String::from_utf8_lossy(&out.stderr));
+        let caps: g3d::ClientCapabilities = serde_json::from_slice(&out.stdout).expect("valid capabilities JSON");
+        assert_eq!(caps, g3d::ClientCapabilities::current());
+        assert_eq!(caps.proto, g3d_wire::PROTO);
+        assert!(caps.has(g3d::CAP_FD));
+        assert!(caps.has(g3d::CAP_FD_LIVE_EXIT));
+        assert!(caps.has(g3d::CAP_IF_VACANT));
+        assert!(caps.has(g3d::CAP_RESTORE));
+
+        let mut cmd_plain = Command::new(env!("CARGO_BIN_EXE_g3d"));
+        scrub_attach_env(&mut cmd_plain);
+        cmd_plain.env("G3D_TERMD_SOCKET", "/nonexistent/caps-ignored.sock");
+        let out_plain = cmd_plain.args(["capabilities"]).stdin(Stdio::null()).output().unwrap();
+        assert!(out_plain.status.success(), "capabilities failed: {}", String::from_utf8_lossy(&out_plain.stderr));
+        let lines: Vec<&str> = std::str::from_utf8(&out_plain.stdout).unwrap().lines().collect();
+        assert_eq!(lines, g3d::CLIENT_CAPABILITIES);
     }
 }

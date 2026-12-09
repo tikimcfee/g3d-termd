@@ -13,11 +13,13 @@
 //!   g3d kill <id> [--signal HUP|TERM|KILL]
 //!   g3d upgrade [--binary PATH] [--holder [--rescue]]
 //!   g3d status [--json] [--follow [--interval MS]]
+//!   g3d capabilities [--json]
 //!   g3d stop
 
 use clap::{Parser, Subcommand};
 use g3d::client::{Client, ClientError, Probe};
 use g3d::start::{self, Reconnect, Target};
+use g3d::{ClientCapabilities, EXIT_RECONNECT, EXIT_RECONNECT_PRE_LIVE};
 use g3d_wire::frame::{self, ty};
 use g3d_wire::*;
 use rustix::termios::{self, OptionalActions, Termios};
@@ -39,8 +41,9 @@ struct Cli {
     #[arg(long, global = true, conflicts_with = "ns")]
     socket: Option<PathBuf>,
     /// An already-connected stream socket fd (>= 3) handed in by a caller (after consuming any
-    /// transport preamble). Starts directly at HELLO, ignores $G3D_TERMD_SOCKET, and cannot
-    /// reconnect (exits 75 on ERROR restart or EOF).
+    /// transport preamble). Starts directly at HELLO, ignores $G3D_TERMD_SOCKET, and exits 75
+    /// (lost after Live) or 76 (failed before Live) on ERROR restart or stream EOF so the caller
+    /// may reconnect.
     #[arg(long, global = true, value_parser = clap::value_parser!(i32).range(3..), conflicts_with_all = ["ns", "socket"])]
     fd: Option<i32>,
     /// attach, watch and status --follow ride a restart of termd's engine (a crash, an upgrade)
@@ -88,7 +91,7 @@ enum Cmd {
     },
     /// Attach this terminal: see the screen, type into it.
     #[command(
-        after_help = "Exit codes:\n  0    detached cleanly (Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP; on 1.9 --restore, an unconfirmed detach still exits 0 because EOF restores), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error; or 1.8 --take --restore fallback resize failed or was not confirmed (2nd chord, stdin EOF, 2nd SIGTERM, SIGHUP, or connection drop before reply)\n  2    invalid command-line arguments (or option unsupported by an older daemon)\n  3    ownership demotion (--take: another client took the terminal)\n  4    already owned (--take --if-vacant: another client owns the terminal)\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)\n  101  internal panic (tty restored)"
+        after_help = "Exit codes:\n  0    detached cleanly (Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP; on 1.9 --restore, an unconfirmed detach still exits 0 because EOF restores), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error; or 1.8 --take --restore fallback resize failed or was not confirmed (2nd chord, stdin EOF, 2nd SIGTERM, SIGHUP, or connection drop before reply)\n  2    invalid command-line arguments (or option unsupported by an older daemon)\n  3    ownership demotion (--take: another client took the terminal)\n  4    already owned (--take --if-vacant: another client owns the terminal)\n  75   connection lost after reaching Live (--fd: ERROR restart or stream EOF after WELCOME and subscribe; the caller may reconnect)\n  76   connection failed before reaching Live (--fd: ERROR restart or stream EOF during HELLO, pre-subscribe list, or subscribe; the caller may reconnect)\n  101  internal panic (tty restored)"
     )]
     Attach {
         id: String,
@@ -111,7 +114,7 @@ enum Cmd {
     },
     /// Watch a terminal without typing into it.
     #[command(
-        after_help = "Exit codes:\n  0    stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)\n  101  internal panic (tty restored)"
+        after_help = "Exit codes:\n  0    stopped watching (Ctrl-C, Ctrl-\\ Ctrl-\\, EOF, SIGTERM, or SIGHUP), terminal exited, or namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   connection lost after reaching Live (--fd: ERROR restart or stream EOF after WELCOME and subscribe; the caller may reconnect)\n  76   connection failed before reaching Live (--fd: ERROR restart or stream EOF during HELLO or subscribe; the caller may reconnect)\n  101  internal panic (tty restored)"
     )]
     Watch {
         id: String,
@@ -190,7 +193,7 @@ enum Cmd {
     Stop,
     /// The daemon, its terminals and recent errors: one document from the daemon, rendered.
     #[command(
-        after_help = "Exit codes:\n  0    completed, or (with --follow) namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   reconnect required (--fd: daemon sent ERROR restart or the stream closed; redial and re-exec)"
+        after_help = "Exit codes:\n  0    completed, or (with --follow) namespace left (exiting)\n  1    connection, daemon, or I/O error\n  2    invalid command-line arguments\n  75   connection lost after reaching Live (--fd --follow: ERROR restart or stream EOF after WELCOME and status_follow; the caller may reconnect)\n  76   connection failed before reaching Live (--fd: ERROR restart or stream EOF during HELLO, status, or status_follow; the caller may reconnect)"
     )]
     Status {
         /// The document as JSON (with --follow: one per line).
@@ -202,6 +205,12 @@ enum Cmd {
         /// With --follow: the least time between two documents, in ms (the daemon clamps it).
         #[arg(long)]
         interval: Option<u64>,
+    },
+    /// Print this g3d binary's client capabilities (no daemon or tty contact).
+    Capabilities {
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Replace the daemon's engine (its brain) without ending any terminal. With the brain
     /// failed, retries it now (SIGHUP to the holder).
@@ -237,10 +246,12 @@ impl Source {
     }
 }
 
-/// Exit status when `g3d --fd` sees `ERROR restart` or an abrupt stream drop (EOF, reset, or
-/// broken pipe): `--fd` cannot reconnect on its own, so a caller (such as a remote attach wrapper)
-/// should redial and re-exec. Matches BSD `<sysexits.h>` `EX_TEMPFAIL`.
-const EXIT_RECONNECT: i32 = 75;
+/// Whether a `--fd` session has reached Live (`WELCOME` + `subscribe`/`status_follow` ok).
+#[derive(Clone, Copy)]
+enum FdPhase {
+    PreLive,
+    Live,
+}
 
 fn is_reconnectable_err(e: &ClientError) -> bool {
     match e {
@@ -253,7 +264,7 @@ fn is_reconnectable_err(e: &ClientError) -> bool {
     }
 }
 
-fn exit_fd_err(fd: i32, e: &ClientError, exiting_ok: bool, quiet: bool) -> ! {
+fn exit_fd_err(fd: i32, e: &ClientError, exiting_ok: bool, quiet: bool, phase: FdPhase) -> ! {
     if exiting_ok && e.code() == Some(code::EXITING) {
         if !quiet {
             eprintln!("g3d: {e}");
@@ -262,16 +273,20 @@ fn exit_fd_err(fd: i32, e: &ClientError, exiting_ok: bool, quiet: bool) -> ! {
     }
     if is_reconnectable_err(e) {
         if !quiet {
-            eprintln!("g3d: fd {fd}: {e} (cannot reconnect over --fd)");
+            eprintln!("g3d: fd {fd}: {e} (connection lost; the caller may reconnect)");
         }
-        std::process::exit(EXIT_RECONNECT);
+        let code = match phase {
+            FdPhase::Live => EXIT_RECONNECT,
+            FdPhase::PreLive => EXIT_RECONNECT_PRE_LIVE,
+        };
+        std::process::exit(code);
     }
     die(format!("fd {fd}: {e}"))
 }
 
 fn req_err(src: &Source, e: ClientError) -> ! {
     match src {
-        Source::Fd(fd) => exit_fd_err(*fd, &e, false, false),
+        Source::Fd(fd) => exit_fd_err(*fd, &e, false, false, FdPhase::PreLive),
         Source::Target(_) => die(e),
     }
 }
@@ -295,12 +310,25 @@ fn connect(target: &Target) -> Client {
 fn connect_source(src: &Source, exiting_ok: bool, quiet: bool) -> Client {
     match src {
         Source::Target(target) => connect(target),
-        Source::Fd(fd) => Client::from_fd(*fd, "g3d").unwrap_or_else(|e| exit_fd_err(*fd, &e, exiting_ok, quiet)),
+        Source::Fd(fd) => {
+            Client::from_fd(*fd, "g3d").unwrap_or_else(|e| exit_fd_err(*fd, &e, exiting_ok, quiet, FdPhase::PreLive))
+        }
     }
 }
 
 fn main() {
     let cli = Cli::parse();
+    if let Cmd::Capabilities { json } = cli.cmd {
+        let caps = ClientCapabilities::current();
+        if json {
+            println!("{}", serde_json::to_string(&caps).expect("capabilities serialize"));
+        } else {
+            for cap in &caps.capabilities {
+                println!("{cap}");
+            }
+        }
+        return;
+    }
     let window = Duration::from_secs(cli.reconnect_window);
     let src = if let Some(fd) = cli.fd {
         Source::Fd(fd)
@@ -476,6 +504,7 @@ fn main() {
             let mut c = connect_source(&src, false, false);
             let _: Empty = c.request(Op::Stop).unwrap_or_else(|e| req_err(&src, e));
         }
+        Cmd::Capabilities { .. } => unreachable!("handled before source resolution"),
         Cmd::Upgrade { binary, holder, rescue } => match &src {
             Source::Target(target) => upgrade(target, binary, holder, rescue),
             Source::Fd(_) => {
@@ -1118,7 +1147,7 @@ fn attach(src: &Source, id: &str, opts: AttachOpts, detach: u8, window: Duration
             Ok(l) => l.terminals.into_iter().find(|t| t.id == id).map(|t| (t.cols, t.rows)),
             Err(e) => match src {
                 Source::Fd(fd) if e.code() == Some(code::EXITING) || is_reconnectable_err(&e) => {
-                    exit_fd_err(*fd, &e, true, false);
+                    exit_fd_err(*fd, &e, true, false, FdPhase::PreLive);
                 }
                 _ => None,
             },
@@ -1141,7 +1170,7 @@ fn attach(src: &Source, id: &str, opts: AttachOpts, detach: u8, window: Duration
             std::process::exit(EXIT_OWNED);
         }
         Err(e) => match src {
-            Source::Fd(fd) => exit_fd_err(*fd, &e, true, false),
+            Source::Fd(fd) => exit_fd_err(*fd, &e, true, false, FdPhase::PreLive),
             Source::Target(_) => die(e),
         },
     };
@@ -1262,7 +1291,10 @@ fn attach(src: &Source, id: &str, opts: AttachOpts, detach: u8, window: Duration
                         Source::Target(target) => target,
                         Source::Fd(_) => {
                             if is_reconnectable_err(&why) {
-                                leave(&format!("g3d: {why} (cannot reconnect over --fd)"), EXIT_RECONNECT);
+                                leave(
+                                    &format!("g3d: {why} (connection lost; the caller may reconnect)"),
+                                    EXIT_RECONNECT,
+                                );
                             }
                             leave(&format!("g3d: {why}"), 1);
                         }
@@ -1692,7 +1724,7 @@ fn status(src: &Source, json: bool, follow: bool, interval: Option<u64>, window:
                 return;
             }
             Err(e) => match src {
-                Source::Fd(fd) => exit_fd_err(*fd, &e, true, json),
+                Source::Fd(fd) => exit_fd_err(*fd, &e, true, json, FdPhase::PreLive),
                 Source::Target(_) => die(e),
             },
         }
@@ -1722,7 +1754,7 @@ fn status(src: &Source, json: bool, follow: bool, interval: Option<u64>, window:
         }
         let target = match src {
             Source::Target(target) => target,
-            Source::Fd(fd) => exit_fd_err(*fd, &why, true, json),
+            Source::Fd(fd) => exit_fd_err(*fd, &why, true, json, FdPhase::Live),
         };
         let planned = why.code() == Some(code::RESTART);
         if !json {

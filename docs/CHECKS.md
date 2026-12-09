@@ -216,9 +216,11 @@ temporary directory.
   `upgrade` refusal exit `2`, closed/pipe/datagram/listening fds exit `1`, `Client::from_fd`
   `FD_CLOEXEC` + stdio rejection unit test, `new`/`ls`/`attach`/`attach --take --restore` over a
   proxied stream after consuming a `{"ok":true}\n` preamble while ignoring `$G3D_TERMD_SOCKET`,
-  exit `75` (`EX_TEMPFAIL`) with cooked tty restoration on real brain `ERROR restart` and abrupt
-  EOF mid-session or during `HELLO` for both `attach` and `status --follow --json`, exit `0` on
-  `Event::Closed` and `ERROR exiting`, and exit `1` on `ERROR brain_failed`); `g3d
+  exit `75` (`EX_TEMPFAIL`) with cooked tty restoration and `(connection lost; the caller may reconnect)` wording on real brain `ERROR restart` and abrupt
+  EOF after reaching Live (`WELCOME` + `subscribe`/`status_follow` ok, including before `REPAINT`/`Event::Status`) for `attach`, `watch`, and `status --follow --json`,
+  exit `76` (`EX_PROTOCOL`) on `ERROR restart` or abrupt EOF before Live (`HELLO`, 1.8 fallback `list`, `subscribe`, `status_follow`, and one-shot `ls`),
+  exit `0` on `Event::Closed` and `ERROR exiting` (before or after Live), exit `4` on `owned`, exit `1` on `ERROR brain_failed` and `no_terminal`,
+  and `g3d capabilities [--json]` without daemon/socket contact); `g3d
   upgrade --holder` failing at once, saying so, when the namespace ends in its commit), protocol
   1.10 (`tests/protocol_1_10.rs` and unit tests: `state_ver` monotonic ordering and `EVENT state`
   strictly ahead of `REPAINT`/`OUTPUT` across subscribe, resize (`EVENT state` → `REPAINT` →

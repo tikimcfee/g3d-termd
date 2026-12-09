@@ -2430,8 +2430,11 @@ can't draw (`cells`, not built).
   exits `3` when demoted because another client took ownership (`[another client took <id>; attach
   again]`), `4` when `--take --if-vacant` is refused because another client owns the terminal, `2`
   on invalid command-line arguments (or an option unsupported by an older daemon), `75`
-  (`EX_TEMPFAIL`) when invoked with `--fd` and the daemon sends `ERROR restart` or the stream drops
-  abruptly (EOF, reset, or broken pipe), and `1` on
+  (`EX_TEMPFAIL`) when invoked with `--fd` and the connection is lost after reaching Live
+  (`ERROR restart` or abrupt EOF, reset, or broken pipe after `WELCOME` and `subscribe` /
+  `status_follow` succeeded), `76` (`EX_PROTOCOL`) when invoked with `--fd` and the connection
+  fails before reaching Live (during `HELLO`/`WELCOME`, pre-subscribe `list`, `subscribe`,
+  `status_follow`, or any one-shot `--fd` request), and `1` on
   connection, daemon, or I/O
   errors (including when no engine answers within `--reconnect-window`, 30 s,
   `G3D_RECONNECT_WINDOW`);
@@ -2442,12 +2445,19 @@ can't draw (`cells`, not built).
   socket, re-enables `FD_CLOEXEC`, sets blocking I/O, skips local socket-directory and peer-UID
   checks (the caller already established and authenticated the stream), and starts directly at
   `HELLO`. `g3d --fd <N> new` uses the given stream without starting a local daemon; `g3d --fd <N>
-  upgrade` refuses with exit `2` (use `--ns` or `--socket`). Because `--fd` cannot redial on its
-  own, `ERROR restart` or an abrupt stream drop (EOF, `ECONNRESET`, `EPIPE`) exits **`75`**
-  (`EX_TEMPFAIL`, after restoring raw tty and printing queued notices in `attach`/`watch`) so a
-  caller wrapper can redial and re-exec, while clean detach, `closed`, and `ERROR exiting` still
-  exit `0`, invalid descriptors, `brain_failed`, and other errors still exit `1`, demotion exits `3`,
-  `--if-vacant` owned exits `4`, and panics exit `101`;
+  upgrade` refuses with exit `2` (use `--ns` or `--socket`). Because the caller owns redialing for
+  `--fd`, `ERROR restart` or an abrupt stream drop (EOF, `ECONNRESET`, `EPIPE`) prints
+  `(connection lost; the caller may reconnect)` and exits **`75`** (`EX_TEMPFAIL`, after restoring
+  raw tty and printing queued notices in `attach`/`watch`) when the session had already reached Live
+  (`WELCOME` plus `subscribe` or `status_follow` ok), or **`76`** (`EX_PROTOCOL`) when it failed
+  before reaching Live (or on any one-shot `--fd` command). Keeping `75` for post-Live loss ensures
+  older callers that only redial on `75` keep riding remote termd upgrades and mid-session drops
+  (they treat `76` as final without redialing, which is safe because pre-Live failures are real
+  setup errors). Clean detach, `closed`, and `ERROR exiting` still exit `0`, invalid descriptors,
+  `brain_failed`, and other errors still exit `1`, demotion exits `3`, `--if-vacant` owned exits
+  `4`, and panics exit `101`. **`g3d capabilities [--json]`** prints this `g3d` binary's client
+  capabilities (`fd`, `fd_live_exit`, `if_vacant`, `restore`, plus `version` and `proto` with
+  `--json`) without touching any socket or tty so wrappers can probe support explicitly;
 - `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
   the ops;
 - `g3d send <id> [text]` types bytes as given (stdin when no text: tmux's `send-keys -l`),

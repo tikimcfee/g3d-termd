@@ -39,6 +39,12 @@ pub fn is_disallowed_client_char(c: char) -> bool {
         )
 }
 
+/// Reports whether [`sanitize_client`] would modify `raw` (either because it
+/// exceeds [`MAX_CLIENT_BYTES`] or contains a disallowed character).
+pub fn needs_client_sanitize(raw: &str) -> bool {
+    raw.len() > MAX_CLIENT_BYTES || raw.chars().any(is_disallowed_client_char)
+}
+
 /// Strips [`is_disallowed_client_char`] characters and clips `raw` to at most
 /// [`MAX_CLIENT_BYTES`] UTF-8 bytes on a character boundary.
 pub fn sanitize_client(raw: &str) -> String {
@@ -86,5 +92,19 @@ mod tests {
         assert_eq!(sanitize_client(&exact), exact);
         let over = "a".repeat(MAX_CLIENT_BYTES + 10);
         assert_eq!(sanitize_client(&over).len(), MAX_CLIENT_BYTES);
+    }
+
+    #[test]
+    fn needs_client_sanitize_detects_over_cap_and_disallowed_chars() {
+        let exact = "a".repeat(MAX_CLIENT_BYTES);
+        let over_one = "a".repeat(MAX_CLIENT_BYTES + 1);
+        for clean in ["", "wall/host-1", "client-é", exact.as_str()] {
+            assert!(!needs_client_sanitize(clean), "expected clean: {clean:?}");
+            assert_eq!(sanitize_client(clean), clean);
+        }
+        for dirty in [over_one.as_str(), "ab\u{034F}cd", "a\x1bb", "a\x00b", "a\u{202E}b", "a\u{E0001}b"] {
+            assert!(needs_client_sanitize(dirty), "expected dirty: {dirty:?}");
+            assert_ne!(sanitize_client(dirty), dirty);
+        }
     }
 }

@@ -55,7 +55,8 @@ impl std::error::Error for FrameError {}
 /// for a payload of `payload_len` bytes.
 pub fn write_header(dst: &mut [u8], ty: u8, stream: u32, payload_len: usize) {
     assert_eq!(dst.len(), HEADER_LEN, "header slice must be HEADER_LEN bytes");
-    let len = u32::try_from(HEADER_AFTER_LEN + payload_len).expect("frame length fits u32");
+    let len =
+        HEADER_AFTER_LEN.checked_add(payload_len).and_then(|n| u32::try_from(n).ok()).expect("frame length fits u32");
     dst[0..4].copy_from_slice(&len.to_le_bytes());
     dst[4] = ty;
     dst[5] = 0; // flags

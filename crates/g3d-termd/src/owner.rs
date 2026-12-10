@@ -859,6 +859,9 @@ struct Sub {
     /// history_rows }` or `repaint { history_rows }` while suspended; applied to the live `REPAINT`
     /// emitted on unsuspend and cleared afterward.
     pending_history_rows: u32,
+    /// (1.11, feature `cells`) Last `CELLS` `frame_id` queued for a live `Mode::Cells` subscriber
+    /// (`0` when not yet synced, lagging, suspended, or viewing scrollback; next live frame must be `FULL`).
+    cells_frame_id: u64,
 }
 
 impl Sub {
@@ -981,6 +984,12 @@ struct Owner {
     /// incremented once per state transition (non-dense for any given subscriber because `you`-only
     /// changes emit only to the affected subscriber).
     state_ver: u64,
+    /// (1.11, feature `cells`) Lazy `RenderState` and row-identity tracker, allocated on first
+    /// `Mode::Cells` subscription so terminals with only `raw`/`none` subscribers pay zero overhead.
+    cells: Option<crate::cells::CellsTracker>,
+    /// (1.11, feature `cells`) Set when PTY bytes were fed into `self.term` and have not yet been
+    /// flushed to live `Mode::Cells` subscribers.
+    cells_dirty: bool,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1353,6 +1362,8 @@ impl Owner {
             owner_seq: 1,
             created_at: meta.created_at,
             state_ver: 1,
+            cells: None,
+            cells_dirty: false,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
@@ -1488,6 +1499,7 @@ impl Owner {
             {
                 // The program exited. Take what it left in the PTY, then close.
                 while !self.eof && !self.cut && self.read_once(&mut buf) == Some(true) {}
+                self.flush_cells();
                 self.finish(Some(e));
                 return;
             }
@@ -1555,6 +1567,7 @@ impl Owner {
                         _ => break,
                     }
                 }
+                self.flush_cells();
             }
             if pty_flags.contains(PollFlags::OUT) {
                 self.flush_input();
@@ -1837,6 +1850,7 @@ impl Owner {
         self.last_output = Instant::now();
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
         self.compress_pending = true;
+        self.cells_dirty = true;
         // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
         // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
         let legacy = self.apply_effects();
@@ -1895,13 +1909,39 @@ impl Owner {
 
     fn current_modes(&self) -> Modes {
         let m = |x| self.term.mode(x).unwrap_or(false);
+        let mouse_tracking = if m(VtMode::ANY_MOUSE) {
+            Some(MouseTracking::Any)
+        } else if m(VtMode::BUTTON_MOUSE) {
+            Some(MouseTracking::Button)
+        } else if m(VtMode::NORMAL_MOUSE) {
+            Some(MouseTracking::Normal)
+        } else if m(VtMode::X10_MOUSE) {
+            Some(MouseTracking::X10)
+        } else {
+            None
+        };
+        let mouse_format = if m(VtMode::SGR_PIXELS_MOUSE) {
+            Some(MouseFormat::SgrPixels)
+        } else if m(VtMode::SGR_MOUSE) {
+            Some(MouseFormat::Sgr)
+        } else if m(VtMode::URXVT_MOUSE) {
+            Some(MouseFormat::Urxvt)
+        } else if m(VtMode::UTF8_MOUSE) {
+            Some(MouseFormat::Utf8)
+        } else {
+            None
+        };
+        let kitty = self.term.kitty_keyboard_flags().map(|f| f.bits()).unwrap_or(0);
         Modes {
             alt: matches!(self.term.active_screen(), Ok(Screen::Alternate)),
-            mouse: m(VtMode::X10_MOUSE) || m(VtMode::NORMAL_MOUSE) || m(VtMode::BUTTON_MOUSE) || m(VtMode::ANY_MOUSE),
+            mouse: mouse_tracking.is_some(),
             mouse_sgr: m(VtMode::SGR_MOUSE),
             bracketed_paste: m(VtMode::BRACKETED_PASTE),
             app_cursor: m(VtMode::DECCKM),
             focus: m(VtMode::FOCUS_EVENT),
+            mouse_tracking,
+            mouse_format,
+            kitty_keyboard: (kitty != 0).then_some(kitty),
         }
     }
 
@@ -1985,10 +2025,10 @@ impl Owner {
     /// the lossy limit (`--lossy-queue`) starts lagging: its queued frames go, nothing but `keep` frames is
     /// queued for it, and `resync_drained` catches it up once it has read what was left.
     /// An empty queue always takes the frame, so one large repaint can't start a lag.
-    fn send(&mut self, i: usize, keep: bool, head: Vec<u8>, body: Option<Arc<[u8]>>, end: Option<u64>) {
+    fn send(&mut self, i: usize, keep: bool, head: Vec<u8>, body: Option<Arc<[u8]>>, end: Option<u64>) -> bool {
         let s = &mut self.subs[i];
         if s.lag.is_some() && !keep {
-            return;
+            return false;
         }
         let len = head.len() + body.as_ref().map_or(0, |b| b.len());
         // Count only droppable (non-`Keep`) queued bytes toward the lossy threshold so a `Keep`
@@ -1998,10 +2038,11 @@ impl Owner {
         if s.flow == Flow::Lossy && !keep && droppable > 0 && droppable + len > lossy_max() {
             let stop = s.out.drop_sub_frames(&s.shared);
             s.lag = Some(stop.unwrap_or(s.sent_end));
+            s.cells_frame_id = 0;
             s.shared.lagging.store(true, SeqCst);
             // It may have drained already; otherwise written() wakes us when it does.
             self.wake.wake();
-            return;
+            return false;
         }
         let kind = match (keep, end) {
             (true, _) => Kind::Keep,
@@ -2015,6 +2056,7 @@ impl Owner {
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
+        true
     }
 
     /// Catches up every lagging subscriber that has read all it was left: one `lagged`,
@@ -2048,14 +2090,14 @@ impl Owner {
                 // (1.10) Restate current `EVENT state` (`keep: true`) strictly ahead of `REPAINT`
                 // (no ver bump, and kept out of the lossy droppable byte check).
                 self.emit_state_to(i, true, None);
-                if self.subs[i].mode == Mode::Raw {
+                if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
                         None => self.push_live_repaint(i, 0),
                     }
                 }
             } else {
-                if self.subs[i].mode == Mode::Raw {
+                if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
                         None => self.push_live_repaint(i, 0),
@@ -2069,11 +2111,11 @@ impl Owner {
         }
     }
 
-    /// The `OUTPUT` bytes a subscriber lagging since `from` did not get: none for one
+    /// The `OUTPUT` / `CELLS` bytes a subscriber lagging since `from` did not get: none for one
     /// that gets no output (`mode: "none"`, or scrolled back).
     fn lag_dropped(&self, i: usize, from: u64) -> u64 {
         let s = &self.subs[i];
-        if s.mode == Mode::Raw && s.view.is_none() { self.seq.saturating_sub(from) } else { 0 }
+        if matches!(s.mode, Mode::Raw | Mode::Cells) && s.view.is_none() { self.seq.saturating_sub(from) } else { 0 }
     }
 
     /// The terminal's state as events, for a subscriber that has none of it yet or lost
@@ -2186,6 +2228,10 @@ impl Owner {
     }
 
     fn push_live_repaint(&mut self, i: usize, history_rows: u32) {
+        if self.subs[i].mode == Mode::Cells {
+            self.push_live_cells_full(i);
+            return;
+        }
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return; // its resync or unsuspend repaints it
         }
@@ -2193,6 +2239,111 @@ impl Owner {
         let (cols, rows) = self.cols_rows();
         let head = RepaintHead { seq: self.seq, cols, rows, flags: 0 };
         self.send(i, false, frame::encode_repaint(self.tref.handle, head, &vt), None, Some(self.seq));
+    }
+
+    /// Flushes any pending PTY updates as one `CELLS` frame (shared zero-copy body) to every
+    /// live `Mode::Cells` subscriber. Called once per `poll()` read burst (zero timers).
+    fn flush_cells(&mut self) {
+        if !self.cells_dirty {
+            return;
+        }
+        self.cells_dirty = false;
+        let mut live_indices: Vec<usize> = Vec::new();
+        for (i, s) in self.subs.iter().enumerate() {
+            if s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none() {
+                live_indices.push(i);
+            }
+        }
+        if live_indices.is_empty() {
+            if let Some(c) = &mut self.cells {
+                c.invalidate();
+            }
+            return;
+        }
+        if self.cells.is_none() {
+            match crate::cells::CellsTracker::new() {
+                Ok(t) => self.cells = Some(t),
+                Err(e) => {
+                    crate::log(&format!("terminal {}: cells tracker init: {e}", self.tref.id));
+                    return;
+                }
+            }
+        }
+        let encoded = {
+            let tracker = self.cells.as_mut().expect("initialized above");
+            match tracker.update_and_encode_delta(&self.term, self.seq) {
+                Ok(Some(enc)) => enc,
+                Ok(None) => return,
+                Err(e) => {
+                    crate::log(&format!("terminal {}: cells delta encode: {e}", self.tref.id));
+                    return;
+                }
+            }
+        };
+        let handle = self.tref.handle;
+        let seq = self.seq;
+        for i in live_indices {
+            if encoded.is_full {
+                let head = g3d_wire::cells_head(handle, seq, 1, encoded.body.len());
+                if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
+                    self.subs[i].cells_frame_id = 1;
+                }
+            } else if self.subs[i].cells_frame_id == 0 {
+                self.push_live_cells_full(i);
+            } else {
+                let next_id = self.subs[i].cells_frame_id + 1;
+                let head = g3d_wire::cells_head(handle, seq, next_id, encoded.body.len());
+                if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
+                    self.subs[i].cells_frame_id = next_id;
+                }
+            }
+        }
+    }
+
+    fn push_live_cells_full(&mut self, i: usize) {
+        if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
+            self.subs[i].cells_frame_id = 0;
+            return;
+        }
+        if self.cells.is_none() {
+            match crate::cells::CellsTracker::new() {
+                Ok(t) => self.cells = Some(t),
+                Err(e) => {
+                    crate::log(&format!("terminal {}: cells tracker init: {e}", self.tref.id));
+                    return;
+                }
+            }
+        }
+        let encoded = {
+            let tracker = self.cells.as_mut().expect("initialized above");
+            match tracker.encode_live_full(&self.term, self.seq) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    crate::log(&format!("terminal {}: cells full encode: {e}", self.tref.id));
+                    return;
+                }
+            }
+        };
+        let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
+        if self.send(i, false, head, Some(encoded.body), Some(self.seq)) {
+            self.subs[i].cells_frame_id = 1;
+        }
+    }
+
+    fn push_view_cells(&mut self, i: usize, top: u32) {
+        self.subs[i].cells_frame_id = 0;
+        if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
+            return;
+        }
+        let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top) {
+            Ok(enc) => enc,
+            Err(e) => {
+                crate::log(&format!("terminal {}: cells view encode: {e}", self.tref.id));
+                return;
+            }
+        };
+        let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
+        self.send(i, false, head, Some(encoded.body), Some(self.seq));
     }
 
     fn update_counts(&self) {
@@ -2350,6 +2501,7 @@ impl Owner {
             s.out.drop_sub_frames(&s.shared);
             s.sent_end = self.seq;
             s.lag = None;
+            s.cells_frame_id = 0;
             s.shared.lagging.store(false, SeqCst);
             if was_paused {
                 self.wake.wake();
@@ -2370,14 +2522,14 @@ impl Owner {
             self.state_ver += 1;
             if self.subs[i].state_events {
                 self.emit_state_to(i, true, None);
-                if self.subs[i].mode == Mode::Raw {
+                if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
                         None => self.push_live_repaint(i, history_rows),
                     }
                 }
             } else {
-                if self.subs[i].mode == Mode::Raw {
+                if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
                         None => self.push_live_repaint(i, history_rows),
@@ -2538,11 +2690,17 @@ impl Owner {
                 || std::env::var_os("G3D_TERMD_TEST_RESIZE_FAIL_FILE")
                     .is_some_and(|p| std::path::Path::new(&p).exists()))
         {
+            self.flush_cells();
             return Err(refused("test hook".into()));
         }
         if let Err(e) = self.term.resize(cols, rows, cw, ch) {
             crate::log(&format!("terminal {}: resize {cols}x{rows}: {e}", self.tref.id));
+            self.flush_cells();
             return Err(refused(e.to_string()));
+        }
+        self.cells_dirty = false;
+        if let Some(c) = &mut self.cells {
+            c.invalidate();
         }
         if let Some(m) = &self.master {
             let _ = rustix::termios::tcsetwinsize(m, spawn::winsize(cols, rows));
@@ -2584,8 +2742,10 @@ impl Owner {
         self.legacy_event_range(range.clone(), false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
         for (offset, i) in range.enumerate() {
             let had_view = cleared.get(offset).copied().unwrap_or(false);
-            if had_view || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
-                self.push_live_repaint(i, 0);
+            match self.subs[i].mode {
+                Mode::Cells => self.push_live_cells_full(i),
+                Mode::Raw if had_view || r.pulled_scrollback => self.push_live_repaint(i, 0),
+                _ => {}
             }
         }
     }
@@ -2623,15 +2783,6 @@ impl Owner {
                         req,
                         code::ALREADY_SUBSCRIBED,
                         format!("already subscribed to {}", self.tref.id),
-                    );
-                    return false;
-                }
-                if s.mode == Mode::Cells {
-                    self.reply_err_published(
-                        out,
-                        req,
-                        code::UNSUPPORTED,
-                        "mode \"cells\" is not in this daemon (feature `cells`)",
                     );
                     return false;
                 }
@@ -2770,6 +2921,7 @@ impl Owner {
                     } else {
                         0
                     },
+                    cells_frame_id: 0,
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
@@ -2815,11 +2967,11 @@ impl Owner {
                 );
                 if state_events {
                     self.emit_initial_state_to(i);
-                    if s.mode == Mode::Raw && !is_suspended {
+                    if matches!(s.mode, Mode::Raw | Mode::Cells) && !is_suspended {
                         self.push_live_repaint(i, s.history_rows.unwrap_or(0));
                     }
                 } else if !is_suspended {
-                    if s.mode == Mode::Raw {
+                    if matches!(s.mode, Mode::Raw | Mode::Cells) {
                         self.push_live_repaint(i, s.history_rows.unwrap_or(0));
                     }
                     self.send_state(i);
@@ -3264,13 +3416,15 @@ impl Owner {
                     );
                     return false;
                 };
-                if self.subs[i].mode != Mode::Raw {
-                    self.reply_err_published(out, req, code::UNSUPPORTED, "repaint needs mode \"raw\"");
+                if !matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
+                    self.reply_err_published(out, req, code::UNSUPPORTED, "repaint needs mode \"raw\" or \"cells\"");
                     return false;
                 }
                 self.reply_ok_published(out, req, &Empty {});
                 if self.subs[i].is_suspended() {
-                    self.subs[i].pending_history_rows = self.subs[i].pending_history_rows.max(history_rows);
+                    if self.subs[i].mode == Mode::Raw {
+                        self.subs[i].pending_history_rows = self.subs[i].pending_history_rows.max(history_rows);
+                    }
                 } else if let Some(top) = self.view_top(i) {
                     self.push_view_repaint(i, top);
                 } else {
@@ -4079,6 +4233,10 @@ impl Owner {
     }
 
     fn push_view_repaint(&mut self, i: usize, top: u32) {
+        if self.subs[i].mode == Mode::Cells {
+            self.push_view_cells(i, top);
+            return;
+        }
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return; // its resync or unsuspend repaints it
         }
@@ -4098,8 +4256,8 @@ impl Owner {
             );
             return false;
         };
-        if self.subs[i].mode != Mode::Raw {
-            self.reply_err_published(out, req, code::UNSUPPORTED, "view needs mode \"raw\"");
+        if !matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
+            self.reply_err_published(out, req, code::UNSUPPORTED, "view needs mode \"raw\" or \"cells\"");
             return false;
         }
         if self.modes.alt {

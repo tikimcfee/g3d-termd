@@ -1082,8 +1082,17 @@ fn a_new_subscriber_learns_the_terminals_state() {
         assert!(Instant::now() < until, "the title never arrived");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let want =
-        Modes { alt: true, mouse: true, mouse_sgr: true, bracketed_paste: true, app_cursor: false, focus: false };
+    let want = Modes {
+        alt: true,
+        mouse: true,
+        mouse_sgr: true,
+        bracketed_paste: true,
+        app_cursor: false,
+        focus: false,
+        mouse_tracking: Some(MouseTracking::Button),
+        mouse_format: Some(MouseFormat::Sgr),
+        kitty_keyboard: None,
+    };
     for (mode, first) in [(Mode::Raw, Some("repaint@")), (Mode::None, None)] {
         let mut s = d.client();
         let _: SubscribeReply = s.request(sub_req("t", mode, Role::Watch, None, None)).unwrap();

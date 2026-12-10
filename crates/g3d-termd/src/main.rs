@@ -9,6 +9,7 @@
 //! Every holder flag is passed on to the brain it starts, so both read one set of settings.
 
 mod blob;
+mod cells;
 mod env;
 mod fds;
 mod feed;

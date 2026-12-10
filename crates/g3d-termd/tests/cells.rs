@@ -1,0 +1,642 @@
+//! Integration tests for protocol 1.11 `CELLS` (`0x86`, feature `cells`) and extended `Modes`.
+//! Every test is event-driven and sleep-free.
+
+mod common;
+
+use common::{Daemon, create, stalled_client};
+use g3d::Client;
+use g3d_wire::cells::{
+    CELLS_CLUSTER_BASE, CellsFrame, ColorSpec, ScrollShift, WireCursorShape, cell_attrs, cells_flags, decode_cells,
+};
+use g3d_wire::frame::{Frame, ty};
+use g3d_wire::msg::*;
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+fn sub_cells(id: &str, role: Role, flow: Option<Flow>, suspended: Option<bool>) -> Subscribe {
+    Subscribe {
+        id: id.into(),
+        mode: Mode::Cells,
+        role,
+        history_rows: Some(10), // ignored in mode: "cells"
+        flow,
+        cols: None,
+        rows: None,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
+        state_events: Some(true),
+        suspended,
+        last_created_at: None,
+    }
+}
+
+fn sub_raw(id: &str, role: Role) -> Subscribe {
+    Subscribe {
+        id: id.into(),
+        mode: Mode::Raw,
+        role,
+        history_rows: None,
+        flow: None,
+        cols: None,
+        rows: None,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
+        state_events: Some(true),
+        suspended: None,
+        last_created_at: None,
+    }
+}
+
+/// Minimal test screen model that applies `CELLS` frames (FULL, HAS_SCROLL, dirty rows, clusters,
+/// colors, hyperlinks) to verify end-to-end stream integrity and consecutive `frame_id`s.
+struct MiniScreen {
+    cols: u16,
+    rows: u16,
+    grid: Vec<Vec<String>>,
+    wrapped: Vec<bool>,
+    last_frame_id: Option<u64>,
+    last_header: Option<g3d_wire::CellsHeader>,
+    colors: g3d_wire::ColorOverrides,
+    last_styles: Vec<g3d_wire::WireStyle>,
+    links: Vec<(u16, u16, u16, String)>,
+}
+
+impl MiniScreen {
+    fn new() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            grid: Vec::new(),
+            wrapped: Vec::new(),
+            last_frame_id: None,
+            last_header: None,
+            colors: Default::default(),
+            last_styles: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, f: &CellsFrame) {
+        if f.header.is_full() {
+            assert_eq!(f.header.frame_id, 1, "FULL frame must have frame_id = 1");
+            self.cols = f.header.cols;
+            self.rows = f.header.rows;
+            self.grid = vec![vec![String::new(); usize::from(self.cols)]; usize::from(self.rows)];
+            self.wrapped = vec![false; usize::from(self.rows)];
+            self.links.clear();
+            self.colors = f.colors.clone().unwrap_or_default();
+        } else {
+            let prev = self.last_frame_id.expect("delta before FULL");
+            assert_eq!(f.header.frame_id, prev + 1, "delta frame_id must increment by 1");
+            assert_eq!((f.header.cols, f.header.rows), (self.cols, self.rows));
+            if let Some(c) = &f.colors {
+                self.colors = c.clone();
+            }
+            if let Some(sc) = f.scroll {
+                self.apply_scroll(sc);
+            }
+        }
+        for row in &f.rows {
+            let y = usize::from(row.row_y);
+            self.grid[y] = vec![String::new(); usize::from(self.cols)];
+            self.wrapped[y] = row.is_soft_wrapped();
+            self.links.retain(|(r, _, _, _)| *r != row.row_y);
+            for (x, cell) in row.cells.iter().enumerate() {
+                let s = if cell.content == 0 {
+                    String::new()
+                } else if cell.content >= CELLS_CLUSTER_BASE {
+                    f.clusters[(cell.content - CELLS_CLUSTER_BASE) as usize].clone()
+                } else {
+                    char::from_u32(cell.content).unwrap().to_string()
+                };
+                self.grid[y][x] = s;
+            }
+        }
+        if let Some(hl) = &f.hyperlinks {
+            for sp in &hl.spans {
+                self.links.push((sp.row, sp.start_col, sp.end_col, hl.uris[usize::from(sp.uri_idx)].clone()));
+            }
+        }
+        self.last_frame_id = Some(f.header.frame_id);
+        self.last_header = Some(f.header);
+        self.last_styles = f.styles.clone();
+    }
+
+    fn apply_scroll(&mut self, sc: ScrollShift) {
+        let top = usize::from(sc.top);
+        let bottom = usize::from(sc.bottom);
+        let k = usize::from(sc.delta.unsigned_abs());
+        if sc.delta < 0 {
+            for y in top..bottom - k {
+                self.grid.swap(y, y + k);
+                self.wrapped.swap(y, y + k);
+            }
+            for y in bottom - k..bottom {
+                self.grid[y] = vec![String::new(); usize::from(self.cols)];
+                self.wrapped[y] = false;
+            }
+        } else {
+            for y in (top + k..bottom).rev() {
+                self.grid.swap(y, y - k);
+                self.wrapped.swap(y, y - k);
+            }
+            for y in top..top + k {
+                self.grid[y] = vec![String::new(); usize::from(self.cols)];
+                self.wrapped[y] = false;
+            }
+        }
+        self.links.retain_mut(|(r, _, _, _)| {
+            if *r >= sc.top && *r < sc.bottom {
+                let nr = i32::from(*r) + i32::from(sc.delta);
+                if nr >= i32::from(sc.top) && nr < i32::from(sc.bottom) {
+                    *r = nr as u16;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+    }
+
+    fn row_text(&self, y: usize) -> String {
+        self.grid.get(y).map(|r| r.concat().trim_end().to_owned()).unwrap_or_default()
+    }
+
+    fn all_text(&self) -> String {
+        (0..self.grid.len()).map(|y| self.row_text(y)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+struct FrameQueue {
+    buf: std::collections::VecDeque<Frame>,
+}
+
+impl FrameQueue {
+    fn new() -> Self {
+        Self { buf: std::collections::VecDeque::new() }
+    }
+
+    fn next_for(&mut self, c: &mut Client, handle: u32) -> Frame {
+        for f in c.take_backlog() {
+            self.buf.push_back(f);
+        }
+        loop {
+            if let Some(pos) = self.buf.iter().position(|f| f.stream == handle) {
+                return self.buf.remove(pos).unwrap();
+            }
+            let f = c.next_frame().unwrap();
+            if f.stream == handle {
+                return f;
+            }
+            self.buf.push_back(f);
+        }
+    }
+}
+
+fn wait_cells_until(
+    c: &mut Client,
+    q: &mut FrameQueue,
+    handle: u32,
+    screen: &mut MiniScreen,
+    mut pred: impl FnMut(&MiniScreen, &[CellsFrame], &[Event]) -> bool,
+) -> (Vec<CellsFrame>, Vec<Event>) {
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut frames = Vec::new();
+    let mut events = Vec::new();
+    loop {
+        if pred(screen, &frames, &events) {
+            return (frames, events);
+        }
+        assert!(Instant::now() < until, "timed out waiting for CELLS state; screen:\n{}", screen.all_text());
+        let f = q.next_for(c, handle);
+        match f.ty {
+            ty::CELLS => {
+                let cf = decode_cells(&f.payload).expect("valid CELLS frame");
+                screen.apply(&cf);
+                frames.push(cf);
+            }
+            ty::EVENT => {
+                let ev: Event = serde_json::from_slice(&f.payload).expect("valid EVENT");
+                events.push(ev);
+            }
+            other => panic!("unexpected frame ty {other:#x} on mode:cells handle"),
+        }
+    }
+}
+
+#[test]
+fn cells_subscribe_ordering_deltas_scroll_and_mixed_raw_coexistence() {
+    let d = Daemon::start();
+    let mut c1 = Client::connect(&d.socket, "cells-1").unwrap();
+    let mut c2 = Client::connect(&d.socket, "cells-2").unwrap();
+    let mut raw = Client::connect(&d.socket, "raw-1").unwrap();
+    for cli in [&mut c1, &mut c2, &mut raw] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    assert_eq!(c1.welcome.proto, [1, 11]);
+    assert!(c1.welcome.features.iter().any(|f| f == "cells"));
+
+    let gate = d.dir.join("cells-gate1.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; \
+         printf 'R0\\r\\nR1\\r\\nR2\\r\\nR3\\r\\nR4\\r\\nR5'; \
+         read -r _ < '{g}'; \
+         printf '_EDITED\\r\\nR6'; \
+         read -r _ < '{g}'; \
+         printf '\\r\\nR7'; \
+         read -r _ < '{g}'; \
+         exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut c1, "t1", &["sh", "-c", &script], 30, 6);
+    let h = cr.handle;
+
+    // Subscribe c1 (cells) and raw (raw) on the same terminal.
+    let _: SubscribeReply = c1.request(Op::Subscribe(sub_cells("t1", Role::Own, None, None))).unwrap();
+    let _: SubscribeReply = raw.request(Op::Subscribe(sub_raw("t1", Role::Watch))).unwrap();
+
+    let mut q1 = FrameQueue::new();
+    let mut q2 = FrameQueue::new();
+    let mut qraw = FrameQueue::new();
+
+    // Verify EVENT state strictly precedes initial CELLS (FULL, frame_id=1).
+    let f0 = q1.next_for(&mut c1, h);
+    assert_eq!(f0.ty, ty::EVENT, "EVENT state must strictly precede initial CELLS");
+    let ev0: Event = serde_json::from_slice(&f0.payload).unwrap();
+    assert!(matches!(ev0, Event::State(_)));
+
+    let mut s1 = MiniScreen::new();
+    let (init_frames, _) =
+        wait_cells_until(&mut c1, &mut q1, h, &mut s1, |s, fs, _| !fs.is_empty() && s.row_text(5) == "R5");
+    assert!(init_frames[0].header.is_full());
+    assert_eq!(init_frames[0].header.frame_id, 1);
+
+    // Stage 1: mutate bottom row in place ("_EDITED") then scroll up 1 ("\r\nR6").
+    writeln!(gate_fd, "go1").unwrap();
+    gate_fd.flush().unwrap();
+    let (st1_frames, _) = wait_cells_until(&mut c1, &mut q1, h, &mut s1, |s, _, _| s.row_text(5) == "R6");
+    assert_eq!(s1.row_text(0), "R1");
+    assert_eq!(s1.row_text(4), "R5_EDITED", "in-place edit before scroll must not be lost");
+    assert_eq!(s1.row_text(5), "R6");
+    assert!(
+        st1_frames.iter().any(|f| f.scroll == Some(ScrollShift { top: 0, bottom: 6, delta: -1 })),
+        "primary-screen scroll should emit HAS_SCROLL delta: {st1_frames:?}"
+    );
+
+    // Mid-session second cells subscriber gets FULL (frame_id=1) without disturbing c1's frame_id.
+    let c1_id_before = s1.last_frame_id.unwrap();
+    let _: SubscribeReply = c2.request(Op::Subscribe(sub_cells("t1", Role::Watch, None, None))).unwrap();
+    let mut s2 = MiniScreen::new();
+    let (s2_init, _) =
+        wait_cells_until(&mut c2, &mut q2, h, &mut s2, |s, fs, _| !fs.is_empty() && s.row_text(5) == "R6");
+    assert!(s2_init[0].header.is_full());
+    assert_eq!(s2_init[0].header.frame_id, 1);
+    assert_eq!(s2.row_text(4), "R5_EDITED");
+
+    // Stage 2: another scroll reaches BOTH cells subs with independent consecutive frame_ids.
+    writeln!(gate_fd, "go2").unwrap();
+    gate_fd.flush().unwrap();
+    let _ = wait_cells_until(&mut c1, &mut q1, h, &mut s1, |s, _, _| s.row_text(5) == "R7");
+    let _ = wait_cells_until(&mut c2, &mut q2, h, &mut s2, |s, _, _| s.row_text(5) == "R7");
+    assert!(s1.last_frame_id.unwrap() > c1_id_before);
+    assert!(s2.last_frame_id.unwrap() >= 2);
+    assert_eq!(s1.all_text(), s2.all_text());
+
+    // Raw subscriber still gets raw frames cleanly (EVENT state + REPAINT/OUTPUT, never CELLS).
+    let mut saw_raw_r7 = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut raw_buf = Vec::new();
+    while !saw_raw_r7 {
+        assert!(Instant::now() < until, "raw sub missed R7");
+        let rf = qraw.next_for(&mut raw, h);
+        assert_ne!(rf.ty, ty::CELLS, "raw sub must never receive CELLS");
+        if rf.ty == ty::REPAINT || rf.ty == ty::OUTPUT {
+            raw_buf.extend_from_slice(&rf.payload);
+            if raw_buf.windows(2).any(|w| w == b"R7") {
+                saw_raw_r7 = true;
+            }
+        }
+    }
+}
+
+#[test]
+fn cells_styles_wide_graphemes_colors_reverse_video_hyperlinks_sync_and_modes() {
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "cells-rich").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let gate = d.dir.join("cells-rich.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    // Stage 0: styles, wide CJK with colored bg, ZWJ emoji cluster, OSC 8 hyperlink (incl. space),
+    // OSC 4/10/12 overrides, DECSCNM (?5h), DECSET 2026 (?2026h), mouse button (?1002h) + sgr (?1006h),
+    // kitty keyboard (> 5 u), bar cursor (DECSCUSR 6).
+    // Stage 1: reset OSC 110, turn off ?5l and ?2026l, overwrite hyperlink row to clear link.
+    let script = format!(
+        "stty raw -echo; \
+         printf '\\033[1;2;3;4:3;58:5:9;38;2;10;20;30;48;5;4mA\\033[0m'; \
+         printf '\\033[41m你好\\033[0m'; \
+         printf '👨‍👩‍👧‍👦\\r\\n'; \
+         printf '\\033]8;;https://example.org/x\\033\\\\link \\033]8;;\\033\\\\DONE1\\r\\n'; \
+         printf '\\033]4;1;rgb:ff/11/22\\007\\033]10;#aabbcc\\007\\033]12;#010203\\007'; \
+         printf '\\033[?5h\\033[?2026h\\033[?1002h\\033[?1006h\\033[>5u\\033[6 q'; \
+         read -r _ < '{g}'; \
+         printf '\\033]110\\007\\033[?5l\\033[?2026l\\033[2;1H\\033[2KCLEAN2'; \
+         exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut c, "rich", &["sh", "-c", &script], 40, 6);
+    let h = cr.handle;
+    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("rich", Role::Own, None, None))).unwrap();
+
+    let mut s = MiniScreen::new();
+    let mut q = FrameQueue::new();
+    let mut last_modes: Option<Modes> = None;
+    let (frames1, evs1) = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, evs| {
+        for e in evs {
+            if let Event::State(st) = e {
+                last_modes = Some(st.modes);
+            }
+        }
+        s.row_text(1).contains("DONE1")
+            && s.last_header.is_some_and(|hdr| {
+                hdr.is_sync_active() && hdr.is_reverse_video() && hdr.cursor_shape() == Some(WireCursorShape::Bar)
+            })
+            && last_modes.is_some_and(|m| m.kitty_keyboard == Some(5))
+    });
+    for e in &evs1 {
+        if let Event::State(st) = e {
+            last_modes = Some(st.modes);
+        }
+    }
+    let m = last_modes.expect("state event modes");
+    assert!(m.mouse && m.mouse_sgr);
+    assert_eq!(m.mouse_tracking, Some(MouseTracking::Button));
+    assert_eq!(m.mouse_format, Some(MouseFormat::Sgr));
+    assert_eq!(m.kitty_keyboard, Some(5));
+
+    // Check colors overrides.
+    assert_eq!(s.colors.fg, ColorSpec::Rgb(0xaa, 0xbb, 0xcc));
+    assert_eq!(s.colors.cursor, ColorSpec::Rgb(0x01, 0x02, 0x03));
+    assert!(s.colors.palette.iter().any(|p| p.idx == 1 && (p.r, p.g, p.b) == (0xff, 0x11, 0x22)));
+
+    // Check row 0 rich cells from the frame that painted row 0.
+    let r0_frame = frames1.iter().rev().find(|f| f.rows.iter().any(|r| r.row_y == 0)).expect("row 0");
+    let r0 = r0_frame.rows.iter().find(|r| r.row_y == 0).unwrap();
+    // Col 0: 'A' with bold|dim|italic|curly-underline|underline_color, fg rgb(10,20,30), bg pal(4), ul pal(9)
+    let st_a = r0_frame.styles[usize::from(r0.cells[0].style_idx)];
+    assert_eq!(r0.cells[0].content, 'A' as u32);
+    assert_eq!(st_a.fg, ColorSpec::Rgb(10, 20, 30));
+    assert_eq!(st_a.bg, ColorSpec::Palette(4));
+    assert_eq!(st_a.ul, ColorSpec::Palette(9));
+    assert_ne!(st_a.attrs & cell_attrs::BOLD, 0);
+    assert_ne!(st_a.attrs & cell_attrs::DIM, 0);
+    assert_ne!(st_a.attrs & cell_attrs::ITALIC, 0);
+    assert_ne!(st_a.attrs & cell_attrs::UNDERLINE_COLOR, 0);
+    assert_eq!((st_a.attrs & cell_attrs::UNDERLINE_MASK) >> cell_attrs::UNDERLINE_SHIFT, cell_attrs::UNDERLINE_CURLY);
+    // Col 1..3: wide '你' + SpacerTail inheriting style_idx (bg Palette(1)).
+    assert_eq!(r0.cells[1].width, 2);
+    assert_eq!(r0.cells[2].width, 0);
+    assert_eq!(r0.cells[2].style_idx, r0.cells[1].style_idx, "SpacerTail must inherit WideHead style");
+    assert_eq!(r0_frame.styles[usize::from(r0.cells[1].style_idx)].bg, ColorSpec::Palette(1));
+    // ZWJ cluster present on row 0.
+    assert!(s.row_text(0).contains("👨‍👩‍👧‍👦"));
+
+    // Check OSC 8 hyperlink span includes the trailing linked space ("link " = cols 0..5).
+    assert_eq!(s.links, vec![(1, 0, 5, "https://example.org/x".to_owned())]);
+
+    // Stage 1: reset fg override, clear REVERSE_VIDEO + SYNC_ACTIVE, overwrite row 1 -> clears hyperlink!
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+    let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| {
+        s.row_text(1) == "CLEAN2"
+            && s.colors.fg == ColorSpec::Default
+            && s.last_header.is_some_and(|hdr| !hdr.is_sync_active() && !hdr.is_reverse_video())
+    });
+    assert!(s.links.is_empty(), "overwriting linked row must clear its hyperlink spans");
+}
+
+#[test]
+fn cells_resize_repaint_view_input_snap_and_suspend() {
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "cells-ops").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    let gate = d.dir.join("cells-ops.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; \
+         i=1; while [ $i -le 20 ]; do printf 'LINE_%02d\\r\\n' $i; i=$((i+1)); done; \
+         printf 'LIVE_END'; \
+         read -r _ < '{g}'; \
+         printf '\\r\\nAFTER_SUSPEND'; \
+         exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut c, "ops", &["sh", "-c", &script], 30, 5);
+    let h = cr.handle;
+    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("ops", Role::Own, None, None))).unwrap();
+
+    let mut s = MiniScreen::new();
+    let mut q = FrameQueue::new();
+    let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| s.all_text().contains("LIVE_END"));
+
+    // 1. Explicit Op::Repaint -> fresh FULL (frame_id=1).
+    let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
+    let (rep_frames, _) = wait_cells_until(&mut c, &mut q, h, &mut s, |_, fs, _| fs.iter().any(|f| f.header.is_full()));
+    assert_eq!(rep_frames.last().unwrap().header.frame_id, 1);
+
+    // 2. Op::View into scrollback -> FULL | VIEW with hidden cursor and LINE_01 visible.
+    let vr: ViewReply = c.request(Op::View(View { handle: h, delta: Some(100), live: None })).unwrap();
+    assert!(vr.offset > 0);
+    let (view_frames, _) =
+        wait_cells_until(&mut c, &mut q, h, &mut s, |_, fs, _| fs.iter().any(|f| f.header.is_view()));
+    let vf = view_frames.last().unwrap();
+    assert!(vf.header.is_full() && vf.header.is_view());
+    assert!(!vf.header.cursor_visible());
+    assert!(s.row_text(0).contains("LINE_01"));
+
+    // 3. Typing INPUT while in VIEW snaps back to live with a FULL (non-VIEW) CELLS frame!
+    c.input(h, b"").unwrap(); // zero-byte input still snaps view to live
+    let (snap_frames, _) = wait_cells_until(&mut c, &mut q, h, &mut s, |_, fs, _| {
+        fs.iter().any(|f| f.header.is_full() && !f.header.is_view())
+    });
+    assert!(snap_frames.last().unwrap().header.is_full());
+    assert!(s.all_text().contains("LIVE_END"));
+
+    // 4. Resize -> EVENT state strictly ahead of CELLS (FULL) at new dimensions.
+    let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 40, rows: 8 })).unwrap();
+    let mut saw_new_state_before_cells = false;
+    let mut saw_new_cells = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !saw_new_cells {
+        assert!(Instant::now() < until, "timed out waiting for resize CELLS FULL");
+        let f = q.next_for(&mut c, h);
+        match f.ty {
+            ty::EVENT => {
+                if let Event::State(st) = serde_json::from_slice(&f.payload).unwrap()
+                    && (st.cols, st.rows) == (40, 8)
+                {
+                    assert!(!saw_new_cells, "EVENT state must precede resized CELLS");
+                    saw_new_state_before_cells = true;
+                }
+            }
+            ty::CELLS => {
+                let cf = decode_cells(&f.payload).unwrap();
+                s.apply(&cf);
+                if (cf.header.cols, cf.header.rows) == (40, 8) {
+                    assert!(cf.header.is_full());
+                    assert!(saw_new_state_before_cells, "resized CELLS arrived before EVENT state");
+                    saw_new_cells = true;
+                }
+            }
+            other => panic!("unexpected frame {other:#x}"),
+        }
+    }
+
+    // 5. Suspend: zero CELLS frames while suspended, then EVENT state + CELLS (FULL) on unsuspend.
+    let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(h), all: None, suspended: true })).unwrap();
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+    // Wait until daemon processed AFTER_SUSPEND using capture (plain), then sync barrier on c.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !c
+        .request::<CaptureReply>(Op::Capture(Capture {
+            id: "ops".into(),
+            format: None,
+            history_rows: None,
+            unwrap: None,
+        }))
+        .unwrap()
+        .text
+        .contains("AFTER_SUSPEND")
+    {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    let _: SyncReply = c.request(Op::Sync(HandleOnly { handle: h })).unwrap();
+    for f in c.take_backlog() {
+        assert_ne!(f.ty, ty::CELLS, "suspended handle must receive zero CELLS frames");
+    }
+
+    let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(h), all: None, suspended: false })).unwrap();
+    let mut saw_unsuspend_state = false;
+    let mut saw_unsuspend_full = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !saw_unsuspend_full {
+        assert!(Instant::now() < until);
+        let f = q.next_for(&mut c, h);
+        match f.ty {
+            ty::EVENT => {
+                if let Event::State(st) = serde_json::from_slice(&f.payload).unwrap()
+                    && !st.you.suspended
+                {
+                    saw_unsuspend_state = true;
+                }
+            }
+            ty::CELLS => {
+                let cf = decode_cells(&f.payload).unwrap();
+                s.apply(&cf);
+                assert!(saw_unsuspend_state, "EVENT state must precede unsuspend CELLS FULL");
+                assert!(cf.header.is_full());
+                assert!(s.all_text().contains("AFTER_SUSPEND"));
+                saw_unsuspend_full = true;
+            }
+            other => panic!("unexpected frame {other:#x}"),
+        }
+    }
+}
+
+#[test]
+fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
+    let d = Daemon::start_with(&["--lossy-queue", "2048"]);
+    let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    // Producer floods until marker written; stalled lossy cells client won't read until flood finishes.
+    let done_file = d.dir.join("flood.done");
+    let script = format!(
+        "stty raw -echo; \
+         i=1; while [ $i -le 4000 ]; do printf 'FLOOD_%05d_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\\r\\n' $i; i=$((i+1)); done; \
+         printf 'FLOOD_DONE'; \
+         touch '{}'; \
+         exec sleep 100",
+        done_file.display(),
+    );
+    let cr = create(&mut ctrl, "lag", &["sh", "-c", &script], 80, 24);
+    let h = cr.handle;
+
+    let mut slow = stalled_client(&d);
+    let _: SubscribeReply =
+        slow.request(Op::Subscribe(sub_cells("lag", Role::Watch, Some(Flow::Lossy), None))).unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    // Wait for flood to finish while `slow` is not reading.
+    let until = Instant::now() + Duration::from_secs(15);
+    while !done_file.exists()
+        || !ctrl
+            .request::<CaptureReply>(Op::Capture(Capture {
+                id: "lag".into(),
+                format: None,
+                history_rows: None,
+                unwrap: None,
+            }))
+            .unwrap()
+            .text
+            .contains("FLOOD_DONE")
+    {
+        assert!(Instant::now() < until, "flood never finished");
+        std::thread::yield_now();
+    }
+
+    // Now drain `slow`: if it tripped lag (expected with 2048 B queue), verify EVENT lagged ->
+    // EVENT state -> CELLS (FULL) order and that screen converges to FLOOD_DONE.
+    let mut s = MiniScreen::new();
+    let mut q = FrameQueue::new();
+    let mut saw_lagged = false;
+    let mut state_after_lagged = false;
+    let mut full_after_lagged = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    while !s.all_text().contains("FLOOD_DONE") || (saw_lagged && !full_after_lagged) {
+        assert!(Instant::now() < until, "slow client never converged; saw_lagged={saw_lagged}");
+        let f = q.next_for(&mut slow, h);
+        match f.ty {
+            ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                Event::Lagged { dropped, .. } => {
+                    assert!(dropped > 0);
+                    saw_lagged = true;
+                    state_after_lagged = false;
+                    full_after_lagged = false;
+                }
+                Event::State(_) if saw_lagged && !full_after_lagged => {
+                    state_after_lagged = true;
+                }
+                _ => {}
+            },
+            ty::CELLS => {
+                let cf = decode_cells(&f.payload).unwrap();
+                if saw_lagged && !full_after_lagged {
+                    assert!(state_after_lagged, "EVENT state must precede resync CELLS (FULL)");
+                    assert!(cf.header.is_full(), "first CELLS after EVENT lagged must be FULL");
+                    assert_eq!(cf.header.flags & cells_flags::VIEW, 0);
+                    full_after_lagged = true;
+                }
+                s.apply(&cf);
+            }
+            other => panic!("unexpected frame {other:#x}"),
+        }
+    }
+    assert!(s.all_text().contains("FLOOD_DONE"));
+}

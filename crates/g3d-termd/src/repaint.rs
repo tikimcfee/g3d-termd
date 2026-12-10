@@ -1,7 +1,7 @@
 //! Building `REPAINT` bytes and `capture` text from a terminal (PROTOCOL.md, "REPAINT").
 
 use g3d_wire::frame;
-use g3d_wire::msg::{CaptureGridReply, GridAttr, GridColor, GridCursor, GridRow, GridRun};
+use g3d_wire::msg::{GridAttr, GridColor, GridCursor, GridRow, GridRun};
 use libghostty_vt::Terminal;
 use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
@@ -260,13 +260,48 @@ fn shown(c: char) -> char {
     if c.is_control() { char::REPLACEMENT_CHARACTER } else { c }
 }
 
-/// The screen plus up to `history_rows` scrollback rows as cells (PROTOCOL.md, `capture`'s
-/// `"grid"`). Reads every cell through a grid ref in this one pass: a ref is valid only until
-/// the terminal changes, and the caller holds the terminal throughout. Stops with `TooLarge` as
-/// soon as the rows read so far are over `max` bytes as JSON, so a capture that can't be sent
-/// is never built whole.
-pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool, max: usize) -> Result<CaptureGridReply, GridError> {
+/// Bounded writer into a frame buffer that reserves `frame::HEADER_LEN` bytes at the start and
+/// `reserved_suffix` bytes at the end, failing as soon as the projected payload would exceed `max`.
+struct BoundedFrameWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    max: usize,
+    reserved_suffix: usize,
+    over: Option<usize>,
+}
+
+impl std::io::Write for BoundedFrameWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let payload_len = self.buf.len() - frame::HEADER_LEN;
+        let projected = payload_len.saturating_add(b.len()).saturating_add(self.reserved_suffix);
+        if projected > self.max {
+            self.over = Some(projected);
+            return Err(std::io::Error::other("grid reply payload limit exceeded"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The screen plus up to `history_rows` scrollback rows as a complete `ty::REPLY` frame carrying
+/// a `CaptureGridReply` (PROTOCOL.md, `capture`'s `"grid"`). Reads every cell through a grid ref
+/// and encodes each row to JSON once directly into the frame buffer: a ref is valid only until the
+/// terminal changes, and the caller holds the terminal throughout. Stops with `TooLarge` as soon
+/// as the reply so far (including the closing suffix) would exceed `max` bytes of JSON payload, so
+/// an oversized capture is never built whole.
+pub fn capture_grid_reply_frame(
+    t: &Term,
+    req: u64,
+    history_rows: u32,
+    unwrap: bool,
+    max: usize,
+) -> Result<Vec<u8>, GridError> {
     use libghostty_vt::screen::cell::{Codepoint, ContentTag, HasStyling, HasText, Wide};
+    use std::io::Write as _;
+
     let fail = |what: String| move |e: libghostty_vt::Error| GridError::Engine(format!("{what}: {e}"));
     let cols = t.cols().map_err(fail("cols".into()))?;
     let rows = u32::from(t.rows().map_err(fail("rows".into()))?);
@@ -280,21 +315,47 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool, max: usize) -> Re
     let cur_y = active + u32::from(t.cursor_y().map_err(fail("cursor y".into()))?);
     let visible = t.is_cursor_visible().map_err(fail("cursor visibility".into()))?;
 
-    let mut grid = Vec::new();
-    let mut cursor = None;
+    // Sound lower bound on the closing suffix before `y == cur_y` is reached; exact once
+    // `cursor_suffix` is serialized (or immediately when the cursor lies outside `top..total`).
+    let min_suffix_len = if cur_y >= top && cur_y < total {
+        let min_cursor = GridCursor { row: 0, col: u64::from(cur_x), visible };
+        br#"],"cursor":"#.len() + frame::json_len(&min_cursor) + 1
+    } else {
+        2 // "]}"
+    };
+
+    let mut out = Vec::with_capacity(frame::HEADER_LEN + 256);
+    out.resize(frame::HEADER_LEN, 0);
+    write!(out, r#"{{"req":{req},"ok":true,"rows":{asked},"cols":{cols},"grid":["#)
+        .expect("writing to Vec cannot fail");
+    let prefix_payload_len = out.len() - frame::HEADER_LEN;
+    if prefix_payload_len.saturating_add(min_suffix_len) > max {
+        return Err(GridError::TooLarge {
+            asked,
+            read: 0,
+            bytes: prefix_payload_len.saturating_add(min_suffix_len),
+            max,
+        });
+    }
+
+    let mut grid_len: u64 = 0;
+    let mut cursor_suffix: Option<Vec<u8>> = None;
     let mut text = String::new();
     let mut cells: Vec<GridCell> = Vec::with_capacity(usize::from(cols));
     let mut chars = vec!['\0'; 16];
     let mut line_top = top;
-    // The reply's JSON so far: its fields and brackets (an overestimate), then each row's own.
-    let mut bytes = 128;
     for y in top..total {
         if y == cur_y {
-            cursor = Some(GridCursor {
-                row: grid.len() as u64,
+            let c = GridCursor {
+                row: grid_len,
                 col: u64::from(y - line_top) * u64::from(cols) + u64::from(cur_x),
                 visible,
-            });
+            };
+            let mut s = Vec::with_capacity(64);
+            s.extend_from_slice(br#"],"cursor":"#);
+            serde_json::to_writer(&mut s, &c).expect("GridCursor serializes");
+            s.push(b'}');
+            cursor_suffix = Some(s);
         }
         let mut wrapped = false;
         for x in 0..cols {
@@ -354,14 +415,122 @@ pub fn capture_grid(t: &Term, history_rows: u32, unwrap: bool, max: usize) -> Re
             continue;
         }
         let row = grid_row(&text, &cells, default, wrapped && !unwrap);
-        bytes += frame::json_len(&row) + 1;
-        if bytes > max {
-            return Err(GridError::TooLarge { asked, read: u64::from(y + 1 - top), bytes, max });
+        let reserved_suffix = cursor_suffix.as_ref().map_or(min_suffix_len, Vec::len);
+        let mut w = BoundedFrameWriter { buf: &mut out, max, reserved_suffix, over: None };
+        if grid_len > 0
+            && let Err(e) = w.write_all(b",")
+        {
+            if let Some(bytes) = w.over {
+                return Err(GridError::TooLarge { asked, read: u64::from(y + 1 - top), bytes, max });
+            }
+            panic!("grid separator write: {e}");
         }
-        grid.push(row);
+        if let Err(e) = serde_json::to_writer(&mut w, &row) {
+            if let Some(bytes) = w.over {
+                return Err(GridError::TooLarge { asked, read: u64::from(y + 1 - top), bytes, max });
+            }
+            panic!("GridRow serializes: {e}");
+        }
+        grid_len += 1;
         text.clear();
         cells.clear();
         line_top = y + 1;
     }
-    Ok(CaptureGridReply { rows: asked, cols, grid, cursor })
+
+    let suffix: &[u8] = cursor_suffix.as_deref().unwrap_or(b"]}");
+    let final_payload_len = (out.len() - frame::HEADER_LEN).saturating_add(suffix.len());
+    if final_payload_len > max {
+        return Err(GridError::TooLarge { asked, read: asked, bytes: final_payload_len, max });
+    }
+    out.extend_from_slice(suffix);
+    frame::write_header(&mut out[..frame::HEADER_LEN], frame::ty::REPLY, 0, final_payload_len);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g3d_wire::frame::{FrameDecoder, HEADER_LEN, encode_json, ty};
+    use g3d_wire::msg::{CaptureGridReply, ReplyHead, ReplyOk};
+
+    fn decode_reply_frame(bytes: &[u8], max: usize) -> (ReplyHead, CaptureGridReply) {
+        let mut dec = FrameDecoder::new(max);
+        dec.feed(bytes);
+        let f = dec.next_frame().unwrap().expect("whole frame");
+        assert_eq!((f.ty, f.stream), (ty::REPLY, 0));
+        assert_eq!(dec.pending(), 0);
+        let head: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+        assert!(head.ok && head.error.is_none());
+        let body: CaptureGridReply = serde_json::from_slice(&f.payload).unwrap();
+        (head, body)
+    }
+
+    #[test]
+    fn capture_grid_reply_frame_matches_encode_json_byte_for_byte_and_bounds_tightly() {
+        // 15 rows so cursor lands on a 2-digit row (14) and exercises suffix growth over min_suffix_len.
+        let mut t = Terminal::new(12, 15).unwrap();
+        t.vt_write(
+            b"h0\r\nh1\r\nh2\r\n\
+              plain \x1b[32mgreen\x1b[0m\r\n\
+              \x1b[1;38;2;128;160;255;48;5;236mrgb\x1b[0m\x1b[4:3;58;5;9mu\x1b[0m\r\n\
+              0123456789abcdef\r\n\
+              \xe6\xbc\xa2\xe5\xad\x97e\xcc\x81\r\n\
+              \x1b[15;11Htail",
+        );
+
+        for (history_rows, unwrap, req) in [(0, false, 11u64), (2, false, 99), (2, true, 1234)] {
+            let full = capture_grid_reply_frame(&t, req, history_rows, unwrap, frame::DEFAULT_MAX_FRAME).unwrap();
+            let payload_len = full.len() - HEADER_LEN;
+            let (head, body) = decode_reply_frame(&full, payload_len);
+            assert_eq!(head.req, req);
+
+            // Single-pass output must be byte-for-byte identical to `encode_json(ReplyOk<CaptureGridReply>)`.
+            let reference = encode_json(ty::REPLY, 0, &ReplyOk { req, ok: true, body: &body });
+            assert_eq!(full, reference, "history_rows={history_rows}, unwrap={unwrap}");
+
+            // Exact fit at `max == payload_len` succeeds with identical bytes.
+            let exact = capture_grid_reply_frame(&t, req, history_rows, unwrap, payload_len).unwrap();
+            assert_eq!(exact, full);
+
+            // One byte short (`max == payload_len - 1`) returns `TooLarge` with `bytes > max`.
+            let err = capture_grid_reply_frame(&t, req, history_rows, unwrap, payload_len - 1).unwrap_err();
+            match err {
+                GridError::TooLarge { asked, read, bytes, max } => {
+                    assert_eq!(asked, body.rows);
+                    assert_eq!(max, payload_len - 1);
+                    assert!(bytes > max, "bytes={bytes} must exceed max={max}");
+                    assert!(read <= asked);
+                }
+                GridError::Engine(e) => panic!("unexpected engine error: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn capture_grid_reply_frame_stops_early_and_rejects_tiny_max() {
+        let mut t = Terminal::new(20, 20).unwrap();
+        for i in 0..20 {
+            t.vt_write(format!("row {i:02} styled \x1b[31mred\x1b[0m\r\n").as_bytes());
+        }
+        // Small limit that fits only a few rows must stop well before all 20 rows.
+        let err = capture_grid_reply_frame(&t, 7, 0, false, 300).unwrap_err();
+        match err {
+            GridError::TooLarge { asked, read, bytes, max } => {
+                assert_eq!((asked, max), (20, 300));
+                assert!(read > 0 && read < asked, "expected early stop: read={read}, asked={asked}");
+                assert!(bytes > max, "bytes={bytes} must exceed max={max}");
+            }
+            GridError::Engine(e) => panic!("unexpected engine error: {e}"),
+        }
+
+        // Tiny limit smaller than prefix + cursor suffix fails before reading any rows.
+        let err = capture_grid_reply_frame(&t, 7, 0, false, 16).unwrap_err();
+        match err {
+            GridError::TooLarge { asked, read, bytes, max } => {
+                assert_eq!((asked, read, max), (20, 0, 16));
+                assert!(bytes > max, "bytes={bytes} must exceed max={max}");
+            }
+            GridError::Engine(e) => panic!("unexpected engine error: {e}"),
+        }
+    }
 }

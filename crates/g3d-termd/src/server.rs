@@ -839,49 +839,6 @@ enum Flow {
     Close,
 }
 
-/// Strips C0/C1 controls, DEL, Unicode line/paragraph separators, and Unicode format / bidi
-/// characters (`Cf`), then clips to at most 128 UTF-8 bytes on a character boundary.
-pub(crate) fn sanitize_client(raw: &str) -> String {
-    const MAX_BYTES: usize = 128;
-    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
-    for c in raw.chars() {
-        if is_disallowed_client_char(c) {
-            continue;
-        }
-        if out.len() + c.len_utf8() > MAX_BYTES {
-            break;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn is_disallowed_client_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c as u32,
-            0x00AD
-                | 0x0600..=0x0605
-                | 0x061C
-                | 0x06DD
-                | 0x070F
-                | 0x0890..=0x0891
-                | 0x08E2
-                | 0x180E
-                | 0x200B..=0x200F
-                | 0x2028..=0x202E
-                | 0x2060..=0x206F
-                | 0xFEFF
-                | 0xFFF9..=0xFFFB
-                | 0x110BD
-                | 0x110CD
-                | 0x13430..=0x1343F
-                | 0x1BCA0..=0x1BCA3
-                | 0x1D173..=0x1D17A
-                | 0xE0000..=0xE007F
-        )
-}
-
 fn fatal(out: &ConnOut, code: &str, message: impl Into<String>) -> Flow {
     out.frame_and_close_after_drain(frame::encode_json(ty::ERROR, 0, &WireError::new(code, message)));
     Flow::Close
@@ -1002,7 +959,7 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             );
         }
         c.hello = true;
-        c.client = sanitize_client(&hello.client);
+        c.client = g3d_wire::sanitize_client(&hello.client);
         if let Some(entry) = srv.outs.lock().unwrap().get_mut(&c.id) {
             entry.client = c.client.clone();
         }
@@ -1647,7 +1604,8 @@ fn route_hold_told(reg: &Registry, h: u32, told: Told) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnOut, sanitize_client, wait_flushed_or_stalled_for};
+    use super::{ConnOut, wait_flushed_or_stalled_for};
+    use g3d_wire::{is_disallowed_client_char, sanitize_client};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixStream;
@@ -1655,9 +1613,10 @@ mod tests {
     #[test]
     fn sanitize_client_strips_controls_bidi_format_and_clips_on_char_boundary() {
         assert_eq!(sanitize_client("example-client/1.0"), "example-client/1.0");
-        // C0, DEL, C1, line/paragraph separators, bidi overrides/isolates/marks, format chars.
-        let dirty = "a\x00b\tc\nd\re\x1bf\x7fg\u{80}h\u{9b}i\u{00ad}j\u{061c}k\u{200b}l\u{200e}m\u{200f}n\u{2028}o\u{2029}p\u{202a}q\u{202e}r\u{2066}s\u{2069}t\u{feff}u\u{e0001}v";
-        assert_eq!(sanitize_client(dirty), "abcdefghijklmnopqrstuv");
+        // C0, DEL, C1, CGJ (U+034F), line/paragraph separators, bidi overrides/isolates/marks, format chars.
+        let dirty = "a\x00b\tc\nd\re\x1bf\x7fg\u{80}h\u{9b}i\u{00ad}j\u{034f}k\u{061c}l\u{200b}m\u{200e}n\u{200f}o\u{2028}p\u{2029}q\u{202a}r\u{202e}s\u{2066}t\u{2069}u\u{feff}v\u{e0001}w";
+        assert_eq!(sanitize_client(dirty), "abcdefghijklmnopqrstuvw");
+        assert!(is_disallowed_client_char('\u{034f}'));
 
         // 4-byte UTF-8 char straddling the 128-byte boundary (126 + 4 = 130 > 128 -> 126).
         let mut s126 = "a".repeat(126);

@@ -51,14 +51,23 @@ impl std::fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
+/// Writes one frame's 12-byte header into `dst` (which must be `HEADER_LEN` bytes)
+/// for a payload of `payload_len` bytes.
+pub fn write_header(dst: &mut [u8], ty: u8, stream: u32, payload_len: usize) {
+    assert_eq!(dst.len(), HEADER_LEN, "header slice must be HEADER_LEN bytes");
+    let len = u32::try_from(HEADER_AFTER_LEN + payload_len).expect("frame length fits u32");
+    dst[0..4].copy_from_slice(&len.to_le_bytes());
+    dst[4] = ty;
+    dst[5] = 0; // flags
+    dst[6..8].copy_from_slice(&0u16.to_le_bytes()); // reserved
+    dst[8..12].copy_from_slice(&stream.to_le_bytes());
+}
+
 /// Writes one frame's header into `out` for a payload of `payload_len` bytes.
 pub fn put_header(out: &mut Vec<u8>, ty: u8, stream: u32, payload_len: usize) {
-    let len = u32::try_from(HEADER_AFTER_LEN + payload_len).expect("frame length fits u32");
-    out.extend_from_slice(&len.to_le_bytes());
-    out.push(ty);
-    out.push(0); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    out.extend_from_slice(&stream.to_le_bytes());
+    let start = out.len();
+    out.resize(start + HEADER_LEN, 0);
+    write_header(&mut out[start..], ty, stream, payload_len);
 }
 
 /// One whole frame as bytes.
@@ -71,8 +80,53 @@ pub fn encode(ty: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 
 /// A JSON control frame (`HELLO`, `REQUEST`, `WELCOME`, `REPLY`, `EVENT`, `ERROR`).
 pub fn encode_json<T: serde::Serialize>(ty: u8, stream: u32, value: &T) -> Vec<u8> {
-    let json = serde_json::to_vec(value).expect("protocol types serialize");
-    encode(ty, stream, &json)
+    let mut out = vec![0u8; HEADER_LEN];
+    serde_json::to_writer(&mut out, value).expect("protocol types serialize");
+    let payload_len = out.len() - HEADER_LEN;
+    write_header(&mut out[..HEADER_LEN], ty, stream, payload_len);
+    out
+}
+
+/// Encodes a JSON control frame in a single pass, stopping as soon as the JSON
+/// payload would exceed `max` bytes. Returns `Ok(frame)` on fit, or
+/// `Err(bytes_seen)` (strictly `> max`) when the limit is exceeded.
+pub fn try_encode_json<T: serde::Serialize>(ty: u8, stream: u32, value: &T, max: usize) -> Result<Vec<u8>, usize> {
+    struct Bounded<'a> {
+        buf: &'a mut Vec<u8>,
+        max: usize,
+        over: Option<usize>,
+    }
+    impl std::io::Write for Bounded<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let payload_len = self.buf.len() - HEADER_LEN;
+            let next = payload_len.saturating_add(b.len());
+            if next > self.max {
+                self.over = Some(next);
+                return Err(std::io::Error::other("frame payload limit exceeded"));
+            }
+            self.buf.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = vec![0u8; HEADER_LEN];
+    let mut w = Bounded { buf: &mut out, max, over: None };
+    match serde_json::to_writer(&mut w, value) {
+        Ok(()) => {
+            let payload_len = out.len() - HEADER_LEN;
+            write_header(&mut out[..HEADER_LEN], ty, stream, payload_len);
+            Ok(out)
+        }
+        Err(e) => {
+            if let Some(over) = w.over {
+                Err(over)
+            } else {
+                panic!("protocol types serialize: {e}");
+            }
+        }
+    }
 }
 
 /// The size of `value` as a control frame's payload: its JSON, counted without building it. This

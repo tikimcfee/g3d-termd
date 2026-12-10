@@ -1660,8 +1660,8 @@ impl Owner {
         out.frame(frame::encode_json(ty::REPLY, 0, &ReplyErr { req, ok: false, error: WireError::owned(msg, owner) }));
     }
 
-    /// Measures an `ok` reply against `DEFAULT_MAX_FRAME` before sending (`Capture`), publishing
-    /// `subs` and `flow` ahead of either reply.
+    /// Encodes an `ok` reply in a single pass bounded by `DEFAULT_MAX_FRAME` (`Capture`),
+    /// publishing `subs` and `flow` ahead of either reply.
     fn reply_checked_published<B: Serialize>(
         &mut self,
         out: &ConnOut,
@@ -1671,19 +1671,32 @@ impl Owner {
         what: impl Fn() -> String,
     ) -> bool {
         let reply = ReplyOk { req, ok: true, body };
-        let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
-        if len > max {
-            let msg = format!(
-                "{rows} rows are {len} B as a reply ({}), over max_frame ({max} B); ask for fewer rows",
-                what()
-            );
-            self.reply_err_published(out, req, code::TOO_LARGE, msg);
-            return false;
+        let max = frame::DEFAULT_MAX_FRAME;
+        match frame::try_encode_json(ty::REPLY, 0, &reply, max) {
+            Ok(bytes) => {
+                self.publish_subs();
+                self.publish_flow();
+                out.frame(bytes);
+                true
+            }
+            Err(len) => {
+                let msg = format!(
+                    "{rows} rows are at least {len} B as a reply ({}), over max_frame ({max} B); ask for fewer rows",
+                    what()
+                );
+                self.reply_err_published(out, req, code::TOO_LARGE, msg);
+                false
+            }
         }
+    }
+
+    /// Publishes `subs` and `flow` into `stats.slow` and then queues a pre-encoded `REPLY` frame
+    /// (single-pass grid `capture`).
+    fn reply_frame_published(&mut self, out: &ConnOut, frame: Vec<u8>) {
+        debug_assert_eq!(frame.get(4), Some(&ty::REPLY));
         self.publish_subs();
         self.publish_flow();
-        out.frame(frame::encode_json(ty::REPLY, 0, &reply));
-        true
+        out.frame(frame);
     }
 
     /// Publishes `subs` and `flow` once and then answers a batch of queued `sync` barriers.
@@ -3273,10 +3286,17 @@ impl Owner {
                 // styled capture under the limit as text can be over it as a frame, which a
                 // client must refuse by closing the connection.
                 if c.format == Some(CaptureFormat::Grid) {
-                    match repaint::capture_grid(&self.term, history_rows, unwrap, frame::DEFAULT_MAX_FRAME) {
-                        Ok(g) => self.reply_checked_published(out, req, &g, g.rows, || {
-                            format!("{} runs", g.grid.iter().map(|r| r.runs.len()).sum::<usize>())
-                        }),
+                    match repaint::capture_grid_reply_frame(
+                        &self.term,
+                        req,
+                        history_rows,
+                        unwrap,
+                        frame::DEFAULT_MAX_FRAME,
+                    ) {
+                        Ok(frame) => {
+                            self.reply_frame_published(out, frame);
+                            true
+                        }
                         Err(repaint::GridError::TooLarge { asked, read, bytes, max }) => {
                             let msg = format!(
                                 "{asked} rows are over max_frame ({max} B) as a reply: the first {read} were {bytes} B \
@@ -4422,6 +4442,7 @@ mod tests {
             "reply_err_published",
             "reply_owned_published",
             "reply_checked_published",
+            "reply_frame_published",
             "reply_syncs_published",
             "reply_syncs_err_published",
             "reply_terminal_ended",

@@ -4,10 +4,12 @@
 pub mod filter;
 pub mod frame;
 pub mod msg;
+pub mod sanitize;
 
 pub use filter::QueryFilter;
 pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, ty};
 pub use msg::*;
+pub use sanitize::{MAX_CLIENT_BYTES, is_disallowed_client_char, sanitize_client};
 
 #[cfg(test)]
 mod tests {
@@ -812,6 +814,44 @@ mod tests {
         // An ESC is six bytes as JSON, a quote two: a styled capture is far larger than its text.
         let styled = CaptureReply { text: "\x1b".repeat(1000), rows: 1 };
         assert_eq!(json_len(&styled), 6 * 1000 + json_len(&CaptureReply { text: String::new(), rows: 1 }));
+    }
+
+    #[test]
+    fn try_encode_json_bounds_and_matches_encode_json() {
+        let cases: Vec<(u8, u32, String)> = vec![
+            (ty::REPLY, 0, String::new()),
+            (ty::REPLY, 0, "plain text".into()),
+            (ty::EVENT, 7, "\x1b[31m\"hello\"\\world\n\té漢🙂".into()),
+            (ty::REPLY, 0, "\x1b[1mA\x1b[0mB".repeat(256)),
+        ];
+        for (frame_ty, stream, text) in cases {
+            let reply = ReplyOk { req: 42, ok: true, body: &CaptureReply { text: text.clone(), rows: 12 } };
+            let want = encode_json(frame_ty, stream, &reply);
+            let exact = want.len() - HEADER_LEN;
+
+            // Exact fit at `max == exact` matches `encode_json` byte-for-byte.
+            let got = try_encode_json(frame_ty, stream, &reply, exact).expect("exact fit succeeds");
+            assert_eq!(got, want, "exact fit must match encode_json ({text:?})");
+
+            // Headroom above `exact` also matches `encode_json` byte-for-byte.
+            let got_room = try_encode_json(frame_ty, stream, &reply, exact + 64).expect("fit with headroom");
+            assert_eq!(got_room, want, "headroom fit must match encode_json ({text:?})");
+
+            // One byte over `max` (`max == exact - 1`) returns `Err(> max)`.
+            let over = try_encode_json(frame_ty, stream, &reply, exact - 1).expect_err("1 byte over must fail");
+            assert!(over > exact - 1, "expected Err(>{}), got Err({over})", exact - 1);
+
+            // `max == 0` always fails with `Err(> 0)`.
+            let zero = try_encode_json(frame_ty, stream, &reply, 0).expect_err("max=0 must fail");
+            assert!(zero > 0, "expected Err(>0), got Err({zero})");
+        }
+
+        // Early stop: a large payload fails well before serializing the whole value when `max` is small.
+        let big = ReplyOk { req: 1, ok: true, body: &CaptureReply { text: "x".repeat(100_000), rows: 100 } };
+        let full_len = json_len(&big);
+        let seen = try_encode_json(ty::REPLY, 0, &big, 64).expect_err("oversized payload must fail");
+        assert!(seen > 64, "seen={seen} must exceed max=64");
+        assert!(seen <= full_len, "seen={seen} must not exceed full length {full_len}");
     }
 
     #[test]

@@ -359,8 +359,10 @@ pub enum CellsError {
     InvalidCellScalar(u32),
     InvalidCellWidth(u8),
     InvalidWideTailContent(u32),
+    UnpairedWideCell { row_y: u16, col: u16, width: u8 },
     StyleIndexOutOfBounds { idx: u16, count: usize },
     ClusterIndexOutOfBounds { idx: u32, count: usize },
+    UnreferencedCluster { idx: u32, count: usize },
     InvalidClusterLen(usize),
     InvalidUtf8(&'static str),
     InvalidUriLen(usize),
@@ -409,14 +411,22 @@ impl fmt::Display for CellsError {
             Self::UnsortedRowY { prev, cur } => write!(f, "CELLS row_y not strictly ascending: {prev} then {cur}"),
             Self::UnknownRowFlags(fl) => write!(f, "unknown CELLS row_flags {fl:#04x}"),
             Self::TooManyRowCells { count, cols } => write!(f, "CELLS row cell_count {count} > cols {cols}"),
-            Self::InvalidCellScalar(cp) => write!(f, "CELLS cell content {cp:#x} is not a valid Unicode scalar"),
+            Self::InvalidCellScalar(cp) => {
+                write!(f, "CELLS scalar {cp:#x} is not a valid non-control Unicode scalar")
+            }
             Self::InvalidCellWidth(w) => write!(f, "invalid CELLS cell width {w}"),
             Self::InvalidWideTailContent(c) => write!(f, "CELLS wide tail cell has non-zero content {c:#x}"),
+            Self::UnpairedWideCell { row_y, col, width } => {
+                write!(f, "CELLS unpaired wide cell (width={width}) at row {row_y} col {col}")
+            }
             Self::StyleIndexOutOfBounds { idx, count } => {
                 write!(f, "CELLS style_idx {idx} out of bounds for style_count {count}")
             }
             Self::ClusterIndexOutOfBounds { idx, count } => {
                 write!(f, "CELLS cluster_idx {idx} out of bounds for cluster_count {count}")
+            }
+            Self::UnreferencedCluster { idx, count } => {
+                write!(f, "CELLS cluster entry {idx} (of {count}) is not referenced by any cell")
             }
             Self::InvalidClusterLen(n) => write!(f, "invalid CELLS cluster byte_len {n}"),
             Self::InvalidUtf8(where_) => write!(f, "invalid UTF-8 in CELLS {where_}"),
@@ -542,7 +552,10 @@ fn validate_cell(cell: WireCell, style_count: usize, cluster_count: usize) -> Re
     }
     if cell.content != 0 {
         if cell.content < CELLS_CLUSTER_BASE {
-            if char::from_u32(cell.content).is_none() {
+            let Some(ch) = char::from_u32(cell.content) else {
+                return Err(CellsError::InvalidCellScalar(cell.content));
+            };
+            if ch.is_control() {
                 return Err(CellsError::InvalidCellScalar(cell.content));
             }
         } else {
@@ -550,6 +563,38 @@ fn validate_cell(cell: WireCell, style_count: usize, cluster_count: usize) -> Re
             if idx as usize >= cluster_count {
                 return Err(CellsError::ClusterIndexOutOfBounds { idx, count: cluster_count });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every cluster entry `0..cluster_count` is referenced by at least one cell in `rows`.
+fn validate_all_clusters_referenced(rows: &[WireRow], cluster_count: usize) -> Result<(), CellsError> {
+    if cluster_count == 0 {
+        return Ok(());
+    }
+    let words = cluster_count.div_ceil(64);
+    let mut used = vec![0u64; words];
+    let mut distinct = 0usize;
+    for row in rows {
+        for cell in &row.cells {
+            if cell.content >= CELLS_CLUSTER_BASE {
+                let idx = (cell.content - CELLS_CLUSTER_BASE) as usize;
+                let w = idx >> 6;
+                let bit = 1u64 << (idx & 63);
+                if used[w] & bit == 0 {
+                    used[w] |= bit;
+                    distinct += 1;
+                }
+            }
+        }
+    }
+    if distinct == cluster_count {
+        return Ok(());
+    }
+    for i in 0..cluster_count {
+        if used[i >> 6] & (1u64 << (i & 63)) == 0 {
+            return Err(CellsError::UnreferencedCluster { idx: i as u32, count: cluster_count });
         }
     }
     Ok(())
@@ -603,8 +648,12 @@ fn validate_frame(frame: &CellsFrame) -> Result<(), CellsError> {
         if c.is_empty() || c.len() > CELLS_MAX_CLUSTER_BYTES {
             return Err(CellsError::InvalidClusterLen(c.len()));
         }
+        if let Some(ch) = c.chars().find(|ch| ch.is_control()) {
+            return Err(CellsError::InvalidCellScalar(ch as u32));
+        }
     }
     let mut prev_y: Option<u16> = None;
+    let mut cluster_ref_cells = 0usize;
     for row in &frame.rows {
         if row.row_y >= h.rows {
             return Err(CellsError::InvalidRowY { row_y: row.row_y, rows: h.rows });
@@ -621,10 +670,31 @@ fn validate_frame(frame: &CellsFrame) -> Result<(), CellsError> {
         if row.cells.len() > usize::from(h.cols) {
             return Err(CellsError::TooManyRowCells { count: row.cells.len(), cols: h.cols });
         }
-        for &cell in &row.cells {
+        let mut expect_wide_tail = false;
+        for (col, &cell) in row.cells.iter().enumerate() {
             validate_cell(cell, frame.styles.len(), frame.clusters.len())?;
+            if expect_wide_tail {
+                if cell.width != 0 {
+                    return Err(CellsError::UnpairedWideCell { row_y: row.row_y, col: col as u16, width: cell.width });
+                }
+                expect_wide_tail = false;
+            } else if cell.width == 0 {
+                return Err(CellsError::UnpairedWideCell { row_y: row.row_y, col: col as u16, width: 0 });
+            } else if cell.width == 2 {
+                expect_wide_tail = true;
+            }
+            if cell.content >= CELLS_CLUSTER_BASE {
+                cluster_ref_cells += 1;
+            }
+        }
+        if expect_wide_tail {
+            return Err(CellsError::UnpairedWideCell { row_y: row.row_y, col: (row.cells.len() - 1) as u16, width: 2 });
         }
     }
+    if frame.clusters.len() > cluster_ref_cells {
+        return Err(CellsError::UnreferencedCluster { idx: cluster_ref_cells as u32, count: frame.clusters.len() });
+    }
+    validate_all_clusters_referenced(&frame.rows, frame.clusters.len())?;
     if let Some(links) = &frame.hyperlinks {
         if links.uris.len() > usize::from(u16::MAX) {
             return Err(CellsError::TooManyUris(links.uris.len()));
@@ -975,6 +1045,7 @@ pub fn decode_cells(payload: &[u8]) -> Result<CellsFrame, CellsError> {
     let mut rows = Vec::with_capacity(dirty_rows_n);
     let mut prev_y: Option<u16> = None;
     let mut max_cluster_ref: Option<u32> = None;
+    let mut cluster_ref_cells = 0usize;
     for _ in 0..dirty_rows_n {
         let row_y = r.take_u16()?;
         let flags = r.take_u8()?;
@@ -1007,7 +1078,8 @@ pub fn decode_cells(payload: &[u8]) -> Result<CellsFrame, CellsError> {
             return Err(CellsError::Truncated { need: cells_bytes, have: r.remaining() });
         }
         let mut cells = Vec::with_capacity(cell_count);
-        for _ in 0..cell_count {
+        let mut expect_wide_tail = false;
+        for col in 0..cell_count {
             let content = r.take_u32()?;
             let style_idx = r.take_u16()?;
             let width = r.take_u8()?;
@@ -1021,20 +1093,37 @@ pub fn decode_cells(payload: &[u8]) -> Result<CellsFrame, CellsError> {
             if width == 0 && content != 0 {
                 return Err(CellsError::InvalidWideTailContent(content));
             }
+            if expect_wide_tail {
+                if width != 0 {
+                    return Err(CellsError::UnpairedWideCell { row_y, col: col as u16, width });
+                }
+                expect_wide_tail = false;
+            } else if width == 0 {
+                return Err(CellsError::UnpairedWideCell { row_y, col: col as u16, width: 0 });
+            } else if width == 2 {
+                expect_wide_tail = true;
+            }
             if usize::from(style_idx) >= style_count {
                 return Err(CellsError::StyleIndexOutOfBounds { idx: style_idx, count: style_count });
             }
             if content != 0 {
                 if content < CELLS_CLUSTER_BASE {
-                    if char::from_u32(content).is_none() {
+                    let Some(ch) = char::from_u32(content) else {
+                        return Err(CellsError::InvalidCellScalar(content));
+                    };
+                    if ch.is_control() {
                         return Err(CellsError::InvalidCellScalar(content));
                     }
                 } else {
                     let cidx = content - CELLS_CLUSTER_BASE;
                     max_cluster_ref = Some(max_cluster_ref.map_or(cidx, |m| m.max(cidx)));
+                    cluster_ref_cells += 1;
                 }
             }
             cells.push(WireCell { content, style_idx, width });
+        }
+        if expect_wide_tail {
+            return Err(CellsError::UnpairedWideCell { row_y, col: (cell_count - 1) as u16, width: 2 });
         }
         rows.push(WireRow { row_y, flags, cells });
     }
@@ -1047,6 +1136,16 @@ pub fn decode_cells(payload: &[u8]) -> Result<CellsFrame, CellsError> {
     if r.remaining() < min_cluster_bytes {
         return Err(CellsError::Truncated { need: min_cluster_bytes, have: r.remaining() });
     }
+    // Reject unreferenced clusters before allocating the cluster table (closes allocation amplification).
+    if cluster_count > cluster_ref_cells {
+        return Err(CellsError::UnreferencedCluster { idx: cluster_ref_cells as u32, count: cluster_count });
+    }
+    if let Some(max_cidx) = max_cluster_ref
+        && max_cidx as usize >= cluster_count
+    {
+        return Err(CellsError::ClusterIndexOutOfBounds { idx: max_cidx, count: cluster_count });
+    }
+    validate_all_clusters_referenced(&rows, cluster_count)?;
     let mut clusters = Vec::with_capacity(cluster_count);
     for _ in 0..cluster_count {
         let len = usize::from(r.take_u16()?);
@@ -1055,12 +1154,10 @@ pub fn decode_cells(payload: &[u8]) -> Result<CellsFrame, CellsError> {
         }
         let bytes = r.take(len)?;
         let s = std::str::from_utf8(bytes).map_err(|_| CellsError::InvalidUtf8("cluster"))?;
+        if let Some(ch) = s.chars().find(|ch| ch.is_control()) {
+            return Err(CellsError::InvalidCellScalar(ch as u32));
+        }
         clusters.push(s.to_owned());
-    }
-    if let Some(max_cidx) = max_cluster_ref
-        && max_cidx as usize >= clusters.len()
-    {
-        return Err(CellsError::ClusterIndexOutOfBounds { idx: max_cidx, count: clusters.len() });
     }
 
     let hyperlinks = if header.flags & cells_flags::HAS_HYPERLINKS != 0 {
@@ -1168,13 +1265,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn round_trip_full_and_delta_with_all_sections() {
-        let full = sample_full_frame();
-        let bytes = encode_cells_payload(&full).unwrap();
-        assert_eq!(decode_cells(&bytes).unwrap(), full);
-
-        let delta = CellsFrame {
+    fn sample_all_sections_delta() -> CellsFrame {
+        CellsFrame {
             header: CellsHeader {
                 seq: 1234,
                 frame_id: 7,
@@ -1229,8 +1321,16 @@ mod tests {
                 uris: vec!["https://example.org/docs".into()],
                 spans: vec![WireLinkSpan { row: 22, start_col: 0, end_col: 2, uri_idx: 0 }],
             }),
-        };
+        }
+    }
 
+    #[test]
+    fn round_trip_full_and_delta_with_all_sections() {
+        let full = sample_full_frame();
+        let bytes = encode_cells_payload(&full).unwrap();
+        assert_eq!(decode_cells(&bytes).unwrap(), full);
+
+        let delta = sample_all_sections_delta();
         let payload = encode_cells_payload(&delta).unwrap();
         assert_eq!(decode_cells(&payload).unwrap(), delta);
 
@@ -1247,6 +1347,11 @@ mod tests {
         // Every strict prefix must return Truncated (never panic).
         for len in 0..valid.len() {
             assert!(matches!(decode_cells(&valid[..len]), Err(CellsError::Truncated { .. })), "len={len}");
+        }
+        // Every strict prefix of the all-sections delta also returns Truncated.
+        let valid_delta = encode_cells_payload(&sample_all_sections_delta()).unwrap();
+        for len in 0..valid_delta.len() {
+            assert!(matches!(decode_cells(&valid_delta[..len]), Err(CellsError::Truncated { .. })), "delta len={len}");
         }
         // Trailing byte rejected.
         valid.push(0);
@@ -1278,16 +1383,78 @@ mod tests {
         bad[8..16].copy_from_slice(&2u64.to_le_bytes());
         assert_eq!(decode_cells(&bad), Err(CellsError::InvalidFrameId(2)));
 
-        // Surrogate scalar in cell content.
-        let mut surrogate = sample_full_frame();
-        surrogate.rows[0].cells[0].content = 0xD800;
-        assert_eq!(encode_cells_payload(&surrogate), Err(CellsError::InvalidCellScalar(0xD800)));
+        // Surrogate and C0/DEL/C1 control scalars in cell content and clusters rejected.
+        for bad_cp in [0xD800u32, 0x07, 0x1B, 0x7F, 0x80, 0x9B] {
+            let mut f = sample_full_frame();
+            f.rows[0].cells[0].content = bad_cp;
+            assert_eq!(encode_cells_payload(&f), Err(CellsError::InvalidCellScalar(bad_cp)));
+        }
+        for bad_cluster in ["a\x1bb", "a\0b", "a\x7fb", "a\u{0085}b"] {
+            let mut f = sample_all_sections_delta();
+            f.clusters[0] = bad_cluster.into();
+            assert!(matches!(encode_cells_payload(&f), Err(CellsError::InvalidCellScalar(_))));
+        }
+
+        // Wide-cell pairing enforced on both encode and decode.
+        let mut wide_at_end = sample_full_frame();
+        wide_at_end.rows[0].cells[1].width = 2;
+        assert!(matches!(
+            encode_cells_payload(&wide_at_end),
+            Err(CellsError::UnpairedWideCell { col: 1, width: 2, .. })
+        ));
+        let mut wide_before_narrow = sample_full_frame();
+        wide_before_narrow.rows[0].cells[0].width = 2;
+        assert!(matches!(
+            encode_cells_payload(&wide_before_narrow),
+            Err(CellsError::UnpairedWideCell { col: 1, width: 1, .. })
+        ));
+        let mut orphan_tail = sample_full_frame();
+        orphan_tail.rows[0].cells[0] = WireCell { content: 0, style_idx: 0, width: 0 };
+        assert!(matches!(
+            encode_cells_payload(&orphan_tail),
+            Err(CellsError::UnpairedWideCell { col: 0, width: 0, .. })
+        ));
 
         // Huge bogus cluster_count must NOT OOM — rejected as Truncated before allocation.
         let mut huge_clusters = valid.clone();
         let cl_off = huge_clusters.len() - 4;
         huge_clusters[cl_off..cl_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(decode_cells(&huge_clusters), Err(CellsError::Truncated { .. })));
+
+        // Unreferenced cluster amplification payload (0 dirty rows, 1000 1-byte clusters) rejected before allocation.
+        let empty_full = CellsFrame {
+            header: CellsHeader {
+                seq: 1,
+                frame_id: 1,
+                cols: 80,
+                rows: 24,
+                flags: cells_flags::FULL,
+                cursor_col: 0,
+                cursor_row: 0,
+                cursor_flags: 0,
+                format_ver: CELLS_FORMAT_VER,
+                dirty_row_count: 0,
+            },
+            scroll: None,
+            colors: None,
+            styles: vec![],
+            rows: vec![],
+            clusters: vec![],
+            hyperlinks: None,
+        };
+        let mut cluster_bomb = encode_cells_payload(&empty_full).unwrap();
+        let off = cluster_bomb.len() - 4;
+        cluster_bomb[off..off + 4].copy_from_slice(&1000u32.to_le_bytes());
+        for _ in 0..1000 {
+            cluster_bomb.extend_from_slice(&[1, 0, b'a']);
+        }
+        assert_eq!(decode_cells(&cluster_bomb), Err(CellsError::UnreferencedCluster { idx: 0, count: 1000 }));
+
+        // Partially unreferenced cluster table (2 cells both referencing cluster 0, entry 1 unused) rejected.
+        let mut unused_entry = sample_all_sections_delta();
+        unused_entry.rows[1].cells[0].content = CELLS_CLUSTER_BASE; // both refs point to 0
+        unused_entry.clusters.push("e\u{0301}".into()); // entry 1 unreferenced
+        assert_eq!(encode_cells_payload(&unused_entry), Err(CellsError::UnreferencedCluster { idx: 1, count: 2 }));
 
         // Hidden cursor on a live frame preserves valid viewport position; out-of-bounds rejected.
         let mut hidden = sample_full_frame();
@@ -1310,8 +1477,10 @@ mod tests {
 
     #[test]
     fn fuzz_decoder_never_panics_on_arbitrary_bytes() {
-        // Deterministic xorshift64* corpus: pure random, mutated valid frames, extreme counts.
+        // Deterministic xorshift64* corpus seeded from both FULL and all-sections DELTA frames
+        // (scroll, colors, styles, wide cells, clusters, hyperlinks), plus count perturbations.
         let base_full = encode_cells_payload(&sample_full_frame()).unwrap();
+        let base_delta = encode_cells_payload(&sample_all_sections_delta()).unwrap();
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             state ^= state >> 12;
@@ -1321,12 +1490,13 @@ mod tests {
         };
 
         let mut buf = Vec::with_capacity(512);
-        for i in 0..20_000 {
+        for i in 0..30_000 {
             buf.clear();
-            match i % 4 {
+            let seed = if i & 1 == 0 { &base_delta } else { &base_full };
+            match i % 6 {
                 0 => {
-                    // Mutate valid frame at 1..4 byte offsets.
-                    buf.extend_from_slice(&base_full);
+                    // Mutate valid FULL or all-sections DELTA at 1..4 byte offsets.
+                    buf.extend_from_slice(seed);
                     let flips = (next() % 4) + 1;
                     for _ in 0..flips {
                         let idx = (next() as usize) % buf.len();
@@ -1334,15 +1504,28 @@ mod tests {
                     }
                 }
                 1 => {
+                    // Targeted count perturbation inside valid frames (hits scroll/colors/styles/rows/clusters/links).
+                    buf.extend_from_slice(seed);
+                    let pos = (next() as usize) % buf.len().saturating_sub(3).max(1);
+                    let extreme: &[u8] = match next() % 4 {
+                        0 => &[0xff, 0xff],
+                        1 => &[0x00, 0x00],
+                        2 => &[0xff, 0xff, 0xff, 0xff],
+                        _ => &[0x01, 0x00],
+                    };
+                    let n = extreme.len().min(buf.len() - pos);
+                    buf[pos..pos + n].copy_from_slice(&extreme[..n]);
+                }
+                2 => {
                     // Random length 0..256 arbitrary bytes.
                     let len = (next() as usize) % 256;
                     for _ in 0..len {
                         buf.push(next() as u8);
                     }
                 }
-                2 => {
+                3 => {
                     // Valid header prefix + random tail (tests every section parser & OOM guards).
-                    buf.extend_from_slice(&base_full[..CELLS_HEADER_LEN]);
+                    buf.extend_from_slice(&seed[..CELLS_HEADER_LEN]);
                     let flags = (next() as u32) & cells_flags::KNOWN_MASK;
                     buf[20..24].copy_from_slice(&flags.to_le_bytes());
                     let tail = (next() as usize) % 192;
@@ -1350,11 +1533,20 @@ mod tests {
                         buf.push(next() as u8);
                     }
                 }
+                4 => {
+                    // Valid prefix up to a random section boundary + mutated tail.
+                    let cut = CELLS_HEADER_LEN + ((next() as usize) % (seed.len() - CELLS_HEADER_LEN));
+                    buf.extend_from_slice(&seed[..cut]);
+                    let extra = (next() as usize) % 64;
+                    for _ in 0..extra {
+                        buf.push(next() as u8);
+                    }
+                }
                 _ => {
                     // Truncated or extended valid frame.
-                    let len = (next() as usize) % (base_full.len() + 32);
+                    let len = (next() as usize) % (seed.len() + 32);
                     for j in 0..len {
-                        buf.push(base_full.get(j).copied().unwrap_or_else(|| next() as u8));
+                        buf.push(seed.get(j).copied().unwrap_or_else(|| next() as u8));
                     }
                 }
             }

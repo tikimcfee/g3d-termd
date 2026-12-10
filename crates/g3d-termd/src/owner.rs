@@ -990,6 +990,9 @@ struct Owner {
     /// (1.11, feature `cells`) Set when PTY bytes were fed into `self.term` and have not yet been
     /// flushed to live `Mode::Cells` subscribers.
     cells_dirty: bool,
+    /// (1.11, feature `cells`) Rate-limits repeated encode or `max_frame` overflow diagnostics;
+    /// cleared on the next successful `CELLS` frame.
+    cells_error_logged: bool,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1364,6 +1367,7 @@ impl Owner {
             state_ver: 1,
             cells: None,
             cells_dirty: false,
+            cells_error_logged: false,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
@@ -2241,6 +2245,40 @@ impl Owner {
         self.send(i, false, frame::encode_repaint(self.tref.handle, head, &vt), None, Some(self.seq));
     }
 
+    fn cells_payload_fits(body_len: usize) -> bool {
+        g3d_wire::CELLS_PREFIX_LEN.saturating_add(body_len) <= frame::DEFAULT_MAX_FRAME
+    }
+
+    fn log_cells_error_once(&mut self, msg: String) {
+        if !self.cells_error_logged {
+            crate::log(&msg);
+            self.cells_error_logged = true;
+        }
+    }
+
+    /// Invalidates the `CELLS` delta baseline and zeroes `cells_frame_id` on every live
+    /// `Mode::Cells` subscriber so the next flush emits a fresh `FULL` rather than a delta
+    /// against a corrupted or skipped baseline.
+    fn invalidate_cells_live(&mut self) {
+        if let Some(c) = &mut self.cells {
+            c.invalidate();
+        }
+        for s in &mut self.subs {
+            if s.mode == Mode::Cells && s.view.is_none() {
+                s.cells_frame_id = 0;
+            }
+        }
+    }
+
+    /// Releases the lazy `CellsTracker` (~136 KiB) once no `Mode::Cells` subscriber remains.
+    fn maybe_drop_cells_tracker(&mut self) {
+        if !self.subs.iter().any(|s| s.mode == Mode::Cells) {
+            self.cells = None;
+            self.cells_dirty = false;
+            self.cells_error_logged = false;
+        }
+    }
+
     /// Flushes any pending PTY updates as one `CELLS` frame (shared zero-copy body) to every
     /// live `Mode::Cells` subscriber. Called once per `poll()` read burst (zero timers).
     fn flush_cells(&mut self) {
@@ -2264,7 +2302,8 @@ impl Owner {
             match crate::cells::CellsTracker::new() {
                 Ok(t) => self.cells = Some(t),
                 Err(e) => {
-                    crate::log(&format!("terminal {}: cells tracker init: {e}", self.tref.id));
+                    self.invalidate_cells_live();
+                    self.log_cells_error_once(format!("terminal {}: cells tracker init: {e}", self.tref.id));
                     return;
                 }
             }
@@ -2275,13 +2314,26 @@ impl Owner {
                 Ok(Some(enc)) => enc,
                 Ok(None) => return,
                 Err(e) => {
-                    crate::log(&format!("terminal {}: cells delta encode: {e}", self.tref.id));
+                    self.invalidate_cells_live();
+                    self.log_cells_error_once(format!("terminal {}: cells delta encode: {e}", self.tref.id));
                     return;
                 }
             }
         };
+        if !Self::cells_payload_fits(encoded.body.len()) {
+            let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
+            self.invalidate_cells_live();
+            self.log_cells_error_once(format!(
+                "terminal {}: CELLS frame ({payload_len} B) exceeds max_frame ({} B); dropping frame",
+                self.tref.id,
+                frame::DEFAULT_MAX_FRAME
+            ));
+            return;
+        }
+        self.cells_error_logged = false;
         let handle = self.tref.handle;
         let seq = self.seq;
+        let mut need_full: Vec<usize> = Vec::new();
         for i in live_indices {
             if encoded.is_full {
                 let head = g3d_wire::cells_head(handle, seq, 1, encoded.body.len());
@@ -2289,7 +2341,7 @@ impl Owner {
                     self.subs[i].cells_frame_id = 1;
                 }
             } else if self.subs[i].cells_frame_id == 0 {
-                self.push_live_cells_full(i);
+                need_full.push(i);
             } else {
                 let next_id = self.subs[i].cells_frame_id + 1;
                 let head = g3d_wire::cells_head(handle, seq, next_id, encoded.body.len());
@@ -2298,18 +2350,35 @@ impl Owner {
                 }
             }
         }
+        if !need_full.is_empty() {
+            self.push_live_cells_full_indices(&need_full);
+        }
     }
 
     fn push_live_cells_full(&mut self, i: usize) {
-        if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
-            self.subs[i].cells_frame_id = 0;
+        self.push_live_cells_full_indices(&[i]);
+    }
+
+    /// Encodes one shared `CELLS (FULL)` body and sends it to every ready `Mode::Cells`
+    /// subscriber in `indices` (zeroing `cells_frame_id` for lagging/suspended ones).
+    fn push_live_cells_full_indices(&mut self, indices: &[usize]) {
+        let mut ready: Vec<usize> = Vec::with_capacity(indices.len());
+        for &i in indices {
+            if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
+                self.subs[i].cells_frame_id = 0;
+            } else {
+                ready.push(i);
+            }
+        }
+        if ready.is_empty() {
             return;
         }
         if self.cells.is_none() {
             match crate::cells::CellsTracker::new() {
                 Ok(t) => self.cells = Some(t),
                 Err(e) => {
-                    crate::log(&format!("terminal {}: cells tracker init: {e}", self.tref.id));
+                    self.invalidate_cells_live();
+                    self.log_cells_error_once(format!("terminal {}: cells tracker init: {e}", self.tref.id));
                     return;
                 }
             }
@@ -2319,14 +2388,30 @@ impl Owner {
             match tracker.encode_live_full(&self.term, self.seq) {
                 Ok(enc) => enc,
                 Err(e) => {
-                    crate::log(&format!("terminal {}: cells full encode: {e}", self.tref.id));
+                    self.invalidate_cells_live();
+                    self.log_cells_error_once(format!("terminal {}: cells full encode: {e}", self.tref.id));
                     return;
                 }
             }
         };
-        let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
-        if self.send(i, false, head, Some(encoded.body), Some(self.seq)) {
-            self.subs[i].cells_frame_id = 1;
+        if !Self::cells_payload_fits(encoded.body.len()) {
+            let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
+            self.invalidate_cells_live();
+            self.log_cells_error_once(format!(
+                "terminal {}: CELLS FULL ({payload_len} B) exceeds max_frame ({} B); dropping frame",
+                self.tref.id,
+                frame::DEFAULT_MAX_FRAME
+            ));
+            return;
+        }
+        self.cells_error_logged = false;
+        let handle = self.tref.handle;
+        let seq = self.seq;
+        for i in ready {
+            let head = g3d_wire::cells_head(handle, seq, 1, encoded.body.len());
+            if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
+                self.subs[i].cells_frame_id = 1;
+            }
         }
     }
 
@@ -2338,10 +2423,20 @@ impl Owner {
         let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top) {
             Ok(enc) => enc,
             Err(e) => {
-                crate::log(&format!("terminal {}: cells view encode: {e}", self.tref.id));
+                self.log_cells_error_once(format!("terminal {}: cells view encode: {e}", self.tref.id));
                 return;
             }
         };
+        if !Self::cells_payload_fits(encoded.body.len()) {
+            let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
+            self.log_cells_error_once(format!(
+                "terminal {}: CELLS VIEW ({payload_len} B) exceeds max_frame ({} B); dropping frame",
+                self.tref.id,
+                frame::DEFAULT_MAX_FRAME
+            ));
+            return;
+        }
+        self.cells_error_logged = false;
         let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
         self.send(i, false, head, Some(encoded.body), Some(self.seq));
     }
@@ -2740,13 +2835,17 @@ impl Owner {
     fn announce_size_cleared_range(&mut self, range: std::ops::Range<usize>, r: Resized, cleared: &[bool]) {
         debug_assert_eq!(cleared.len(), range.end - range.start);
         self.legacy_event_range(range.clone(), false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
+        let mut cells_subs: Vec<usize> = Vec::new();
         for (offset, i) in range.enumerate() {
             let had_view = cleared.get(offset).copied().unwrap_or(false);
             match self.subs[i].mode {
-                Mode::Cells => self.push_live_cells_full(i),
+                Mode::Cells => cells_subs.push(i),
                 Mode::Raw if had_view || r.pulled_scrollback => self.push_live_repaint(i, 0),
                 _ => {}
             }
+        }
+        if !cells_subs.is_empty() {
+            self.push_live_cells_full_indices(&cells_subs);
         }
     }
 
@@ -2991,6 +3090,7 @@ impl Owner {
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
+                    self.maybe_drop_cells_tracker();
                     let writer_cleared = self.clear_last_writer_of_inner(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
@@ -3033,6 +3133,7 @@ impl Owner {
                     self.release_mouse_grab_for(conn, i);
                     self.clear_prior_owner(conn);
                     self.subs.remove(i);
+                    self.maybe_drop_cells_tracker();
                     let writer_cleared = self.clear_last_writer_of_inner(conn);
                     if let Some(l) = self.lease.take_if(|l| l.owner == conn) {
                         self.restore_lease_on_leave(l);
@@ -4402,6 +4503,7 @@ impl Owner {
             self.event_to(i, true, &Event::Closed { ver });
         }
         self.subs.clear();
+        self.maybe_drop_cells_tracker();
         // The holder lets go first: a `create` that reuses the id can come the moment the terminal
         // leaves the registry, and its spawn, behind this on the link, must find the id free (it
         // was refused `spawn_failed`, "exists", when the release came after).
@@ -4709,5 +4811,14 @@ mod tests {
             terminal_ended_calls >= 5,
             "expected reply_terminal_ended calls in finish/refuse, found {terminal_ended_calls}"
         );
+    }
+
+    #[test]
+    fn cells_payload_fits_respects_max_frame_boundary() {
+        let max_body = g3d_wire::frame::DEFAULT_MAX_FRAME - g3d_wire::CELLS_PREFIX_LEN;
+        assert!(super::Owner::cells_payload_fits(0));
+        assert!(super::Owner::cells_payload_fits(max_body));
+        assert!(!super::Owner::cells_payload_fits(max_body + 1));
+        assert!(!super::Owner::cells_payload_fits(usize::MAX));
     }
 }

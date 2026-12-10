@@ -561,56 +561,116 @@ fn cells_resize_repaint_view_input_snap_and_suspend() {
 
 #[test]
 fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
-    let d = Daemon::start_with(&["--lossy-queue", "2048"]);
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--lossy-queue",
+        "2048",
+        "--status-min-interval-ms",
+        "10",
+        "--status-interval-ms",
+        "10",
+    ]);
     let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
-    ctrl.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut sf = Client::connect(&d.socket, "status-follow").unwrap();
+    let mut slow = stalled_client(&d);
+    for cli in [&mut ctrl, &mut sf, &mut slow] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: StatusFollowReply = sf.request(Op::StatusFollow(StatusFollow { interval_ms: Some(10) })).unwrap();
 
-    // Producer floods until marker written; stalled lossy cells client won't read until flood finishes.
-    let done_file = d.dir.join("flood.done");
+    let gate = d.dir.join("cells-lag.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    // Flood enough distinct lines to fill the Unix socket buffer + 2048 B lossy queue even after
+    // burst coalescing, guaranteeing `slow` trips real lossy lag before `FLOOD_DONE`.
     let script = format!(
-        "stty raw -echo; \
-         i=1; while [ $i -le 4000 ]; do printf 'FLOOD_%05d_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\\r\\n' $i; i=$((i+1)); done; \
-         printf 'FLOOD_DONE'; \
-         touch '{}'; \
+        "stty raw -echo; printf 'READY\\r\\n'; read -r _ < '{}'; \
+         i=1; while [ $i -le 30000 ]; do \
+           printf 'F%06d_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\\r\\n' $i; \
+           i=$((i+1)); \
+         done; \
+         printf '\\033]2;after-lag\\007FLOOD_DONE'; \
          exec sleep 100",
-        done_file.display(),
+        gate.display(),
     );
     let cr = create(&mut ctrl, "lag", &["sh", "-c", &script], 80, 24);
     let h = cr.handle;
 
-    let mut slow = stalled_client(&d);
     let _: SubscribeReply =
         slow.request(Op::Subscribe(sub_cells("lag", Role::Watch, Some(Flow::Lossy), None))).unwrap();
-    slow.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-
-    // Wait for flood to finish while `slow` is not reading.
-    let until = Instant::now() + Duration::from_secs(15);
-    while !done_file.exists()
-        || !ctrl
-            .request::<CaptureReply>(Op::Capture(Capture {
-                id: "lag".into(),
-                format: None,
-                history_rows: None,
-                unwrap: None,
-            }))
-            .unwrap()
-            .text
-            .contains("FLOOD_DONE")
-    {
-        assert!(Instant::now() < until, "flood never finished");
-        std::thread::yield_now();
-    }
-
-    // Now drain `slow`: if it tripped lag (expected with 2048 B queue), verify EVENT lagged ->
-    // EVENT state -> CELLS (FULL) order and that screen converges to FLOOD_DONE.
     let mut s = MiniScreen::new();
     let mut q = FrameQueue::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !s.all_text().contains("READY") {
+        assert!(Instant::now() < until, "slow never saw READY");
+        let f = q.next_for(&mut slow, h);
+        if f.ty == ty::CELLS {
+            s.apply(&decode_cells(&f.payload).unwrap());
+        }
+    }
+
+    // Also subscribe `ctrl` (`Mode::None`) to observe the final title without lagging.
+    let sctrl: SubscribeReply = ctrl
+        .request(Op::Subscribe(Subscribe {
+            id: "lag".into(),
+            mode: Mode::None,
+            role: Role::Watch,
+            history_rows: None,
+            flow: Some(Flow::Lossy),
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+            state_events: Some(true),
+            suspended: None,
+            last_created_at: None,
+        }))
+        .unwrap();
+
+    // Start the flood while `slow` is NOT reading; wait event-driven via `status_follow` for
+    // `slow` to enter real lossy lag, and via `ctrl` for the flood to finish.
+    use std::io::Write;
+    gate_fd.write_all(b"go\n").unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut observed_lagging = false;
+    while !observed_lagging {
+        assert!(Instant::now() < until, "slow never entered lossy lag");
+        let f = sf.read_frame().unwrap();
+        if f.ty == ty::EVENT
+            && f.stream == 0
+            && let Ok(Event::Status(st)) = serde_json::from_slice::<Event>(&f.payload)
+            && st.terminals.iter().any(|t| t.id == "lag" && t.subscribers.iter().any(|sub| sub.lagging))
+        {
+            observed_lagging = true;
+        }
+    }
+    let mut ctrl_q = FrameQueue::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "ctrl never saw after-lag title");
+        let f = ctrl_q.next_for(&mut ctrl, sctrl.handle);
+        if f.ty == ty::EVENT
+            && let Ok(Event::State(st)) = serde_json::from_slice::<Event>(&f.payload)
+            && st.title == "after-lag"
+        {
+            break;
+        }
+    }
+
+    // Now drain `slow`: MUST observe EVENT lagged -> EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
     let mut saw_lagged = false;
     let mut state_after_lagged = false;
     let mut full_after_lagged = false;
     let until = Instant::now() + Duration::from_secs(15);
-    while !s.all_text().contains("FLOOD_DONE") || (saw_lagged && !full_after_lagged) {
-        assert!(Instant::now() < until, "slow client never converged; saw_lagged={saw_lagged}");
+    while !s.all_text().contains("FLOOD_DONE") || !full_after_lagged {
+        assert!(
+            Instant::now() < until,
+            "slow client never converged; saw_lagged={saw_lagged} full={full_after_lagged}"
+        );
         let f = q.next_for(&mut slow, h);
         match f.ty {
             ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
@@ -638,5 +698,94 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
             other => panic!("unexpected frame {other:#x}"),
         }
     }
+    assert!(saw_lagged, "test must genuinely trip lossy lag on Mode::Cells");
+    assert!(full_after_lagged, "lagged Mode::Cells sub must receive resync CELLS (FULL)");
     assert!(s.all_text().contains("FLOOD_DONE"));
+}
+
+#[test]
+fn cells_oversized_full_drops_without_killing_connection_and_recovers_on_shrink() {
+    let d = Daemon::start_with(&["--idle-exit", "0"]);
+    let mut c = Client::connect(&d.socket, "oversized").unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+
+    // 2048x1050 = 2,150,400 cells (~17.2 MiB > 16 MiB DEFAULT_MAX_FRAME when filled).
+    let cr = create(
+        &mut c,
+        "huge",
+        &[
+            "sh",
+            "-c",
+            "stty raw -echo; \
+             line=$(printf '%02048d' 0 | tr '0' 'X'); \
+             i=0; while [ $i -lt 1050 ]; do printf '%s' \"$line\"; i=$((i+1)); done; \
+             printf '\\033]2;filled\\007'; \
+             exec sleep 100",
+        ],
+        2048,
+        1050,
+    );
+    let h = cr.handle;
+
+    // Wait until the huge screen is filled while subscribing in Mode::None first.
+    let _: SubscribeReply = c
+        .request(Op::Subscribe(Subscribe {
+            id: "huge".into(),
+            mode: Mode::None,
+            role: Role::Own,
+            history_rows: None,
+            flow: Some(Flow::Lossy),
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+            state_events: Some(true),
+            suspended: None,
+            last_created_at: None,
+        }))
+        .unwrap();
+    let mut q = FrameQueue::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < until, "huge screen never finished filling");
+        let f = q.next_for(&mut c, h);
+        if f.ty == ty::EVENT
+            && let Ok(Event::State(st)) = serde_json::from_slice::<Event>(&f.payload)
+            && st.title == "filled"
+        {
+            break;
+        }
+    }
+
+    // Now a second connection subscribes in Mode::Cells: the initial FULL is > 16 MiB, so the
+    // daemon must drop it instead of sending a > max_frame frame that breaks framing.
+    let mut viewer = Client::connect(&d.socket, "cells-viewer").unwrap();
+    viewer.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let _: SubscribeReply =
+        viewer.request(Op::Subscribe(sub_cells("huge", Role::Watch, Some(Flow::Lossy), None))).unwrap();
+
+    // Connection MUST still be alive and answer normal requests cleanly!
+    let list: ListReply = viewer.request(Op::List).unwrap();
+    assert!(list.terminals.iter().any(|t| t.id == "huge"));
+
+    // Shrink back to 80x24: viewer must now receive a valid FULL CELLS frame and recover cleanly!
+    let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 80, rows: 24 })).unwrap();
+    let mut vq = FrameQueue::new();
+    let mut vs = MiniScreen::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    let mut recovered = false;
+    while !recovered {
+        assert!(Instant::now() < until, "viewer never received recovered FULL after shrink");
+        let f = vq.next_for(&mut viewer, h);
+        if f.ty == ty::CELLS {
+            let cf = decode_cells(&f.payload).unwrap();
+            assert!(cf.header.is_full(), "recovery after oversized drop must be FULL");
+            assert_eq!((cf.header.cols, cf.header.rows), (80, 24));
+            vs.apply(&cf);
+            recovered = true;
+        }
+    }
+    assert!(vs.all_text().contains("XXXX"));
 }

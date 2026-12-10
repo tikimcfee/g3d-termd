@@ -1,4 +1,4 @@
-# The termd wire, version 1.10
+# The termd wire, version 1.11
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -39,14 +39,17 @@ non-dense monotonic `state_ver` (`subscribe.state_events`, feature `state_table`
 on `exit` and `closed`), per-handle / connection-wide delivery suspension (`suspend`,
 `subscribe.suspended`, feature `suspend`), and identity-keyed offline close reporting
 (`subscribe.last_created_at` and `error.ended` on `no_terminal`, backed by a bounded in-memory
-holder close ring). The daemon speaks all of 1.10 and announces `proto` `[1, 10]`.
+holder close ring). What is marked **(1.11)** is new in 1.11: binary cell-delta streaming
+(`subscribe.mode = "cells"`, `CELLS` frame `0x86`, feature `cells`) and optional exact
+`Modes` fields (`mouse_tracking`, `mouse_format`, `kitty_keyboard`). The daemon speaks all of
+1.11 and announces `proto` `[1, 11]`.
 
 ## At a glance
 
 - A Unix stream socket. Every message is a **frame**: a 12-byte little-endian header,
   then a payload.
 - **Control** frames (handshake, requests, replies, events) carry one UTF-8 JSON
-  object. **Data** frames (input, output, repaint) carry raw bytes behind a small fixed
+  object. **Data** frames (input, output, repaint, cells) carry raw bytes behind a small fixed
   binary prefix. Bytes are never base64'd or JSON-escaped.
 - A connection says `HELLO`, gets `WELCOME`, then sends `REQUEST`s. Each request gets
   exactly one `REPLY`, matched by `req`.
@@ -693,9 +696,9 @@ an individually suspended handle stays suspended across a connection-wide suspen
 
 While effectively suspended:
 
-- **Zero routine traffic:** termd queues zero `OUTPUT`, zero `REPAINT`, zero `bell`, and defers all
-  routine `EVENT state` updates (including that subscriber's own `you` changes) and legacy
-  per-field events. Only fatal/lifecycle frames (`EVENT exit`, `EVENT closed`, `EVENT error`,
+- **Zero routine traffic:** termd queues zero `OUTPUT`, zero `REPAINT`, zero `CELLS`, zero `bell`,
+  and defers all routine `EVENT state` updates (including that subscriber's own `you` changes) and
+  legacy per-field events. Only fatal/lifecycle frames (`EVENT exit`, `EVENT closed`, `EVENT error`,
   `ERROR restart`, `ERROR exiting`) and `REPLY` frames to this connection's own requests go out.
 - **Lossy flow control:** suspending drops any queued non-keep frames on that handle, clears any
   pending lag, demotes `flow: "block"` to `"lossy"`, and unblocks a paused PTY immediately. A
@@ -709,8 +712,9 @@ While effectively suspended:
   flow if `role` is `"own"`, increments `state_ver`, and immediately queues one `EVENT state`
   (marked keep so it is never dropped and does not count against the lossy check) at the current
   `ver` followed by a fresh `REPAINT` (live with any pending `history_rows`, or view, for
-  `mode: "raw"`) strictly before any subsequent `OUTPUT` (for legacy handles without
-  `state_events`: `REPAINT` or `size`, then `role`, then state events), then answers `ok`.
+  `mode: "raw"`) or `CELLS` (`FULL`, or `FULL | VIEW` if scrolled back, for `mode: "cells"`)
+  strictly before any subsequent `OUTPUT` or `CELLS` delta (for legacy handles without
+  `state_events`: `REPAINT` or `CELLS` or `size`, then `role`, then state events), then answers `ok`.
 
 ### `resize`
 
@@ -1508,10 +1512,15 @@ Sections following the 32-byte header, in order:
    `u16 row_y, u8 row_flags (bit 0: soft_wrapped; bits 1..7: 0), u8 pad(0), u16 cell_count (0..=cols), u16 pad2(0)`,
    followed by `cell_count` 8-byte `WireCell` entries:
    `u32 content, u16 style_idx, u8 width (0=wide tail, 1=narrow, 2=wide head), u8 pad(0)`.
-   `content == 0` is blank; `1..0x110000` is a Unicode scalar; `>= 0x110000` indexes the frame's
-   cluster table at `content - 0x110000`. Columns `[cell_count..cols]` become default blank cells.
+   `content == 0` is blank; `1..0x110000` is a non-control Unicode scalar (C0 `0x01..=0x1f`,
+   DEL `0x7f`, and C1 `0x80..=0x9f` are rejected); `>= 0x110000` indexes the frame's
+   cluster table at `content - 0x110000`. Wide cells must appear in paired `(width=2, width=0)`
+   entries within the row (`width=0` must have `content == 0` and immediately follow `width=2`).
+   Columns `[cell_count..cols]` become default blank cells.
 5. **Cluster table** (always present):
-   `u32 cluster_count`, followed by `cluster_count` entries of `u16 byte_len (1..=1024)` + UTF-8 bytes.
+   `u32 cluster_count`, followed by `cluster_count` entries of `u16 byte_len (1..=1024)` + UTF-8 bytes
+   containing no C0/DEL/C1 control scalars. Every entry `0..cluster_count` must be referenced by at
+   least one cell in `dirty_rows` (unreferenced entries are rejected).
 6. **Optional `HyperlinkSection`** (present iff `HAS_HYPERLINKS`):
    `u16 uri_count`, `uri_count` entries of `u16 byte_len (1..=4096)` + UTF-8 bytes, `u32 span_count`,
    and `span_count` 8-byte spans `u16 row, u16 start_col, u16 end_col, u16 uri_idx` strictly sorted
@@ -1619,9 +1628,9 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
 - **`flow: "lossy"`** (the default for `watch` and `attach`): when a droppable frame would take a
   subscriber's non-empty droppable queue past 4 MiB, the subscriber **lags** (keep frames such as
   `lagged`, initial/unsuspend/resync `state`, `role`, `exit`, `closed`, and `error` do not count
-  toward the droppable byte check, so an empty data queue always accepts a single large `REPAINT`,
-  including one with `history_rows`). termd drops its queued `OUTPUT`,
-  `REPAINT`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
+  toward the droppable byte check, so an empty data queue always accepts a single large `REPAINT`
+  or `CELLS`, including a repaint with `history_rows`). termd drops its queued `OUTPUT`,
+  `REPAINT`, `CELLS`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
   `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) initial / unsuspend /
   resync / final `exit`-reason `state`) and queues nothing more for it until it has read everything still on its way. Then it
   **resyncs**, in this order:
@@ -1630,11 +1639,13 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
      `OUTPUT` you got (0 for `mode: "none"` and for a subscriber scrolled back with `view`,
      which get no output);
   2. (1.10) for `state_events: true` handles: one `EVENT state` (marked keep) at the current `ver`
-     (no `ver` increment), strictly ahead of (with `mode: "raw"`) a `REPAINT` at that `seq` (a view
-     repaint if you are scrolled back). Because resync restates the full snapshot at the current
-     `ver`, dropping intermediate routine `EVENT state` frames during lag loses no state.
+     (no `ver` increment), strictly ahead of a `REPAINT` (for `mode: "raw"`) or a `CELLS` (`FULL`,
+     or `FULL | VIEW` if scrolled back, for `mode: "cells"`) at that `seq`. Because resync restates
+     the full snapshot at the current `ver`, dropping intermediate routine `EVENT state` frames
+     during lag loses no state.
   3. for legacy (`state_events: false`) handles: with `mode: "raw"`, a `REPAINT` at that `seq` (a
-     view repaint if you are scrolled back); with `mode: "none"`, a `size` event; then the state
+     view repaint if you are scrolled back); with `mode: "cells"`, a `CELLS` (`FULL`, or `FULL | VIEW`
+     if scrolled back) at that `seq`; with `mode: "none"`, a `size` event; then the state
      events, as at subscribe: `modes`, then `title` and `pwd` when set, then (1.9) `owner` and
      `writer`.
 

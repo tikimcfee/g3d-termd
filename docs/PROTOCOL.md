@@ -1466,8 +1466,8 @@ offset  size  type  field
 16      2     u16   cols             grid width in cells (1..=4096)
 18      2     u16   rows             grid height in cells (1..=4096)
 20      4     u32   flags            bitmask (below)
-24      2     u16   cursor_col       0-based viewport column (0 when !visible)
-26      2     u16   cursor_row       0-based viewport row (0 when !visible)
+24      2     u16   cursor_col       0-based viewport column (< cols; preserved when hidden via DECTCEM, 0 on VIEW)
+26      2     u16   cursor_row       0-based viewport row (< rows; preserved when hidden via DECTCEM, 0 on VIEW)
 28      1     u8    cursor_flags     bit 0: visible, bit 1: blink, bit 2: wide_tail,
                                      bits 3..5: shape (0=Block, 1=Bar, 2=Underline, 3=BlockHollow),
                                      bit 6: password_input, bit 7: 0

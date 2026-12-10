@@ -479,8 +479,8 @@ fn validate_header(h: &CellsHeader) -> Result<(), CellsError> {
             flags: h.cursor_flags,
         });
     }
-    if h.cursor_visible() {
-        if view || h.cursor_col >= h.cols || h.cursor_row >= h.rows {
+    if view {
+        if h.cursor_visible() || h.cursor_col != 0 || h.cursor_row != 0 {
             return Err(CellsError::InvalidCursor {
                 col: h.cursor_col,
                 row: h.cursor_row,
@@ -489,7 +489,7 @@ fn validate_header(h: &CellsHeader) -> Result<(), CellsError> {
                 flags: h.cursor_flags,
             });
         }
-    } else if h.cursor_col != 0 || h.cursor_row != 0 {
+    } else if h.cursor_col >= h.cols || h.cursor_row >= h.rows {
         return Err(CellsError::InvalidCursor {
             col: h.cursor_col,
             row: h.cursor_row,
@@ -1288,6 +1288,24 @@ mod tests {
         let cl_off = huge_clusters.len() - 4;
         huge_clusters[cl_off..cl_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(decode_cells(&huge_clusters), Err(CellsError::Truncated { .. })));
+
+        // Hidden cursor on a live frame preserves valid viewport position; out-of-bounds rejected.
+        let mut hidden = sample_full_frame();
+        hidden.header.cursor_flags = CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
+        hidden.header.cursor_col = 13;
+        hidden.header.cursor_row = 5;
+        let hidden_bytes = encode_cells_payload(&hidden).unwrap();
+        assert_eq!(decode_cells(&hidden_bytes).unwrap(), hidden);
+        hidden.header.cursor_col = 80;
+        assert!(matches!(encode_cells_payload(&hidden), Err(CellsError::InvalidCursor { .. })));
+
+        // VIEW frames must have cursor hidden at (0, 0).
+        let mut bad_view = sample_full_frame();
+        bad_view.header.flags = cells_flags::FULL | cells_flags::VIEW;
+        bad_view.header.cursor_flags =
+            CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
+        bad_view.header.cursor_col = 3;
+        assert!(matches!(encode_cells_payload(&bad_view), Err(CellsError::InvalidCursor { .. })));
     }
 
     #[test]

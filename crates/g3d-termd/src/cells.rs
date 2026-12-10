@@ -803,9 +803,13 @@ fn read_cursor_snap(snapshot: &libghostty_vt::render::Snapshot<'_, '_>, is_view:
         CursorVisualStyle::BlockHollow => WireCursorShape::BlockHollow,
         _ => WireCursorShape::Block,
     };
-    let (visible, col, row, wide_tail) = match cur.viewport {
-        Some(vp) if cur.visible && !is_view => (true, vp.x, vp.y, vp.at_wide_tail),
-        _ => (false, 0, 0, false),
+    let (visible, col, row, wide_tail) = if is_view {
+        (false, 0, 0, false)
+    } else {
+        match cur.viewport {
+            Some(vp) => (cur.visible, vp.x, vp.y, vp.at_wide_tail),
+            None => (false, 0, 0, false),
+        }
     };
     let flags = CellsHeader::pack_cursor_flags(visible, cur.blinking, wide_tail, shape, cur.password_input);
     Ok(CursorSnap { col, row, flags })
@@ -1249,6 +1253,17 @@ mod tests {
         let cd = decode_cells(&cpayload).unwrap();
         assert_eq!(cd.colors.as_ref().unwrap().fg, ColorSpec::Rgb(0x11, 0x22, 0x33));
         assert!(cd.rows.is_empty());
+
+        // Hidden cursor (DECTCEM ?25l) preserves its real viewport position on live frames.
+        term.vt_write(b"\x1b[?25l");
+        let cur_delta = tracker.update_and_encode_delta(&term, 146).unwrap().expect("hidden cursor delta");
+        let mut hpayload = Vec::new();
+        hpayload.extend_from_slice(&146u64.to_le_bytes());
+        hpayload.extend_from_slice(&6u64.to_le_bytes());
+        hpayload.extend_from_slice(&cur_delta.body);
+        let hd = decode_cells(&hpayload).unwrap();
+        assert!(!hd.header.cursor_visible());
+        assert_eq!((hd.header.cursor_col, hd.header.cursor_row), (5, 5));
 
         // View scrollback slice at top = 0 (contains "line0").
         let view = encode_view_cells(&term, 140, 0).unwrap();

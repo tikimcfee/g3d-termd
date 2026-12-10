@@ -6,15 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 10];
+pub const PROTO: [u32; 2] = [1, 11];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
 /// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
-/// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9), and
-/// `state_table` and `suspend` (1.10).
-pub const DAEMON_FEATURES: [&str; 24] = [
+/// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9),
+/// `state_table` and `suspend` (1.10), and `cells` (1.11).
+pub const DAEMON_FEATURES: [&str; 25] = [
     "raw",
     "view",
     "capture",
@@ -39,6 +39,7 @@ pub const DAEMON_FEATURES: [&str; 24] = [
     "mouse_grab",
     "state_table",
     "suspend",
+    "cells",
 ];
 
 /// `HELLO`, the first frame a client sends.
@@ -1489,6 +1490,30 @@ pub struct GridCursor {
     pub visible: bool,
 }
 
+/// (1.11) Which pointer-tracking mode the program enabled (DECSET 9/1000/1002/1003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseTracking {
+    X10,
+    Normal,
+    Button,
+    Any,
+    #[serde(other)]
+    Unknown,
+}
+
+/// (1.11) Non-default pointer coordinate encoding (DECSET 1005/1006/1015/1016; omitted for classic X10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseFormat {
+    Utf8,
+    Sgr,
+    Urxvt,
+    SgrPixels,
+    #[serde(other)]
+    Unknown,
+}
+
 /// The modes a `modes` event reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Modes {
@@ -1498,6 +1523,15 @@ pub struct Modes {
     pub bracketed_paste: bool,
     pub app_cursor: bool,
     pub focus: bool,
+    /// (1.11) Active pointer-tracking level when `mouse` is true; omitted when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_tracking: Option<MouseTracking>,
+    /// (1.11) Non-default pointer coordinate encoding; omitted for classic X10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_format: Option<MouseFormat>,
+    /// (1.11) Active screen's Kitty keyboard protocol flags (`1..=31`); omitted when `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_keyboard: Option<u8>,
 }
 
 /// (1.10, feature `state_table`) Per-subscriber slice of [`StateEvent`].

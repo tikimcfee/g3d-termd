@@ -1,11 +1,13 @@
 //! The termd wire protocol (docs/PROTOCOL.md): the frame codec, the JSON payload
 //! types and the terminal-query filter. No I/O and no libghostty, so any client can use it.
 
+pub mod cells;
 pub mod filter;
 pub mod frame;
 pub mod msg;
 pub mod sanitize;
 
+pub use cells::*;
 pub use filter::QueryFilter;
 pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, ty};
 pub use msg::*;
@@ -69,7 +71,7 @@ mod tests {
     #[test]
     fn protocol_md_examples_round_trip() {
         let v = spec_vectors();
-        assert_eq!(v.len(), 9, "PROTOCOL.md has nine hex examples");
+        assert_eq!(v.len(), 11, "PROTOCOL.md has eleven hex examples");
 
         // HELLO
         let f = one_frame(&v[0]);
@@ -160,6 +162,91 @@ mod tests {
         let e: WireError = serde_json::from_slice(&f.payload).unwrap();
         assert_eq!(e, WireError::new(code::VERSION, "daemon speaks 1.x; client sent 2.0"));
         assert_eq!(encode_json(ty::ERROR, 0, &e), v[8]);
+
+        // CELLS (FULL)
+        let f = one_frame(&v[9]);
+        assert_eq!((f.ty, f.stream), (ty::CELLS, 7));
+        let cells_full = decode_cells(&f.payload).unwrap();
+        let want_full = CellsFrame {
+            header: CellsHeader {
+                seq: 2,
+                frame_id: 1,
+                cols: 80,
+                rows: 24,
+                flags: cells_flags::FULL,
+                cursor_col: 2,
+                cursor_row: 0,
+                cursor_flags: CellsHeader::pack_cursor_flags(true, false, false, WireCursorShape::Block, false),
+                format_ver: CELLS_FORMAT_VER,
+                dirty_row_count: 1,
+            },
+            scroll: None,
+            colors: None,
+            styles: vec![WireStyle::DEFAULT],
+            rows: vec![WireRow {
+                row_y: 0,
+                flags: 0,
+                cells: vec![
+                    WireCell { content: '$' as u32, style_idx: 0, width: 1 },
+                    WireCell { content: ' ' as u32, style_idx: 0, width: 1 },
+                ],
+            }],
+            clusters: vec![],
+            hyperlinks: None,
+        };
+        assert_eq!(cells_full, want_full);
+        assert_eq!(encode_cells(7, &want_full).unwrap(), v[9]);
+
+        // CELLS (delta with HAS_SCROLL | HAS_COLORS | HAS_HYPERLINKS + cluster)
+        let f = one_frame(&v[10]);
+        assert_eq!((f.ty, f.stream), (ty::CELLS, 7));
+        let cells_delta = decode_cells(&f.payload).unwrap();
+        let want_delta = CellsFrame {
+            header: CellsHeader {
+                seq: 6,
+                frame_id: 2,
+                cols: 80,
+                rows: 24,
+                flags: cells_flags::HAS_SCROLL | cells_flags::HAS_COLORS | cells_flags::HAS_HYPERLINKS,
+                cursor_col: 0,
+                cursor_row: 23,
+                cursor_flags: CellsHeader::pack_cursor_flags(true, false, false, WireCursorShape::Bar, false),
+                format_ver: CELLS_FORMAT_VER,
+                dirty_row_count: 1,
+            },
+            scroll: Some(ScrollShift { top: 0, bottom: 24, delta: -1 }),
+            colors: Some(ColorOverrides {
+                fg: ColorSpec::Default,
+                bg: ColorSpec::Default,
+                cursor: ColorSpec::Rgb(0x11, 0x22, 0x33),
+                palette: vec![PaletteOverride { idx: 1, r: 0xff, g: 0x00, b: 0x00 }],
+            }),
+            styles: vec![
+                WireStyle::DEFAULT,
+                WireStyle {
+                    fg: ColorSpec::Palette(1),
+                    bg: ColorSpec::Default,
+                    ul: ColorSpec::Default,
+                    attrs: cell_attrs::BOLD,
+                },
+            ],
+            rows: vec![WireRow {
+                row_y: 23,
+                flags: 0,
+                cells: vec![
+                    WireCell { content: 'h' as u32, style_idx: 1, width: 1 },
+                    WireCell { content: 'i' as u32, style_idx: 1, width: 1 },
+                    WireCell { content: CELLS_CLUSTER_BASE, style_idx: 0, width: 1 },
+                ],
+            }],
+            clusters: vec!["e\u{0301}".into()],
+            hyperlinks: Some(WireHyperlinks {
+                uris: vec!["https://example.org".into()],
+                spans: vec![WireLinkSpan { row: 23, start_col: 0, end_col: 2, uri_idx: 0 }],
+            }),
+        };
+        assert_eq!(cells_delta, want_delta);
+        assert_eq!(encode_cells(7, &want_delta).unwrap(), v[10]);
     }
 
     #[test]
@@ -496,7 +583,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 10]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 11]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));

@@ -146,7 +146,7 @@ numbers below belong to this socket only.
 | `0x83` | `OUTPUT` | daemon → client | handle | `u64 seq` + raw PTY bytes |
 | `0x84` | `EVENT` | daemon → client | handle | JSON |
 | `0x85` | `REPAINT` | daemon → client | handle | `u64 seq, u16 cols, u16 rows, u32 flags` + VT bytes |
-| `0x86` | `CELLS` | daemon → client | handle | reserved for packed cells (feature `cells`, not in 1.0) |
+| `0x86` | `CELLS` | daemon → client | handle | (1.11, feature `cells`) binary packed cells & row deltas |
 | `0xFF` | `ERROR` | daemon → client | 0 | JSON; the daemon closes the connection after it |
 
 A client that receives a frame type it does not know skips it (it has `len`) and
@@ -207,10 +207,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 10], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 11], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -229,7 +229,7 @@ The daemon replies `WELCOME`:
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
   `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
-  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (packed cells, reserved).
+  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (1.11).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -460,9 +460,9 @@ says what each step reached.
 
 | field | default | meaning |
 |---|---|---|
-| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"`: reserved, answered `unsupported` in 1.0 |
+| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"` (1.11, feature `cells`): binary `CELLS` snapshots and row deltas (never sends `REPAINT` or `OUTPUT`) |
 | `role` | required | `"watch"`, `"attach"` or `"own"` (below) |
-| `history_rows` | `0` | scrollback rows to include before the screen in the first repaint |
+| `history_rows` | `0` | scrollback rows to include before the screen in the first repaint (ignored in `mode: "cells"`; view scrollback on demand with [`view`](#view)) |
 | `flow` | `"block"` for `own`, `"lossy"` otherwise | see [Flow control](#flow-control). Only `own` may ask for `"block"` |
 | `cols`, `rows` | none | with `role: "own"`: resize to this as part of taking ownership |
 | `if_vacant` | `false` | (1.9, feature `take_if_vacant`) with `role: "own"`: checked before resizing; refused with `owned` and `error.owner` when another connection owns the terminal (passes for a valid same-generation `lease` recall when only automatic EOF reinstatement happened since) |
@@ -1451,6 +1451,80 @@ screen, the primary screen behind it is not in the repaint. When the program lea
 alternate screen, your emulator shows an empty primary screen where termd's shows the
 old one. Ask for another `repaint` then if that matters.
 
+### `CELLS` (daemon → client) (1.11, feature `cells`)
+
+Delivered on `mode: "cells"` handles instead of `REPAINT` and `OUTPUT`. All multi-byte
+integers are little-endian. Because the frame header is 12 bytes, the payload starts
+4-byte aligned.
+
+Fixed header (32 bytes):
+
+```
+offset  size  type  field
+0       8     u64   seq              PTY byte offset this snapshot reflects
+8       8     u64   frame_id         per-subscription counter (1 on FULL, +1 per delta)
+16      2     u16   cols             grid width in cells (1..=4096)
+18      2     u16   rows             grid height in cells (1..=4096)
+20      4     u32   flags            bitmask (below)
+24      2     u16   cursor_col       0-based viewport column (0 when !visible)
+26      2     u16   cursor_row       0-based viewport row (0 when !visible)
+28      1     u8    cursor_flags     bit 0: visible, bit 1: blink, bit 2: wide_tail,
+                                     bits 3..5: shape (0=Block, 1=Bar, 2=Underline, 3=BlockHollow),
+                                     bit 6: password_input, bit 7: 0
+29      1     u8    format_ver       1
+30      2     u16   dirty_row_count  number of RowRecord entries (0..=rows)
+```
+
+`flags` bits (bits 7..31 reserved, must be 0):
+
+- `0x0000_0001` (`FULL`): full screen replacement (`frame_id` must be 1). Rows omitted from
+  `dirty_row_count` are blank default-styled unwrapped rows; if `HAS_COLORS` is absent,
+  OSC 4/10/11/12 overrides reset to none; hyperlinks reset to empty if `HAS_HYPERLINKS` is absent.
+- `0x0000_0002` (`VIEW`): scrollback slice (`Op::View`), always paired with `FULL`; cursor hidden.
+- `0x0000_0004` (`SYNC_ACTIVE`): `DECSET 2026` (`Mode::SYNC_OUTPUT`) is active at `seq`.
+- `0x0000_0008` (`HAS_COLORS`): optional `ColorOverrides` section follows.
+- `0x0000_0010` (`HAS_HYPERLINKS`): optional `HyperlinkSection` follows the cluster table.
+- `0x0000_0020` (`HAS_SCROLL`): optional 8-byte `ScrollShift` follows the header (delta frames only, never paired with `FULL`).
+- `0x0000_0040` (`REVERSE_VIDEO`): `DECSCNM` (`Mode::REVERSE_COLORS`, `?5h`) is active at `seq`.
+
+Sections following the 32-byte header, in order:
+
+1. **Optional `ScrollShift`** (present iff `HAS_SCROLL`, 8 bytes):
+   `u16 top, u16 bottom, i16 delta, u16 reserved(0)` with `top < bottom <= rows`, `delta != 0`,
+   `|delta| < bottom - top`. Applied to existing cells, wrapped flags, and hyperlink spans before
+   `dirty_rows` and `HyperlinkSection`; vacated rows inside `[top, bottom)` become blank.
+2. **Optional `ColorOverrides`** (present iff `HAS_COLORS`):
+   `ColorSpec fg, ColorSpec bg, ColorSpec cursor, u16 palette_count (0..=256), u16 pad(0)`,
+   followed by `palette_count` 4-byte `[idx, r, g, b]` entries in strictly ascending `idx` order.
+   Each `ColorSpec` is 4 bytes: `[0, 0, 0, 0]` (`Default`), `[1, idx, 0, 0]` (`Palette`), or
+   `[2, r, g, b]` (`Rgb`). Override `fg`/`bg`/`cursor` use only `Default` or `Rgb`.
+3. **Style table** (always present):
+   `u16 style_count, u16 pad(0)`, followed by `style_count` 16-byte `WireStyle` entries:
+   `ColorSpec fg, ColorSpec bg, ColorSpec ul, u16 attrs, u16 pad(0)`.
+   `attrs` bits: 0 `BOLD`, 1 `DIM`, 2 `ITALIC`, 3 `BLINK`, 4 `INVERSE`, 5 `CONCEAL`, 6 `STRIKE`,
+   7 `OVERLINE`, 8..10 `UNDERLINE` (0=None, 1=Single, 2=Double, 3=Curly, 4=Dotted, 5=Dashed),
+   11 `UNDERLINE_COLOR`, 12..15 reserved (`0`).
+4. **Dirty rows** (`dirty_row_count` entries, strictly ascending `row_y < rows`):
+   `u16 row_y, u8 row_flags (bit 0: soft_wrapped; bits 1..7: 0), u8 pad(0), u16 cell_count (0..=cols), u16 pad2(0)`,
+   followed by `cell_count` 8-byte `WireCell` entries:
+   `u32 content, u16 style_idx, u8 width (0=wide tail, 1=narrow, 2=wide head), u8 pad(0)`.
+   `content == 0` is blank; `1..0x110000` is a Unicode scalar; `>= 0x110000` indexes the frame's
+   cluster table at `content - 0x110000`. Columns `[cell_count..cols]` become default blank cells.
+5. **Cluster table** (always present):
+   `u32 cluster_count`, followed by `cluster_count` entries of `u16 byte_len (1..=1024)` + UTF-8 bytes.
+6. **Optional `HyperlinkSection`** (present iff `HAS_HYPERLINKS`):
+   `u16 uri_count`, `uri_count` entries of `u16 byte_len (1..=4096)` + UTF-8 bytes, `u32 span_count`,
+   and `span_count` 8-byte spans `u16 row, u16 start_col, u16 end_col, u16 uri_idx` strictly sorted
+   and non-overlapping by `(row, start_col)`. Every span's `row` must appear in the frame's dirty
+   rows; on a delta frame, every row in `dirty_rows` replaces its previous hyperlink spans with the
+   spans for that row (or empty if none).
+
+Lifecycle: `EVENT state` is always queued strictly ahead of any `CELLS` frame at the new state/size.
+`FULL` frames are sent on initial subscribe (unless suspended), every resize, `repaint`, `view`
+(`FULL | VIEW` when scrolled back, `FULL` on return to live or input/paste snap-to-live), unsuspend,
+and `Flow::Lossy` lag recovery (after `EVENT lagged` and `EVENT state`). On a `frame_id` gap, a
+viewer requests `Op::Repaint` to resynchronize.
+
 ## Events
 
 `EVENT` frames carry `{"ev": "<name>", ...}` with `stream` = the handle. Events reach
@@ -1463,7 +1537,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `state` | `ver`, `generation`, `created_at`, `cols`, `rows`, `modes`, `title`, `pwd`, `owner` (`OwnerInfo` or `null`), `last_writer` (`WriterInfo` or `null`), `you` (`{"conn", "role", "transient", "lease"?, "viewport"?, "suspended"}`), optional `reason` | (1.10, feature `state_table`) atomic per-terminal state snapshot for handles that subscribed with `state_events: true`, replacing `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on that handle (`bell`, `lagged`, `exit`, `closed`, and `error` still flow). `ver` starts at 1 per terminal per brain (resets on brain restart/upgrade) and increments strictly monotonically on every state mutation; pair with `(WELCOME.instance, generation)` and apply iff `(generation, ver) > seen_ver`. Terminal-wide changes (`cols`/`rows`, `owner`, `last_writer`, `modes`, `title`, `pwd`, `exit`) emit to every opted-in subscriber; per-subscriber `you`-only changes (`viewport`, and `suspended` when supported) also increment `ver` but emit only to the affected subscriber, so `ver` is non-dense for any given subscriber. `you.lease` is present only on the active transient lessee's own event. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the new state (including on `subscribe`, `resize`, and lag resync). `reason` is a closed enum when present: `"upgrade"`, `"take"`, `"release"`, `"recall"`, or `"exit"` (unknown future values must be ignored by clients) |
 | `size` | `cols`, `rows`, `seq` | the owner resized; bytes from `seq` on are at the new size |
 | `title` | `title` | the program set its title (OSC 0 or 2); also sent when you subscribe |
-| `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (1000, 1002 or 1003) |
+| `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool), plus (1.11) optional `mouse_tracking` (`"x10"`, `"normal"`, `"button"`, `"any"`), `mouse_format` (`"utf8"`, `"sgr"`, `"urxvt"`, `"sgr_pixels"`), and `kitty_keyboard` (`1..=31`) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (9, 1000, 1002 or 1003); `mouse_tracking`, `mouse_format`, and `kitty_keyboard` are omitted when off / classic X10 / 0 |
 | `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
 | `role` | `role`, optional `reason` | your role changed (another client took ownership, or (1.9) `release`/reinstatement, or an upgrade cut ending a transient lease, which carries `"reason": "upgrade"`; `reason` is omitted on other transitions and ignored by 1.8 clients) |
@@ -1781,6 +1855,39 @@ A client speaking a future major gets this `ERROR` and a closed socket:
 0040  6e 74 20 73 65 6e 74 20 32 2e 30 22 7d            nt sent 2.0"}
 ```
 
+(1.11) A `mode: "cells"` subscriber receives `CELLS` (`0x86`) instead of `REPAINT` and `OUTPUT`.
+Initial `FULL` frame on stream 7 (`seq` = 2, `frame_id` = 1, 80×24, cursor visible block at (2, 0),
+row 0 = `"$ "` in the default style):
+
+```
+0000  58 00 00 00 86 00 00 00 07 00 00 00 02 00 00 00   X...............
+0010  00 00 00 00 01 00 00 00 00 00 00 00 50 00 18 00   ............P...
+0020  01 00 00 00 02 00 00 00 01 01 01 00 01 00 00 00   ................
+0030  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00   ................
+0040  00 00 00 00 02 00 00 00 24 00 00 00 00 00 01 00   ........$.......
+0050  20 00 00 00 00 00 01 00 00 00 00 00                ...........
+```
+
+Delta `CELLS` frame on stream 7 (`seq` = 6, `frame_id` = 2, 80×24, `HAS_SCROLL | HAS_COLORS | HAS_HYPERLINKS`,
+visible bar cursor at (0, 23), scroll `[0, 24)` `delta` = -1, OSC 12 cursor `#112233`, OSC 4 palette
+entry 1 `#ff0000`, 2 styles, row 23 = `"hi"` (bold palette 1, linked to `https://example.org`) +
+cluster `"e\u0301"`):
+
+```
+0000  b4 00 00 00 86 00 00 00 07 00 00 00 06 00 00 00   ................
+0010  00 00 00 00 02 00 00 00 00 00 00 00 50 00 18 00   ............P...
+0020  38 00 00 00 00 00 17 00 09 01 01 00 00 00 18 00   8...............
+0030  ff ff 00 00 00 00 00 00 00 00 00 00 02 11 22 33   .............."3
+0040  01 00 00 00 01 ff 00 00 02 00 00 00 00 00 00 00   ................
+0050  00 00 00 00 00 00 00 00 00 00 00 00 01 01 00 00   ................
+0060  00 00 00 00 00 00 00 00 01 00 00 00 17 00 00 00   ................
+0070  03 00 00 00 68 00 00 00 01 00 01 00 69 00 00 00   ....h.......i...
+0080  01 00 01 00 00 00 11 00 00 00 01 00 01 00 00 00   ................
+0090  03 00 65 cc 81 01 00 13 00 68 74 74 70 73 3a 2f   ..e......https:/
+00a0  2f 65 78 61 6d 70 6c 65 2e 6f 72 67 01 00 00 00   /example.org....
+00b0  17 00 00 00 02 00 00 00                           ........
+```
+
 ## A minimal client
 
 This Python 3 client (standard library only) lists terminals, then watches one and
@@ -1858,6 +1965,15 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.11**: finished screen cells over `CELLS` (`0x86`, feature `cells`, `subscribe.mode = "cells"`),
+  carrying semantic styles, dirty rows, optional `HAS_SCROLL` vertical shifts, optional OSC 4/10/11/12
+  `ColorOverrides`, grapheme clusters, optional OSC 8 `HyperlinkSection`, `SYNC_ACTIVE` (DECSET 2026),
+  and `REVERSE_VIDEO` (DECSCNM `?5h`). `FULL` frames deliver initial snapshots, resizes, `repaint`,
+  `view` (`FULL | VIEW` in scrollback), unsuspend, and lossy lag recovery; `EVENT state` is always
+  queued strictly ahead of `CELLS`. Also adds additive optional `mouse_tracking`, `mouse_format`, and
+  `kitty_keyboard` fields to `Modes` (`EVENT modes` / `EVENT state`), omitted when off / classic X10 / 0.
+  Additive: 1.10 and earlier clients keep `mode: "raw"` / `mode: "none"` unchanged and ignore unknown
+  optional `Modes` fields.
 - **1.10**: atomic per-terminal `EVENT state` snapshots opted into per handle with
   `subscribe.state_events` (feature `state_table`), ordered by a non-dense per-terminal monotonic
   `state_ver` (starting at 1 per brain, paired with `(WELCOME.instance, generation)`). Replaces

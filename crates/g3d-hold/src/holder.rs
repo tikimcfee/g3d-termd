@@ -948,10 +948,9 @@ struct Holder {
 
 /// Listens on `socket`, which appears only once it accepts connections: a client that wakes on the
 /// file and is refused would have no later change to wait for. The caller holds the namespace lock,
-/// so a socket (or a `~` sibling) already here is stale.
+/// so a `~` sibling already here is stale, and so is a socket, which the rename replaces.
 fn publish_listener(socket: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::remove_file(socket);
     let unpublished = PathBuf::from(format!("{}~", socket.display()));
     let _ = std::fs::remove_file(&unpublished);
     let listener = std::os::unix::net::UnixListener::bind(&unpublished)?;

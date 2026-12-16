@@ -946,6 +946,24 @@ struct Holder {
     restamped: Instant,
 }
 
+/// Listens on `socket`, which appears only once it accepts connections: a client that wakes on the
+/// file and is refused would have no later change to wait for. The caller holds the namespace lock,
+/// so a socket (or a `~` sibling) already here is stale.
+fn publish_listener(socket: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(socket);
+    let unpublished = PathBuf::from(format!("{}~", socket.display()));
+    let _ = std::fs::remove_file(&unpublished);
+    let listener = std::os::unix::net::UnixListener::bind(&unpublished)?;
+    let published = std::fs::set_permissions(&unpublished, std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| std::fs::rename(&unpublished, socket));
+    if let Err(e) = published {
+        let _ = std::fs::remove_file(&unpublished);
+        return Err(e);
+    }
+    Ok(listener)
+}
+
 /// Starts the holder: takes the namespace, starts the first brain, runs until the namespace ends.
 pub fn run(mut cfg: Config) -> ! {
     cfg.ended_ring = cfg.ended_ring.min(crate::ENDED_RING_MAX);
@@ -974,14 +992,8 @@ pub fn run(mut cfg: Config) -> ! {
     if !cfg.daemon {
         write_lock_pid(lock.as_raw_fd(), std::process::id());
     }
-    // We hold the lock, so a socket file left here is stale.
-    let _ = std::fs::remove_file(&cfg.socket);
-    let listener = std::os::unix::net::UnixListener::bind(&cfg.socket)
-        .unwrap_or_else(|e| die(&format!("bind {}: {e}", cfg.socket.display())));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg.socket, std::fs::Permissions::from_mode(0o600));
-    }
+    let listener =
+        publish_listener(&cfg.socket).unwrap_or_else(|e| die(&format!("bind {}: {e}", cfg.socket.display())));
     let listener: OwnedFd = listener.into();
     rustix::fs::fcntl_setfl(&listener, rustix::fs::OFlags::NONBLOCK).unwrap_or_else(|e| die(&format!("listener: {e}")));
     if cfg.daemon {
@@ -3373,6 +3385,53 @@ mod tests {
     use std::collections::VecDeque;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+
+    /// A watcher of the directory sees the socket arrive by rename, already listening, and never
+    /// sees it created in place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_socket_appears_only_once_it_listens() {
+        use super::publish_listener;
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("g3d-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("x.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap()); // a stale one
+
+        // SAFETY: plain inotify calls on a descriptor owned here.
+        let mut events = unsafe {
+            let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+            assert!(fd >= 0);
+            let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            assert!(libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CREATE | libc::IN_MOVED_TO) >= 0);
+            <std::fs::File as rustix::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        let _listener = publish_listener(&socket).unwrap();
+
+        let mut buf = [0u8; 4096];
+        let n = events.read(&mut buf).unwrap();
+        let (mut at, mut masks) = (0, Vec::new());
+        while at < n {
+            let field = |o: usize| u32::from_ne_bytes(buf[at + o..at + o + 4].try_into().unwrap());
+            let (mask, len) = (field(4), field(12) as usize);
+            let name = &buf[at + 16..at + 16 + len];
+            if name.split(|b| *b == 0).next() == Some(b"x.sock") {
+                masks.push(mask);
+            }
+            at += 16 + len;
+        }
+        assert_eq!(masks, vec![libc::IN_MOVED_TO]);
+        std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let meta = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn socket_dir_must_be_real_0700_dir_owned_by_uid() {

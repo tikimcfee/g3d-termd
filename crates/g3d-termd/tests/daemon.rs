@@ -4156,6 +4156,11 @@ fn upgrade_cut_keeps_1_8_durable_own_and_take_while_rejecting_1_9_lease_ops() {
         a.request::<ReleaseReply>(Op::Release(Release { handle: sa.handle, restore: None })).unwrap_err().code(),
         Some(code::BUSY)
     );
+    // (1.13) So does `set_label`: a label set now would miss the next brain.
+    assert_eq!(
+        a.request::<SetLabelReply>(Op::SetLabel(SetLabel { id: "t1".into(), label: "x".into() })).unwrap_err().code(),
+        Some(code::BUSY)
+    );
     assert_eq!(
         c.request::<TakeReply>(Op::Take(Take {
             handle: sc.handle,

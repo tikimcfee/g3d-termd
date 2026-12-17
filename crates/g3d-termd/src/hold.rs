@@ -433,6 +433,12 @@ impl Hold {
         self.welcome.hold >= [2, 3]
     }
 
+    /// Whether this holder keeps what the brain changes in a terminal's meta after `spawn` (hold
+    /// 2.5 `meta`: its label). An older one would log the message as unexpected and drop it.
+    pub fn keeps_meta(&self) -> bool {
+        self.welcome.hold >= [2, 5]
+    }
+
     /// Sends a message. A failed send means the holder is gone, and with it every shell: the
     /// brain has nothing left to serve.
     pub fn send(&self, msg: &Value, fds: &[OwnedFd]) {

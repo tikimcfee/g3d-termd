@@ -417,6 +417,7 @@ impl Hub {
                     cwd: i.cwd,
                     pwd: (!slow.pwd.is_empty()).then(|| slow.pwd.clone()),
                     title: i.title,
+                    label: i.label,
                     cols: i.cols,
                     rows: i.rows,
                     alt: i.alt,
@@ -789,6 +790,7 @@ fn hash_terminal<H: Hasher>(terminal: &StatusTerminal, h: &mut H) {
         cwd,
         pwd,
         title,
+        label,
         cols,
         rows,
         alt,
@@ -821,6 +823,7 @@ fn hash_terminal<H: Hasher>(terminal: &StatusTerminal, h: &mut H) {
     cwd.hash(h);
     pwd.hash(h);
     title.hash(h);
+    label.hash(h);
     cols.hash(h);
     rows.hash(h);
     alt.hash(h);
@@ -954,6 +957,7 @@ mod tests {
                 cwd: format!("/srv/work/repo-{:02}", i % 20),
                 pwd: Some(format!("/srv/work/repo-{:02}/crates/mod-{}", i % 20, i % 5)),
                 title: format!("repo-{:02}: cargo build [term-{i:03}]", i % 20),
+                label: format!("agent-{i:03}"),
                 cols,
                 rows,
                 alt: i.is_multiple_of(10),
@@ -1251,6 +1255,7 @@ mod tests {
                 cwd: "/srv/src".into(),
                 pwd: Some("/srv/src/app".into()),
                 title: "build".into(),
+                label: String::new(),
                 cols: 120,
                 rows: 40,
                 alt: false,
@@ -1505,6 +1510,7 @@ mod tests {
         assert_diff("terminal.pwd None", |d| d.terminals[0].pwd = None);
         assert_diff("terminal.pwd value", |d| d.terminals[0].pwd = Some("/srv/other".into()));
         assert_diff("terminal.title", |d| d.terminals[0].title.push('x'));
+        assert_diff("terminal.label", |d| d.terminals[0].label.push('x'));
         assert_diff("terminal.cols", |d| d.terminals[0].cols += 1);
         assert_diff("terminal.rows", |d| d.terminals[0].rows += 1);
         assert_diff("terminal.alt", |d| d.terminals[0].alt = !d.terminals[0].alt);

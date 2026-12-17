@@ -29,11 +29,13 @@ pub const CAP_FD: &str = "fd";
 pub const CAP_FD_LIVE_EXIT: &str = "fd_live_exit";
 /// Client capability token: `g3d attach --take --if-vacant`.
 pub const CAP_IF_VACANT: &str = "if_vacant";
+/// Client capability token: `g3d rename` and `g3d new --label` (protocol 1.13 terminal labels).
+pub const CAP_RENAME: &str = "rename";
 /// Client capability token: `g3d attach --take --restore`.
 pub const CAP_RESTORE: &str = "restore";
 
 /// Sorted list of all client capabilities advertised by `g3d capabilities`.
-pub const CLIENT_CAPABILITIES: &[&str] = &[CAP_FD, CAP_FD_LIVE_EXIT, CAP_IF_VACANT, CAP_RESTORE];
+pub const CLIENT_CAPABILITIES: &[&str] = &[CAP_FD, CAP_FD_LIVE_EXIT, CAP_IF_VACANT, CAP_RENAME, CAP_RESTORE];
 
 /// Full canonical VCS revision recorded at build time (40-hex for git), or `""`
 /// when built outside a checkout.

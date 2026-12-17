@@ -273,6 +273,23 @@ impl Registry {
         self.inner.lock().unwrap().by_id.len()
     }
 
+    /// (1.13) `set_label`: `t`'s label becomes `label` (already cleaned). The holder keeps it for the
+    /// next brain (hold 2.5 `meta`) and followers of the set hear `labeled`, both under the feed's
+    /// lock, so the holder's copy and every follower end on the last one set. Whether it changed.
+    pub fn set_label(&self, t: &TermRef, label: &str) -> bool {
+        self.feed.labeled(t, label, || {
+            if self.hold.keeps_meta() {
+                self.hold.send(&json!({"m": "meta", "handle": t.handle, "set": {"label": label}}), &[]);
+            } else {
+                crate::log(&format!(
+                    "terminal {}: its label is this brain's only: the holder speaks hold {:?}, before 2.5 \
+                     keeps labels (g3d upgrade --holder)",
+                    t.id, self.hold.welcome.hold
+                ));
+            }
+        })
+    }
+
     fn remove(&self, t: &TermRef) {
         let mut g = self.inner.lock().unwrap();
         if g.by_handle.get(&t.handle).is_some_and(|x| std::ptr::eq(x.as_ref(), t)) {
@@ -371,6 +388,7 @@ impl TermRef {
                 cols: 80,
                 rows: 24,
                 title: String::new(),
+                label: String::new(),
                 alt: false,
                 seq: 0,
                 created_at: 0,
@@ -537,6 +555,8 @@ pub struct CreateSpec {
     pub scrollback: u64,
     pub colors: Colors,
     pub cell_px: [u32; 2],
+    /// (1.13) Its label from the start, cleaned (`""`: none).
+    pub label: String,
 }
 
 impl CreateSpec {
@@ -575,6 +595,7 @@ impl CreateSpec {
             scrollback: c.scrollback_bytes.unwrap_or(cfg.default_scrollback).min(cfg.max_scrollback),
             colors,
             cell_px,
+            label: c.label.as_deref().map(g3d_wire::sanitize_label).unwrap_or_default(),
         })
     }
 }
@@ -600,6 +621,10 @@ pub struct Meta {
     /// in a record an older brain wrote.
     #[serde(default)]
     pub env: Vec<EnvVar>,
+    /// (1.13) Its label as `set_label` last left it (`""`: none). The holder keeps the newest
+    /// (hold 2.5 `meta`), so it comes back with the terminal at the next brain's start.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 fn default_term() -> String {
@@ -653,6 +678,7 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
         colors: spec.colors.clone(),
         cell_px: spec.cell_px,
         env: plan.tagged.clone(),
+        label: spec.label.clone(),
     };
     let req = json!({"id": spec.id, "path": plan.path, "argv": plan.argv, "env": plan.env, "cwd": plan.cwd,
         "cols": spec.cols, "rows": spec.rows, "meta": meta});
@@ -777,6 +803,7 @@ fn start_owner(
             cols: 0,
             rows: 0,
             title: String::new(),
+            label: meta.label.clone(),
             alt: false,
             seq: 0,
             created_at: meta.created_at,
@@ -4953,6 +4980,7 @@ mod tests {
             cell_px: [8, 16],
             term: "xterm-256color".into(),
             created_at: 1,
+            label: String::new(),
         };
         let mut term = Terminal::new(80, 24).unwrap();
         configure(&mut term, &fx, &meta, 80, 24, true).unwrap();

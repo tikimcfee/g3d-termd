@@ -1841,6 +1841,7 @@ fn attach_restore_and_if_vacant_arg_errors_and_1_8_fallback() {
                     cols: 120,
                     rows: 35,
                     title: String::new(),
+                    label: String::new(),
                     alt: false,
                     seq: 5,
                     created_at: 0,
@@ -2409,6 +2410,7 @@ fn attach_clean_detach_connection_drop_and_1_8_restore_failure() {
                 cols: 120,
                 rows: 35,
                 title: String::new(),
+                label: String::new(),
                 alt: false,
                 seq: 5,
                 created_at: 0,
@@ -2623,6 +2625,7 @@ fn attach_clean_detach_second_chord_and_stdin_eof_abort_hung_wait() {
                 cols: 120,
                 rows: 35,
                 title: String::new(),
+                label: String::new(),
                 alt: false,
                 seq: 5,
                 created_at: 0,
@@ -2998,6 +3001,7 @@ fn attach_sigterm_and_sighup_clean_detach_through_leave() {
                 cols: 120,
                 rows: 35,
                 title: String::new(),
+                label: String::new(),
                 alt: false,
                 seq: 5,
                 created_at: 0,
@@ -4370,6 +4374,7 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         assert!(caps.has(g3d::CAP_FD));
         assert!(caps.has(g3d::CAP_FD_LIVE_EXIT));
         assert!(caps.has(g3d::CAP_IF_VACANT));
+        assert!(caps.has(g3d::CAP_RENAME));
         assert!(caps.has(g3d::CAP_RESTORE));
 
         let mut cmd_plain = Command::new(env!("CARGO_BIN_EXE_g3d"));

@@ -193,7 +193,11 @@ pub fn set_soft_nofile(soft: libc::rlim_t) {
 /// default [`ENDED_RING_DEFAULT`]), keyed by `(id, created_at)` and carried across holder re-execs
 /// in record format 1.1; `welcome` carries `ended`, `exited` carries `at_ms`, and `term` carries
 /// `ended_at` for brains speaking 2.4 or later.
-pub const HOLD: [u64; 2] = [2, 4];
+/// 2.5: the brain's `meta` message (`handle`, `set`): each key of `set` replaces that key of the
+/// terminal's stored meta, so what the brain changes after `spawn` (a terminal's label) reaches the
+/// next brain in `term`. An older holder logs it as unexpected; a brain checks the holder's minor
+/// first.
+pub const HOLD: [u64; 2] = [2, 5];
 
 /// Default maximum number of ended terminals kept in the holder's in-memory close ring.
 pub const ENDED_RING_DEFAULT: usize = 256;

@@ -42,6 +42,7 @@ g3d watch work                      # read-only
 g3d capture work --history 500      # the screen and scrollback as text (--vt: with styles)
 g3d send work 'make test'           # type bytes as given; then: g3d key work enter
 g3d paste work < notes.txt          # paste (bracketed when the program asked for it)
+g3d rename work builder             # label it: shown beside its id everywhere (inside one: g3d rename builder)
 g3d status --follow                 # the daemon's status document, as it changes
 g3d upgrade                         # hand every terminal to the installed g3d-termd
 g3d kill work                       # end a terminal and its process tree

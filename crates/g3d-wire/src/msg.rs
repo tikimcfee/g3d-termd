@@ -6,15 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 12];
+pub const PROTO: [u32; 2] = [1, 13];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
 /// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
 /// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9),
-/// `state_table` and `suspend` (1.10), `cells` (1.11), and `clipboard` (1.12).
-pub const DAEMON_FEATURES: [&str; 26] = [
+/// `state_table` and `suspend` (1.10), `cells` (1.11), `clipboard` (1.12), and `label` (1.13).
+pub const DAEMON_FEATURES: [&str; 27] = [
     "raw",
     "view",
     "capture",
@@ -41,6 +41,7 @@ pub const DAEMON_FEATURES: [&str; 26] = [
     "suspend",
     "cells",
     "clipboard",
+    "label",
 ];
 
 /// (1.12, feature `clipboard`) Maximum decoded UTF-8 byte length of a single clipboard write
@@ -282,10 +283,12 @@ pub enum Op {
     /// (1.10, feature `suspend`) Pause or resume frame delivery for one handle or the entire
     /// connection (`all: true`).
     Suspend(Suspend),
+    /// (1.13, feature `label`) Set or clear a terminal's label, its display name.
+    SetLabel(SetLabel),
 }
 
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
-pub const KNOWN_OPS: [&str; 26] = [
+pub const KNOWN_OPS: [&str; 27] = [
     "create",
     "list",
     "kill",
@@ -312,6 +315,7 @@ pub const KNOWN_OPS: [&str; 26] = [
     "viewport",
     "sync",
     "suspend",
+    "set_label",
 ];
 
 /// (1.2) `key`: one key event, with W3C `KeyboardEvent` semantics (PROTOCOL.md, "`key`").
@@ -805,6 +809,9 @@ pub struct StatusTerminal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwd: Option<String>,
     pub title: String,
+    /// (1.13, feature `label`) Its label (`set_label`), absent when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     pub cols: u16,
     pub rows: u16,
     pub alt: bool,
@@ -945,6 +952,25 @@ pub struct Create {
     pub colors: Option<Colors>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_px: Option<[u32; 2]>,
+    /// (1.13, feature `label`) The terminal's label from the start, cleaned as `set_label` cleans
+    /// it. Not applied when `if_exists: "adopt"` returns a live terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// (1.13, feature `label`) `set_label`: a terminal's label, the name people and agents know it by
+/// (its `id` never changes). `""` clears it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetLabel {
+    pub id: String,
+    pub label: String,
+}
+
+/// (1.13) The `set_label` reply: the label as termd keeps it (cleaned; `""` when cleared).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetLabelReply {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1272,6 +1298,9 @@ pub struct TermInfo {
     pub cols: u16,
     pub rows: u16,
     pub title: String,
+    /// (1.13, feature `label`) Its label (`set_label`), absent when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     pub alt: bool,
     pub seq: u64,
     pub created_at: u64,
@@ -1687,7 +1716,7 @@ pub enum Event {
     Unknown,
 }
 
-/// (1.8) What a `terminal` event says happened, in its `change` field.
+/// (1.8) What a `terminal` event says happened, in its `change` field ((1.13) `labeled` too).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum TerminalChange {
@@ -1705,6 +1734,8 @@ pub enum TerminalChange {
     },
     /// The terminal is gone and its handle dead: the last event for it.
     Closed { id: String, handle: u32 },
+    /// (1.13, feature `label`) Its label changed (`set_label`): the label now, `""` when cleared.
+    Labeled { id: String, handle: u32, label: String },
     #[serde(other)]
     Unknown,
 }

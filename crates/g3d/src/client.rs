@@ -582,7 +582,7 @@ impl Client {
 /// (1.8) What a `terminals_follow`er hears on stream 0 (PROTOCOL.md "`terminals_follow`").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetEvent {
-    /// A terminal was created, its program exited, or it closed.
+    /// A terminal was created, its program exited, it closed, or (1.13) its label changed.
     Change(TerminalChange),
     /// This follower fell behind past the daemon's bound: no more changes come until it follows
     /// again, which answers a fresh set.

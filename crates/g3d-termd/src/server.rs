@@ -1328,6 +1328,20 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 to_owner(c, &t, req, TermOp::View { delta: vw.delta, live: vw.live == Some(true) }).await;
             }
         }
+        Op::SetLabel(sl) => {
+            let label = g3d_wire::sanitize_label(&sl.label);
+            // Under the lock an upgrade starts under: a label the holder has once the upgrade's
+            // `busy` begins is one the next brain is handed.
+            let _g = srv.create_lock.lock().await;
+            if srv.reg.upgrading.load(SeqCst) {
+                reply_err(&c.out, req, code::BUSY, "termd is upgrading; set the label after it");
+                return Flow::Continue;
+            }
+            if let Some(t) = by_id(srv, c, req, &sl.id) {
+                srv.reg.set_label(&t, &label);
+                reply_ok(&c.out, req, &SetLabelReply { id: t.id.clone(), label });
+            }
+        }
         Op::Env(q) => {
             if let Some(t) = by_id(srv, c, req, &q.id) {
                 reply_ok(&c.out, req, &EnvReply { id: t.id.clone(), env: t.env.clone() });

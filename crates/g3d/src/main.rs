@@ -2,7 +2,8 @@
 //! one, list, create, kill, stop (docs/DESIGN.md, "`g3d`: attach from any terminal").
 //!
 //!   g3d [--ns NS | --socket PATH | --fd FD] ls
-//!   g3d new <id> [--cols N --rows N] [--cwd DIR] [--clean] [-e NAME[=VALUE]]... [-- cmd...]
+//!   g3d new <id> [--cols N --rows N] [--cwd DIR] [--clean] [--label L] [-e NAME[=VALUE]]... [-- cmd...]
+//!   g3d rename [<id>] <label> | g3d rename [<id>] --clear   (no id: this terminal, $G3D_TERMD_ID)
 //!   g3d env <id> [--json]
 //!   g3d attach <id> [--take [--restore] [--if-vacant]] [--detach-key ^\]
 //!   g3d watch <id>
@@ -77,6 +78,9 @@ enum Cmd {
         /// this shell has none). Repeatable; wins over everything but termd's own.
         #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
         env: Vec<String>,
+        /// Its label from the start: the name every client shows beside its id (protocol 1.13).
+        #[arg(long)]
+        label: Option<String>,
         /// The program and its arguments (default: the account's shell, as a login shell).
         #[arg(last = true)]
         argv: Vec<String>,
@@ -182,6 +186,18 @@ enum Cmd {
         /// control characters still fits the daemon's max_frame as JSON.
         #[arg(long, default_value_t = 1 << 20)]
         chunk: usize,
+    },
+    /// Set a terminal's label: the name every client shows beside its id, which never changes
+    /// (protocol 1.13). With the label alone, inside a termd terminal, labels that terminal
+    /// ($G3D_TERMD_ID on its own daemon), so an agent can name itself.
+    Rename {
+        /// [ID] LABEL, or with --clear [ID]. termd strips control and bidi characters, trims, and
+        /// keeps at most 128 bytes; it prints the label as kept.
+        #[arg(value_name = "ID_OR_LABEL", num_args = 0..=2)]
+        args: Vec<String>,
+        /// Clear the label.
+        #[arg(long)]
+        clear: bool,
     },
     /// Kill a terminal's program.
     Kill {
@@ -291,6 +307,12 @@ fn req_err(src: &Source, e: ClientError) -> ! {
     }
 }
 
+/// A command line `clap` accepted but that doesn't add up: the message, and exit 2 as clap's own.
+fn usage(msg: &str) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(2);
+}
+
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("g3d: {msg}");
     std::process::exit(1);
@@ -330,6 +352,8 @@ fn main() {
         return;
     }
     let window = Duration::from_secs(cli.reconnect_window);
+    // This terminal's own id, when `g3d` runs inside a termd terminal and talks to its daemon.
+    let mut own_id = None;
     let src = if let Some(fd) = cli.fd {
         Source::Fd(fd)
     } else {
@@ -341,7 +365,10 @@ fn main() {
                 g3d::paths::validate_name("namespace", &ns).unwrap_or_else(|m| die(m));
                 Target::Ns(ns)
             }
-            (None, None, Some(p)) => Target::Socket(p),
+            (None, None, Some(p)) => {
+                own_id = std::env::var("G3D_TERMD_ID").ok().filter(|v| !v.is_empty());
+                Target::Socket(p)
+            }
             (None, None, None) => Target::Ns(g3d::paths::DEFAULT_NS.to_owned()),
         };
         Source::Target(target)
@@ -357,7 +384,7 @@ fn main() {
                 let s = t.subscribers;
                 println!(
                     "{:<16} {:>4}x{:<4} pid {:<8} {}{} [own {} attach {} watch {}] {}",
-                    t.id,
+                    g3d::render::name(&t.id, &t.label),
                     t.cols,
                     t.rows,
                     t.pid,
@@ -370,7 +397,7 @@ fn main() {
                 );
             }
         }
-        Cmd::New { id, cols, rows, cwd, clean, env, argv } => {
+        Cmd::New { id, cols, rows, cwd, clean, env, label, argv } => {
             let env = g3d::env::request_env(&env, |k| std::env::var_os(k)).unwrap_or_else(|e| die(e));
             let env_base = if clean {
                 None
@@ -388,6 +415,9 @@ fn main() {
                 Source::Target(target) => start::connect_or_start(target, "g3d", None).unwrap_or_else(|e| die(e)),
                 Source::Fd(_) => connect_source(&src, false, false),
             };
+            if label.is_some() && !has_feature(&c, "label") {
+                die(format!("{} has no `label` (protocol 1.13); upgrade it (g3d upgrade)", c.welcome.daemon));
+            }
             let cwd = cwd.or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
             let r: CreateReply = c
                 .request(Op::Create(Create {
@@ -398,6 +428,7 @@ fn main() {
                     cwd,
                     env: if env.is_empty() { None } else { Some(env) },
                     env_base,
+                    label,
                     ..Default::default()
                 }))
                 .unwrap_or_else(|e| req_err(&src, e));
@@ -495,6 +526,34 @@ fn main() {
             };
             paste(&src, &mut c, handle, input, chunk, allow_unsafe);
             done_writing(&src, &mut c, handle);
+        }
+        Cmd::Rename { mut args, clear } => {
+            let label = if clear {
+                String::new()
+            } else {
+                args.pop().unwrap_or_else(|| usage("g3d rename: give the label (or --clear)"))
+            };
+            let id = match (args.pop(), &own_id) {
+                (Some(id), _) => id,
+                (None, Some(own)) => own.clone(),
+                (None, None) => usage(
+                    "g3d rename: name the terminal (outside a termd terminal, or with --ns, --socket or --fd, \
+                     there is no own terminal to label)",
+                ),
+            };
+            if !args.is_empty() {
+                usage("g3d rename: [ID] LABEL, or [ID] --clear");
+            }
+            let mut c = connect_source(&src, false, false);
+            if !has_feature(&c, "label") {
+                die(format!("{} has no `label` (protocol 1.13); upgrade it (g3d upgrade)", c.welcome.daemon));
+            }
+            let r: SetLabelReply = c.request(Op::SetLabel(SetLabel { id, label })).unwrap_or_else(|e| req_err(&src, e));
+            if r.label.is_empty() {
+                println!("{}: no label", r.id);
+            } else {
+                println!("{}: {}", r.id, r.label);
+            }
         }
         Cmd::Kill { id, signal } => {
             let mut c = connect_source(&src, false, false);

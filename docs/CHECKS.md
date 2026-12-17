@@ -176,6 +176,13 @@ temporary directory.
   follows again; creates in a tight loop, half of them exiting at once, while three followers join:
   each knows each terminal once, nothing before it knows it, one `closed` each; after a crash and an
   upgrade, following again on the new connection finds every terminal at its handle);
+  terminal labels (`tests/label.rs`, `feed.rs` and `g3d-wire` unit tests, PROTOCOL.md's 1.13
+  examples parsed field for field: set, changed, cleared, cleaned and clipped, in `list`, the status
+  document and a fresh `terminals_follow` set; `create`'s `label` and `adopt` keeping the live one's;
+  `labeled` told once per change, before the setter's own reply, nothing for the same label again;
+  kept across a brain crash, an upgrade and a holder upgrade, a clear kept too; under a hold-2.3
+  holder, the brain's only, said in the log, gone after a crash; `busy` during an upgrade's cut in
+  `tests/daemon.rs`);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;
@@ -191,7 +198,9 @@ temporary directory.
   a writer gone quiet ended at the paste timeout with the held key following and the open paste in
   the status document);
   `g3d send`/`key`/`paste` against a private daemon, and 64 MiB through `g3d paste` into
-  `cat > file` byte for byte, bracketed and not (`crates/g3d/tests/input.rs`);
+  `cat > file` byte for byte, bracketed and not, and `g3d new --label`, `g3d rename` (by id, `--clear`,
+  and from inside a terminal by `$G3D_TERMD_ID`) shown in `g3d ls` and `g3d status`
+  (`crates/g3d/tests/input.rs`);
   and `g3d attach`/`watch`/`--take` driven through a real PTY (repaint, typing, no query reaching
   the outer terminal, detach; `ERROR exiting` on a live connection and on redial after a drop
   ending `attach`, `watch` and `status --follow` cleanly with exit 0 and no reconnect loop, plus a

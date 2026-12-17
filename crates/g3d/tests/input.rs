@@ -285,3 +285,70 @@ fn a_64_mib_paste_arrives_byte_identical() {
         assert!(got == framed, "{id}: byte for byte");
     }
 }
+
+/// (1.13) `g3d new --label`, `g3d rename [ID] LABEL`, `g3d rename [ID] --clear`, the label in
+/// `g3d ls` and `g3d status`, and a program inside a terminal labelling its own terminal with
+/// `g3d rename LABEL` (its `$G3D_TERMD_ID` on its `$G3D_TERMD_SOCKET`).
+#[test]
+fn rename_labels_a_terminal_and_ls_shows_it() {
+    let d = Daemon::start();
+    let text = |o: &Output| {
+        assert!(o.status.success(), "g3d failed: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    text(&g3d(&d.socket, &["new", "t1", "--label", " my agent ", "--", "sleep", "600"], None));
+    let ls = text(&g3d(&d.socket, &["ls"], None));
+    assert!(ls.starts_with("t1 (my agent) "), "{ls}");
+
+    assert_eq!(text(&g3d(&d.socket, &["rename", "t1", "builder"], None)), "t1: builder\n");
+    assert!(text(&g3d(&d.socket, &["ls"], None)).starts_with("t1 (builder) "));
+    let status = text(&g3d(&d.socket, &["status"], None));
+    assert!(status.lines().any(|l| l.starts_with("t1 (builder)  ")), "{status}");
+    assert_eq!(text(&g3d(&d.socket, &["rename", "t1", "--clear"], None)), "t1: no label\n");
+    assert!(text(&g3d(&d.socket, &["ls"], None)).starts_with("t1  "));
+
+    // With an explicit daemon there is no own terminal: the id is required, whatever the
+    // environment says.
+    let out = Command::new(env!("CARGO_BIN_EXE_g3d"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .args(["rename", "lonely"])
+        .env("G3D_TERMD_ID", "t1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("name the terminal"));
+    let out = g3d(&d.socket, &["rename", "a", "b", "c"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let out = g3d(&d.socket, &["rename", "nope", "x"], None);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no terminal"));
+
+    // Inside a terminal, the label alone names that terminal: an agent naming itself.
+    let mut f = Client::connect(&d.socket, "rename-test").unwrap();
+    f.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let _ = f.terminals_follow().unwrap();
+    let script = format!("'{}' rename 'from inside' && exec sleep 600", env!("CARGO_BIN_EXE_g3d"));
+    let mut c = Client::connect(&d.socket, "rename-test").unwrap();
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "self".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), script]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .unwrap();
+    loop {
+        match f.next_set_event().unwrap() {
+            g3d::SetEvent::Change(TerminalChange::Labeled { id, label, .. }) => {
+                assert_eq!((id.as_str(), label.as_str()), ("self", "from inside"));
+                break;
+            }
+            g3d::SetEvent::Change(TerminalChange::Created(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let l: ListReply = c.request(Op::List).unwrap();
+    let labels: Vec<(&str, &str)> = l.terminals.iter().map(|t| (t.id.as_str(), t.label.as_str())).collect();
+    assert_eq!(labels, [("t1", ""), ("self", "from inside")]);
+}

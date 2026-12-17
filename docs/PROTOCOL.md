@@ -1,4 +1,4 @@
-# The termd wire, version 1.12
+# The termd wire, version 1.13
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -44,7 +44,10 @@ holder close ring). What is marked **(1.11)** is new in 1.11: binary cell-delta 
 `Modes` fields (`mouse_tracking`, `mouse_format`, `kitty_keyboard`). What is marked **(1.12)** is
 new in 1.12: write-only clipboard events for `mode: "cells"` subscribers (`EVENT clipboard`,
 feature `clipboard`), plus cross-OS suppression of legacy `Meta`/`Super`+`<char>` text in `key`.
-The daemon speaks all of 1.12 and announces `proto` `[1, 12]`.
+What is marked **(1.13)** is new in 1.13: a terminal's label, the display name people and agents
+give it apart from its fixed `id` and its program's `title` (`set_label`, `create`'s `label`, `label`
+in `list`, the status document and `terminals_follow`, the `labeled` change, feature `label`).
+The daemon speaks all of 1.13 and announces `proto` `[1, 13]`.
 
 ## At a glance
 
@@ -212,10 +215,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 12], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 13], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard", "label"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -234,7 +237,8 @@ The daemon replies `WELCOME`:
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
   `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
-  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (1.11), `clipboard` (1.12).
+  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (1.11), `clipboard` (1.12),
+  `label` (1.13).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -316,6 +320,7 @@ Starts a program on a new PTY.
 | `scrollback_bytes` | daemon default (10,000,000) | primary-screen history cap, in bytes of the emulator's memory (not of output: 10,000,000 holds roughly 14,000 rows of 80 columns, whatever their text); the daemon clamps it to its own maximum |
 | `colors` | daemon defaults | the default foreground, background and cursor colours termd reports when the program asks (OSC 10/11/12). Set them to what your renderer draws |
 | `cell_px` | `[8, 16]` | cell size in pixels, reported to programs that ask for the window size in pixels (`CSI 14 t`, `CSI 16 t`) |
+| `label` | none | (1.13, feature `label`) the terminal's label from the start, cleaned as [`set_label`](#set_label-113) cleans it. Not applied when `if_exists: "adopt"` returns a live terminal: that one keeps its own |
 
 **The program's environment (1.1)** is built for each `create`, later layers winning. In one
 line: **a new terminal carries its creator's environment; a creator with none gets the desktop
@@ -425,15 +430,54 @@ kept no record answers an empty `env`. An unknown id is `no_terminal`.
 ```json
 {"req": 2, "ok": true, "terminals": [
   {"id": "t1", "handle": 7, "pid": 41234, "argv": ["/usr/bin/bash", "-l"], "cwd": "/some/dir",
-   "cols": 80, "rows": 24, "title": "$HOME/src", "alt": false, "seq": 18211,
+   "cols": 80, "rows": 24, "title": "$HOME/src", "label": "builder", "alt": false, "seq": 18211,
    "created_at": 1794480000123, "subscribers": {"own": 1, "attach": 0, "watch": 2}}]}
 ```
 
 `argv` is what runs, as `create` answered it (the resolved path first). `created_at` is Unix epoch
-milliseconds. `title` is the last OSC 0/2 title. (1.9, feature `owner_meta`) `owner` (`{"conn",
+milliseconds. `title` is the last OSC 0/2 title. (1.13, feature `label`) `label` is the terminal's
+label ([`set_label`](#set_label-113)), absent when it has none. (1.9, feature `owner_meta`) `owner` (`{"conn",
 "client", "transient"}`) names the current owner and is absent when ownership is vacant. Only live
 terminals are listed: a terminal leaves the list when its program exits. (1.8) To learn when the
 list changes without asking again, follow it ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)).
+
+### `set_label` (1.13)
+
+Feature `label`. Gives a terminal a label: the name people and agents know it by, shown beside or
+instead of its `id`. The `id` never changes (sockets, scripts and subscriptions name it); the
+`title` is the program's (OSC 0/2) and changes as it likes; the label is the one a client sets,
+and every client sees the same one.
+
+```json
+{"req": 30, "op": "set_label", "id": "t1", "label": "builder"}
+```
+
+```json
+{"req": 30, "ok": true, "id": "t1", "label": "builder"}
+```
+
+| field | default | meaning |
+|---|---|---|
+| `id` | required | the terminal |
+| `label` | required | the new label; `""` clears it |
+
+termd cleans the label before it keeps it: C0/C1 controls, DEL, and Unicode bidi/format
+characters (and line/paragraph separators) are stripped, as `HELLO.client` is; surrounding
+whitespace is trimmed; and the result is clipped to at most 128 UTF-8 bytes on a character
+boundary. The reply's `label` is the label as kept (`""` when cleared, or when nothing was left
+after cleaning), so a client shows that, not what it sent. A label is not unique: two terminals may
+share one.
+
+A change reaches every client: `list` and the status document carry it, and each follower of the
+set hears a `labeled` change ([`terminals_follow`](#terminals_follow-terminals_unfollow-18)), queued
+before the reply. Setting the label a terminal already has changes nothing and tells no one. The
+label survives restarts of the daemon's engine, a crash or an upgrade ([Restarts](#restarts-11)),
+and ends with the terminal. An unknown id is `no_terminal`; `busy` while an upgrade hands the
+terminals over.
+
+A program inside a terminal can label its own: termd gives it `G3D_TERMD_ID` and
+`G3D_TERMD_SOCKET` ([`create`](#create)), the terminal's id and the socket to send `set_label` on
+(`g3d rename <label>` does this).
 
 ### `kill`
 
@@ -1206,7 +1250,7 @@ Unix epoch milliseconds, sizes are bytes):
        {"signal": "TERM", "procs": [{"pid": 41275, "comm": "vim"}]}]}]},
  "terminals": [
    {"id": "t1", "handle": 7, "pid": 41234, "argv": ["/bin/bash"], "login": true, "cwd": "/srv/src",
-    "pwd": "/srv/src/app", "title": "$HOME/src/app", "cols": 120, "rows": 40, "alt": false,
+    "pwd": "/srv/src/app", "title": "$HOME/src/app", "label": "builder", "cols": 120, "rows": 40, "alt": false,
     "created_at": 1794480000123, "seq": 18211, "saved_seq": 17904, "out_bps": 1253000, "in_bps": 12,
     "last_output_at": 1794519127390, "flow": "live", "input_queued": 0,
     "scrollback_rows": 1567, "memory": {"resident": 1986560, "compressed": 0},
@@ -1245,6 +1289,7 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 | field | meaning |
 |---|---|
 | `id`, `handle`, `pid`, `argv`, `cwd`, `created_at`, `seq`, `title`, `alt` | as in `list` (`argv` is what actually ran) |
+| `label` | (1.13, feature `label`) as in `list`: the terminal's label, absent when it has none |
 | `login` | started as a login shell, as in the `create` reply |
 | `pwd` | the directory the program last reported (OSC 7), absent if none |
 | `cols`, `rows` | the size now |
@@ -1281,7 +1326,7 @@ the rest.
 ### `terminals_follow`, `terminals_unfollow` (1.8)
 
 Feature `terminals_follow`. The set of terminals, then an event each time it changes: a terminal
-is created, its program exits, it closes. Nothing is sent on an interval: a namespace where nothing
+is created, its program exits, it closes, (1.13) its label changes. Nothing is sent on an interval: a namespace where nothing
 is created or ends sends a follower nothing. A client that would otherwise ask `list` again and
 again (or read the status document for the same thing) follows this instead.
 
@@ -1295,7 +1340,7 @@ again (or read the status document for the same thing) follows this instead.
 ```json
 {"req": 20, "ok": true, "terminals": [
   {"id": "t1", "handle": 7, "pid": 41234, "argv": ["/usr/bin/bash", "-l"], "cwd": "/some/dir",
-   "cols": 80, "rows": 24, "title": "$HOME/src", "alt": false, "seq": 18211,
+   "cols": 80, "rows": 24, "title": "$HOME/src", "label": "builder", "alt": false, "seq": 18211,
    "created_at": 1794480000123, "subscribers": {"own": 1, "attach": 0, "watch": 2}}]}
 ```
 
@@ -1303,6 +1348,7 @@ Then each change is an `EVENT` on stream 0 (one per line here):
 
 ```json
 {"ev": "terminal", "change": "created", "id": "t2", "handle": 8, "pid": 41301, "argv": ["/usr/bin/bash", "-l"], "cwd": "/some/dir", "cols": 80, "rows": 24, "title": "", "alt": false, "seq": 0, "created_at": 1794480061000, "subscribers": {"own": 0, "attach": 0, "watch": 0}}
+{"ev": "terminal", "change": "labeled", "id": "t2", "handle": 8, "label": "reviewer"}
 {"ev": "terminal", "change": "exited", "id": "t2", "handle": 8, "code": 0, "seq": 412}
 {"ev": "terminal", "change": "closed", "id": "t2", "handle": 8}
 {"ev": "terminals_lagged"}
@@ -1312,7 +1358,12 @@ Then each change is an `EVENT` on stream 0 (one per line here):
 - **`created`**: the terminal's `list` entry as it stood when it began serving (a new one's `seq`
   is 0 and its `title` empty; `subscribers` is all zeros, as `create` doesn't subscribe). It comes
   before any other event about that terminal, and to a connection that follows and creates it,
-  before its `create` reply. A `create` that fails announces nothing.
+  before its `create` reply. A `create` that fails announces nothing. (1.13) Its `label` is there
+  when `create` gave one.
+- **`labeled`** (1.13, feature `label`): its label changed ([`set_label`](#set_label-113)): `label`
+  is the label now, `""` when cleared. To a connection that follows and sets it, it comes before
+  its `set_label` reply. A `set_label` that changes nothing tells nothing; one on a terminal that
+  closes first is not told (its `closed` is its last event).
 - **`exited`**: its program exited. `code` or `signal` and `seq` as in the [`exit`](#events)
   event: only the one that applies, neither when termd couldn't learn the status (a terminal that
   failed inside termd, `panic`); `seq` is the end of its output.
@@ -1324,8 +1375,8 @@ Then each change is an `EVENT` on stream 0 (one per line here):
   leftover in the status document, not a terminal), so every close is `exited` then `closed` at
   once: a program that ended by itself, a `kill`, a `stop`, a panic. A client keys a terminal's end
   on `closed`, not on `exited`: a later minor may keep a terminal open after its program exits.
-- `change` is a closed list in 1.8; a client ignores one it doesn't know, as it ignores unknown
-  events.
+- `change` is a closed list in each minor (1.8: `created`, `exited`, `closed`; (1.13) `labeled`);
+  a client ignores one it doesn't know, as it ignores unknown events.
 
 **The set and the events meet exactly.** The set in the reply and the events after it have no
 gap and no overlap: a terminal created or closed while `terminals_follow` runs is either in the set
@@ -2000,6 +2051,12 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.13**: terminal labels (feature `label`): `set_label` (`id`, `label`; `""` clears) sets the
+  display name every client shows beside the fixed `id`, cleaned by termd (controls and bidi/format
+  characters stripped, trimmed, at most 128 UTF-8 bytes) and kept across engine restarts and
+  upgrades; `create`'s optional `label`; `label` on `list` and `terminals_follow` entries and status
+  terminals (absent when none); and the `terminals_follow` change `labeled`. Additive: 1.12 and
+  earlier clients ignore the field and the unknown change.
 - **1.12**: write-only clipboard events (`EVENT clipboard` with `selection` and `text`, feature
   `clipboard`) for unsuspended `mode: "cells"` subscribers on program clipboard writes (OSC 52,
   bounded to 1 MiB decoded UTF-8; explicit empty clears emit `text: ""`; clipboard `?` queries

@@ -72,6 +72,11 @@ fn name_version(s: &str) -> String {
     s.replacen('/', " ", 1)
 }
 
+/// (1.13) A terminal as people know it: its id, then its label in parentheses when it has one.
+pub fn name(id: &str, label: &str) -> String {
+    if label.is_empty() { id.to_owned() } else { format!("{id} ({label})") }
+}
+
 /// The program a terminal runs, as a name: `argv[0]`'s basename, a login shell's `-` dropped.
 pub fn program(argv: &[String]) -> String {
     let a0 = argv.first().map(String::as_str).unwrap_or("");
@@ -211,7 +216,7 @@ pub fn status(doc: &Status, st: Style) -> String {
         .iter()
         .map(|t| {
             [
-                t.id.clone(),
+                name(&t.id, &t.label),
                 program(&t.argv),
                 format!("{}×{}", t.cols, t.rows),
                 subscribers(&t.subscribers),
@@ -281,6 +286,12 @@ pub fn status(doc: &Status, st: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_follows_the_id() {
+        assert_eq!(name("t1", ""), "t1");
+        assert_eq!(name("t1", "builder"), "t1 (builder)");
+    }
 
     #[test]
     fn sizes_and_spans_read_like_people_write_them() {

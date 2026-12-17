@@ -61,9 +61,46 @@ pub fn sanitize_client(raw: &str) -> String {
     out
 }
 
+/// (1.13) Maximum UTF-8 byte length of a terminal's label (`set_label`, `create.label`).
+pub const MAX_LABEL_BYTES: usize = 128;
+
+/// (1.13) A terminal's label as termd keeps it: [`is_disallowed_client_char`] characters stripped,
+/// surrounding whitespace trimmed, then clipped to at most [`MAX_LABEL_BYTES`] UTF-8 bytes on a
+/// character boundary (and trimmed again, so a clip never leaves a trailing space). `""` is no
+/// label.
+pub fn sanitize_label(raw: &str) -> String {
+    let kept: String = raw.chars().filter(|&c| !is_disallowed_client_char(c)).collect();
+    let mut out = String::with_capacity(kept.len().min(MAX_LABEL_BYTES));
+    for c in kept.trim().chars() {
+        if out.len() + c.len_utf8() > MAX_LABEL_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_are_stripped_trimmed_and_clipped() {
+        assert_eq!(sanitize_label("  builder\t"), "builder");
+        assert_eq!(sanitize_label("re\x1b[31mview\u{202E}er"), "re[31mviewer");
+        assert_eq!(sanitize_label("a\nb"), "ab");
+        assert_eq!(sanitize_label("\x00\x07 \u{200B} "), "", "nothing left is no label");
+        assert_eq!(sanitize_label(""), "");
+        // Inner spaces stay; the clip lands on a character boundary and leaves no trailing space.
+        assert_eq!(sanitize_label("claude · t472 rename"), "claude · t472 rename");
+        let wide = "é".repeat(100); // 200 bytes
+        let clipped = sanitize_label(&wide);
+        assert_eq!(clipped.len(), 128);
+        assert!(clipped.chars().all(|c| c == 'é'));
+        let spaced = format!("{} tail", "x".repeat(127));
+        assert_eq!(sanitize_label(&spaced), "x".repeat(127), "a clip at a space trims it");
+    }
 
     #[test]
     fn strips_controls_bidi_format_and_cgj() {

@@ -184,7 +184,11 @@ holder sends 2.3/2.4 fields only to a brain whose `hello` advertises at least th
 newer brain under an older holder (a brain-only `g3d upgrade` before `g3d upgrade --holder`) reads
 the older messages with defaults and still serves (recording closes for that brain's own lifetime
 in memory only — entries do not survive a subsequent brain restart until the holder is upgraded
-too).
+too). Hold 2.5 adds the brain's `meta` (`handle`, `set`): each key of `set` replaces that key of
+the terminal's stored meta, which the next brain is handed in `term`, so what changes after
+`spawn` (a terminal's label, protocol 1.13) survives a crash, an upgrade and a holder re-exec (the
+holder record carries meta as it is). A brain under an older holder checks its minor and doesn't
+send it: the label is that brain's only, and the log says so.
 
 **Saving and restoring screens.**
 
@@ -2049,6 +2053,16 @@ only what changed in the set, when it changes, and nothing between.
   connection neither farewell says it told, the lists taken once (a connection that unfollowed
   between a check and the farewell would otherwise hear nothing), and a follow after the farewell
   answers an empty set and the `namespace` event.
+- **Labels (1.13).** A terminal's label (`set_label`, `create`'s `label`) lives in its `TermInfo`,
+  the `list` entry, so `list`, `terminals_follow` and the status document read the one copy.
+  `Feed::labeled` sets it, writes the holder's copy (hold 2.5 `meta`) and queues `labeled` to the
+  followers, all under the feed's lock: two clients racing to label a terminal end in one order in
+  the brain, the holder and every follower, and a terminal not yet announced is told by its
+  `created`. `server.rs` cleans the label (`g3d_wire::sanitize_label`: `HELLO.client`'s
+  character rule, trimmed, 128 bytes) and runs it under `create_lock`, the lock `upgrade` sets
+  `upgrading` under, answering `busy` once an upgrade has begun: the label the holder has when the
+  handoff starts is the one the next brain is handed. Not an owner-thread op: nothing of the
+  terminal's screen or PTY is involved, and the owner threads never read it.
 - **Restarts.** Connections end at a restart (a crash takes them with the brain; an upgrade closes
   them with `ERROR` `restart`), so following does too, and a follower follows again on its new
   connection; the set the next brain answers is the truth. Handles are the holder's and survive, so
@@ -2458,10 +2472,14 @@ can't draw (`cells`, not built).
   setup errors). Clean detach, `closed`, and `ERROR exiting` still exit `0`, invalid descriptors,
   `brain_failed`, and other errors still exit `1`, demotion exits `3`, `--if-vacant` owned exits
   `4`, and panics exit `101`. **`g3d capabilities [--json]`** prints this `g3d` binary's client
-  capabilities (`fd`, `fd_live_exit`, `if_vacant`, `restore`, plus `version` and `proto` with
+  capabilities (`fd`, `fd_live_exit`, `if_vacant`, `rename`, `restore`, plus `version` and `proto` with
   `--json`) without touching any socket or tty so wrappers can probe support explicitly;
-- `g3d ls`, `g3d new <id> -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
-  the ops;
+- `g3d ls`, `g3d new <id> [--label L] -- cmd...`, `g3d kill <id>`, `g3d stop` are thin wrappers over
+  the ops; `g3d ls` and `g3d status` show a terminal as `id (label)` when it has one;
+- `g3d rename [<id>] <label>` and `g3d rename [<id>] --clear` send `set_label` (1.13) and print the
+  label as termd kept it. Without an id it labels its own terminal, `$G3D_TERMD_ID`, but only when
+  it found its daemon through `$G3D_TERMD_SOCKET` (no `--ns`, `--socket` or `--fd`): an agent names
+  itself with `g3d rename "<what I do>"`;
 - `g3d send <id> [text]` types bytes as given (stdin when no text: tmux's `send-keys -l`),
   `g3d key <id> <chord>...` presses keys (`shift+enter`, `ctrl+c`, `alt+left`, `F5`, `a`; Ghostty's
   keybind syntax: `shift`, `ctrl`/`control`, `alt`/`opt`/`option`, `super`/`cmd`/`command`, `+`

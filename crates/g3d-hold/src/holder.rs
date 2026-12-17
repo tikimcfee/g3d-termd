@@ -695,6 +695,19 @@ fn holder_protocol() -> [u64; 2] {
     HOLD
 }
 
+/// (hold 2.5) The brain's `meta` message: each key of `set` replaces that key of a terminal's
+/// stored meta (opaque to the holder), which the next brain is handed in `term`. A meta that is not
+/// an object (none was sent at `spawn`) becomes one.
+fn merge_meta(meta: &mut Value, set: &serde_json::Map<String, Value>) {
+    if !meta.is_object() {
+        *meta = Value::Object(serde_json::Map::new());
+    }
+    let obj = meta.as_object_mut().expect("made an object above");
+    for (k, v) in set {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
 /// Ensures `meta["created_at"]` holds a positive monotonic epoch-ms timestamp, assigning and
 /// persisting one from `next_created_at` when missing or zero (e.g. a pre-1.10 record).
 fn ensure_term_created_at(meta: &mut Value, next_created_at: &mut u64) -> u64 {
@@ -2188,6 +2201,12 @@ impl Holder {
                     }
                 }
             }
+            "meta" if w == Who::Brain => {
+                let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if let (Some(t), Some(set)) = (self.terms.get_mut(&handle), m.get("set").and_then(Value::as_object)) {
+                    merge_meta(&mut t.meta, set);
+                }
+            }
             "snapshot" => {
                 let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let (Some(t), Some(fd)) = (self.terms.get_mut(&handle), fds.into_iter().next()) {
@@ -3379,11 +3398,24 @@ fn build_welcome_json(f: &WelcomeFields<'_>, hold_ver: [u64; 2], peer_minor: u64
 
 #[cfg(test)]
 mod tests {
-    use super::{Restarts, WelcomeFields, build_welcome_json, validate_socket_dir};
+    use super::{Restarts, WelcomeFields, build_welcome_json, merge_meta, validate_socket_dir};
     use crate::tree::Trees;
+    use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+
+    /// (hold 2.5) A brain's `meta` replaces the keys it names and keeps the rest.
+    #[test]
+    fn meta_merges_keys_and_keeps_the_rest() {
+        let mut meta = json!({"argv": ["/bin/sh"], "created_at": 7, "label": "old"});
+        let set = json!({"label": "new"});
+        merge_meta(&mut meta, set.as_object().unwrap());
+        assert_eq!(meta, json!({"argv": ["/bin/sh"], "created_at": 7, "label": "new"}));
+        let mut none = Value::Null;
+        merge_meta(&mut none, set.as_object().unwrap());
+        assert_eq!(none, json!({"label": "new"}));
+    }
 
     /// A watcher of the directory sees the socket arrive by rename, already listening, and never
     /// sees it created in place.

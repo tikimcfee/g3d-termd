@@ -104,6 +104,27 @@ impl Feed {
         }
     }
 
+    /// (1.13) Its label becomes `label`: `persist` (the holder's copy) runs and followers hear
+    /// `labeled`, all under this lock, so two `set_label`s race to one order everywhere. A label it
+    /// already has changes nothing and tells no one; a terminal not in the set (not announced yet,
+    /// or closed) is told by its `created` or not at all. Whether it changed.
+    pub fn labeled(&self, t: &TermRef, label: &str, persist: impl FnOnce()) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        {
+            let mut i = t.info.lock().unwrap();
+            if i.label == label {
+                return false;
+            }
+            i.label = label.to_owned();
+        }
+        persist();
+        if g.live.contains_key(&t.handle) {
+            let ev = TerminalChange::Labeled { id: t.id.clone(), handle: t.handle, label: label.to_owned() };
+            self.tell(&mut g, &ev);
+        }
+        true
+    }
+
     fn tell(&self, g: &mut Inner, change: &TerminalChange) {
         if g.followers.is_empty() {
             return;
@@ -173,6 +194,31 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// (1.13) A label change is told to followers once, in order; the same label again, or one on a
+    /// terminal not in the set, tells nothing (and the holder's copy is written only on a change).
+    #[test]
+    fn labeled_tells_a_change_once_and_only_for_a_terminal_in_the_set() {
+        let (x, y) = (TermRef::for_test("x", 7), TermRef::for_test("y", 8));
+        let feed = Feed::new(1 << 20);
+        let a = ConnOut::new();
+        feed.follow(1, &a, 1);
+        feed.created(&x);
+        let mut persisted = 0;
+        assert!(feed.labeled(&x, "builder", || persisted += 1));
+        assert!(!feed.labeled(&x, "builder", || persisted += 1), "the same label is no change");
+        assert!(feed.labeled(&x, "", || persisted += 1), "a clear is a change");
+        // Not announced yet: its label is kept (its `created` will carry it) but nobody is told.
+        assert!(feed.labeled(&y, "later", || persisted += 1));
+        assert_eq!(persisted, 3);
+        assert_eq!(names(&a), ["reply", "terminal:created", "terminal:labeled", "terminal:labeled"]);
+        feed.created(&y);
+        let last = a.queued_frames().pop().unwrap();
+        let ev: Event = serde_json::from_slice(&last[frame::HEADER_LEN..]).unwrap();
+        let Event::Terminal(TerminalChange::Created(info)) = ev else { panic!("{ev:?}") };
+        assert_eq!(info.label, "later");
+        assert_eq!(x.info.lock().unwrap().label, "");
     }
 
     /// The leave sweeps what is still in the set: a follower hears `closed` for it, then the

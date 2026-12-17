@@ -11,7 +11,10 @@ pub use cells::*;
 pub use filter::QueryFilter;
 pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, ty};
 pub use msg::*;
-pub use sanitize::{MAX_CLIENT_BYTES, is_disallowed_client_char, needs_client_sanitize, sanitize_client};
+pub use sanitize::{
+    MAX_CLIENT_BYTES, MAX_LABEL_BYTES, is_disallowed_client_char, needs_client_sanitize, sanitize_client,
+    sanitize_label,
+};
 
 #[cfg(test)]
 mod tests {
@@ -296,6 +299,8 @@ mod tests {
             Op::Sync(HandleOnly { handle: 3 }),
             Op::Suspend(Suspend { handle: Some(3), all: None, suspended: true }),
             Op::Suspend(Suspend { handle: None, all: Some(true), suspended: false }),
+            Op::SetLabel(SetLabel { id: "t".into(), label: "builder".into() }),
+            Op::SetLabel(SetLabel { id: "t".into(), label: String::new() }),
             Op::Resize(Resize { handle: 3, cols: 1, rows: 4096 }),
             Op::Repaint(RepaintOp { handle: 3, history_rows: None }),
             Op::View(View { handle: 3, delta: Some(-5), live: None }),
@@ -497,6 +502,8 @@ mod tests {
                 seq: 12,
             }),
             Event::Terminal(TerminalChange::Closed { id: "t".into(), handle: 7 }),
+            Event::Terminal(TerminalChange::Labeled { id: "t".into(), handle: 7, label: "builder".into() }),
+            Event::Terminal(TerminalChange::Labeled { id: "t".into(), handle: 7, label: String::new() }),
             Event::TerminalsLagged,
             Event::Namespace { exiting: true, exit_reason: Some(exit_reason::IDLE.into()) },
         ];
@@ -561,9 +568,12 @@ mod tests {
             .collect();
         let Event::Terminal(TerminalChange::Created(t)) = &evs[0] else { panic!("{:?}", evs[0]) };
         assert_eq!((t.id.as_str(), t.handle, t.seq), ("t2", 8, 0));
+        assert_eq!(body.terminals[0].label, "builder");
+        assert_eq!(t.label, "", "a terminal created without a label has none (and the field is absent)");
         assert_eq!(
             evs[1..],
             [
+                Event::Terminal(TerminalChange::Labeled { id: "t2".into(), handle: 8, label: "reviewer".into() }),
                 Event::Terminal(TerminalChange::Exited {
                     id: "t2".into(),
                     handle: 8,
@@ -592,7 +602,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 12]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 13]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -781,7 +791,7 @@ mod tests {
     /// for field, and `"clipboard"` is announced in `DAEMON_FEATURES`.
     #[test]
     fn protocol_md_1_12_examples_are_wire_types() {
-        assert_eq!(PROTO, [1, 12]);
+        assert!(PROTO >= [1, 12]);
         assert!(DAEMON_FEATURES.contains(&"clipboard"));
         assert_eq!(MAX_CLIPBOARD_BYTES, 1024 * 1024);
 
@@ -804,6 +814,42 @@ mod tests {
                 Event::Clipboard { selection: "p".into(), text: String::new() },
             ]
         );
+    }
+
+    /// (1.13) PROTOCOL.md's `set_label` request and reply round-trip through `Op::SetLabel` and
+    /// `SetLabelReply` field for field; `label` is announced, and an absent `label` stays absent on
+    /// `list` entries and status terminals (so a 1.12 reader sees exactly what it saw before).
+    #[test]
+    fn protocol_md_1_13_examples_are_wire_types() {
+        assert_eq!(PROTO, [1, 13]);
+        assert!(DAEMON_FEATURES.contains(&"label"));
+        assert!(KNOWN_OPS.contains(&"set_label"));
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let block = |head: &str| {
+            let start = spec.find(&format!("```json\n{head}")).unwrap_or_else(|| panic!("no example {head}")) + 8;
+            &spec[start..start + spec[start..].find("\n```").unwrap()]
+        };
+        let req_val: serde_json::Value = serde_json::from_str(block(r#"{"req": 30, "op": "set_label""#)).unwrap();
+        let req: Request = serde_json::from_value(req_val.clone()).unwrap();
+        assert_eq!(req.op, Op::SetLabel(SetLabel { id: "t1".into(), label: "builder".into() }));
+        assert_eq!(serde_json::to_value(&req).unwrap(), req_val);
+        let rep_val: serde_json::Value = serde_json::from_str(block(r#"{"req": 30, "ok": true"#)).unwrap();
+        let rep: SetLabelReply = serde_json::from_value(rep_val.clone()).unwrap();
+        assert_eq!(serde_json::to_value(ReplyOk { req: 30, ok: true, body: &rep }).unwrap(), rep_val);
+
+        let listed: ListReply = serde_json::from_value({
+            let v: serde_json::Value = serde_json::from_str(block(r#"{"req": 2, "ok": true, "terminals""#)).unwrap();
+            v
+        })
+        .unwrap();
+        let mut t = listed.terminals[0].clone();
+        assert_eq!(t.label, "builder");
+        t.label.clear();
+        assert!(serde_json::to_value(&t).unwrap().get("label").is_none(), "no label, no field");
+        // A 1.12 entry (no `label`) reads as unlabeled; `create` without one sends none.
+        let old: Create = serde_json::from_str(r#"{"id":"t","cols":80,"rows":24}"#).unwrap();
+        assert_eq!(old.label, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("label"));
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

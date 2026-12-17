@@ -846,6 +846,11 @@ mod tests {
         assert_eq!(t.label, "builder");
         t.label.clear();
         assert!(serde_json::to_value(&t).unwrap().get("label").is_none(), "no label, no field");
+        let status_val: serde_json::Value = serde_json::from_str(block(r#"{"at": 1794519127407,"#)).unwrap();
+        let mut st: StatusTerminal = serde_json::from_value(status_val["terminals"][0].clone()).unwrap();
+        assert_eq!(st.label, "builder");
+        st.label.clear();
+        assert!(serde_json::to_value(&st).unwrap().get("label").is_none(), "no status label, no field");
         // A 1.12 entry (no `label`) reads as unlabeled; `create` without one sends none.
         let old: Create = serde_json::from_str(r#"{"id":"t","cols":80,"rows":24}"#).unwrap();
         assert_eq!(old.label, None);

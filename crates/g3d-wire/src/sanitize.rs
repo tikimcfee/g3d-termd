@@ -69,9 +69,8 @@ pub const MAX_LABEL_BYTES: usize = 128;
 /// character boundary (and trimmed again, so a clip never leaves a trailing space). `""` is no
 /// label.
 pub fn sanitize_label(raw: &str) -> String {
-    let kept: String = raw.chars().filter(|&c| !is_disallowed_client_char(c)).collect();
-    let mut out = String::with_capacity(kept.len().min(MAX_LABEL_BYTES));
-    for c in kept.trim().chars() {
+    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_BYTES));
+    for c in raw.chars().filter(|&c| !is_disallowed_client_char(c)).skip_while(|c| c.is_whitespace()) {
         if out.len() + c.len_utf8() > MAX_LABEL_BYTES {
             break;
         }
@@ -98,6 +97,10 @@ mod tests {
         let clipped = sanitize_label(&wide);
         assert_eq!(clipped.len(), 128);
         assert!(clipped.chars().all(|c| c == 'é'));
+        let wide3 = "漢".repeat(60); // 180 bytes (3 bytes/char -> clips at 42*3 = 126)
+        let clipped3 = sanitize_label(&wide3);
+        assert_eq!(clipped3.len(), 126);
+        assert!(clipped3.chars().all(|c| c == '漢'));
         let spaced = format!("{} tail", "x".repeat(127));
         assert_eq!(sanitize_label(&spaced), "x".repeat(127), "a clip at a space trims it");
     }

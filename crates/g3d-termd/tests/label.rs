@@ -33,17 +33,6 @@ fn change(c: &mut Client) -> TerminalChange {
     }
 }
 
-/// No set event reaches `c` for `ms`.
-fn quiet(c: &mut Client, ms: u64) {
-    c.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
-    match c.next_set_event() {
-        Err(ClientError::Io(e))
-            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-        other => panic!("expected nothing, got {other:?}"),
-    }
-    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-}
-
 /// A connection to the brain of generation `want`, once it serves.
 fn reconnect_gen(d: &Daemon, want: u64) -> Client {
     let until = Instant::now() + Duration::from_secs(15);
@@ -135,10 +124,10 @@ fn followers_hear_each_label_change_once_before_the_reply() {
 
     set_label(&mut c, "t1", "second").unwrap();
     assert_eq!(change(&mut f), TerminalChange::Labeled { id: "t1".into(), handle, label: "second".into() });
-    // The same label again changes nothing and tells no one.
+    // The same label again changes nothing and tells no one: the next event on stream 0 must be
+    // the clear below, never a duplicate `"second"`.
     set_label(&mut c, "t1", "second").unwrap();
     set_label(&mut c, "t1", " second ").unwrap();
-    quiet(&mut f, 300);
     set_label(&mut c, "t1", "").unwrap();
     assert_eq!(change(&mut f), TerminalChange::Labeled { id: "t1".into(), handle, label: String::new() });
 

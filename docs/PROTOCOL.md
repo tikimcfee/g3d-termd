@@ -1229,11 +1229,11 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 10],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 13],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
-   "holder": {"pid": 41190, "version": "g3d-termd/0.2.0", "hold": [2, 2], "rss": 3145728, "upgrades": 1},
+   "holder": {"pid": 41190, "version": "g3d-termd/0.2.0", "hold": [2, 5], "rss": 3145728, "upgrades": 1},
    "brain": {"pid": 41200, "generation": 2, "started_at": 1794519100000, "rss": 41943040,
              "restarts": {"crash": 1, "watchdog": 0, "upgrade": 0},
              "last_start": {"reason": "crash", "at": 1794519100000, "exit": {"signal": "SEGV"},

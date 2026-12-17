@@ -2201,7 +2201,7 @@ impl Holder {
                     }
                 }
             }
-            "meta" if w == Who::Brain => {
+            "meta" if w == Who::Brain && holder_protocol()[1] >= 5 => {
                 let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let (Some(t), Some(set)) = (self.terms.get_mut(&handle), m.get("set").and_then(Value::as_object)) {
                     merge_meta(&mut t.meta, set);

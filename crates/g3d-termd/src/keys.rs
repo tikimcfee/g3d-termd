@@ -438,6 +438,9 @@ fn is_keypad(k: Key) -> bool {
 ///   on purpose, key_encode.zig `ctrlSeq`); with Alt, ESC first.
 /// - Ctrl+Backspace is `^W`, readline's and zsh's word rubout: VS Code's terminal binds it so
 ///   (`deleteWordLeft`), since a browser keeps Ctrl+W for itself (Ghostty: `^H`, one character).
+/// - Super/Meta+<char> (without Control or Alt) produces nothing on every host OS (Ghostty
+///   suppresses Super+<char> text only when compiled for macOS, so a remote Linux termd would
+///   otherwise type stray letters for an unbound Cmd+<char> from a macOS client).
 fn legacy_chord(s: &Spec) -> Option<Vec<u8>> {
     if !matches!(s.action, Action::Press | Action::Repeat) {
         return None;
@@ -452,6 +455,7 @@ fn legacy_chord(s: &Spec) -> Option<Vec<u8>> {
     match s.key {
         Key::Enter | Key::NumpadEnter if (shift || ctrl || sup) && s.text.is_none() => Some(with_alt(b'\r')),
         Key::Backspace if ctrl && !shift && !alt && !sup => Some(vec![0x17]),
+        _ if sup && !ctrl && !alt && s.text.is_some() => Some(Vec::new()),
         _ if ctrl && !sup => match s.unshifted {
             Some(c @ 'a'..='z') if shift => Some(with_alt(c as u8 - b'a' + 1)),
             Some('[') if !shift => Some(with_alt(0x1b)),
@@ -766,5 +770,44 @@ mod tests {
         assert_eq!(enc(b"", &rel), b"");
         // Kitty with event reporting (1 | 2): the release is reported.
         assert_eq!(enc(b"\x1b[>3u", &rel), b"\x1b[97;1:3u");
+    }
+
+    /// In legacy mode (`kitty_keyboard == 0`, no modifyOtherKeys 2), Meta/Super with printable
+    /// text (and no Control/Alt) encodes to nothing on every host OS (Linux and macOS alike), so
+    /// a macOS client forwarding an unbound Cmd+<char> to a remote Linux daemon never types stray
+    /// characters. Under Kitty keyboard flags and modifyOtherKeys 2, Meta+<char> still encodes
+    /// its structured sequence, and non-text function keys (Enter, arrows) keep their sequences.
+    #[test]
+    fn meta_char_suppressed_in_legacy_mode_and_encoded_in_kitty_and_mok() {
+        for meta in ["Meta", "Super"] {
+            let cmd_a = w("KeyA", "a", &[meta], "a");
+            assert_eq!(enc(b"", &cmd_a), b"", "{meta}+a legacy must suppress stray text");
+            let mut cmd_a_rep = cmd_a.clone();
+            cmd_a_rep.action = Some(KeyAction::Repeat);
+            assert_eq!(enc(b"", &cmd_a_rep), b"", "{meta}+a repeat legacy must suppress");
+            let mut cmd_a_rel = cmd_a.clone();
+            cmd_a_rel.action = Some(KeyAction::Release);
+            assert_eq!(enc(b"", &cmd_a_rel), b"", "{meta}+a release legacy must suppress");
+
+            // Shifted, digit, punctuation, space, non-ASCII, and numpad printable chars:
+            assert_eq!(enc(b"", &w("KeyA", "A", &[meta, "Shift"], "A")), b"");
+            assert_eq!(enc(b"", &w("Digit1", "1", &[meta], "1")), b"");
+            assert_eq!(enc(b"", &w("Space", " ", &[meta], " ")), b"");
+            assert_eq!(enc(b"", &w("", "é", &[meta], "é")), b"");
+            assert_eq!(enc(b"", &w("Numpad0", "0", &[meta, "NumLock"], "0")), b"");
+
+            // Kitty keyboard protocol (flags 1 and 31) and modifyOtherKeys 2 still encode Meta+a.
+            assert_eq!(enc(b"\x1b[>1u", &cmd_a), b"\x1b[97;9u");
+            assert_eq!(enc(b"\x1b[>31u", &cmd_a), b"\x1b[97;9u");
+            assert_eq!(enc(b"\x1b[>4;2m", &cmd_a), b"\x1b[27;9;97~");
+
+            // With Control or Alt held, Meta does not suppress the control/Alt encoding.
+            assert_eq!(enc(b"", &w("KeyB", "b", &[meta, "Alt"], "b")), b"\x1bb");
+            assert_eq!(enc(b"", &w("KeyC", "c", &[meta, "Control"], "c")), b"\x1b[99;5u");
+
+            // Non-text keys with Meta keep their legacy encodings.
+            assert_eq!(enc(b"", &w("Enter", "Enter", &[meta], "")), b"\r");
+            assert_eq!(enc(b"", &w("ArrowLeft", "ArrowLeft", &[meta], "")), b"\x1b[1;9D");
+        }
     }
 }

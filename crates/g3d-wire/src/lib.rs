@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn protocol_md_examples_round_trip() {
         let v = spec_vectors();
-        assert_eq!(v.len(), 11, "PROTOCOL.md has eleven hex examples");
+        assert_eq!(v.len(), 12, "PROTOCOL.md has twelve hex examples");
 
         // HELLO
         let f = one_frame(&v[0]);
@@ -247,6 +247,13 @@ mod tests {
         };
         assert_eq!(cells_delta, want_delta);
         assert_eq!(encode_cells(7, &want_delta).unwrap(), v[10]);
+
+        // EVENT clipboard (1.12)
+        let f = one_frame(&v[11]);
+        assert_eq!((f.ty, f.stream), (ty::EVENT, 7));
+        let ev: Event = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(ev, Event::Clipboard { selection: "c".into(), text: "hi".into() });
+        assert_eq!(encode_json(ty::EVENT, 7, &ev), v[11]);
     }
 
     #[test]
@@ -461,6 +468,8 @@ mod tests {
             Event::Title { title: "t".into() },
             Event::Modes(Modes { alt: true, mouse: true, ..Default::default() }),
             Event::Bell,
+            Event::Clipboard { selection: "c".into(), text: "hello".into() },
+            Event::Clipboard { selection: "p".into(), text: String::new() },
             Event::Pwd { pwd: "/".into() },
             Event::Role { role: Role::Attach, reason: None },
             Event::Role { role: Role::Attach, reason: Some("upgrade".into()) },
@@ -583,7 +592,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 11]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 12]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -766,6 +775,35 @@ mod tests {
         let old_closed: Event = serde_json::from_str(r#"{"ev":"closed"}"#).unwrap();
         assert_eq!(old_closed, Event::Closed { ver: None });
         assert_eq!(serde_json::to_string(&old_closed).unwrap(), r#"{"ev":"closed"}"#);
+    }
+
+    /// (1.12) PROTOCOL.md's `EVENT clipboard` examples round-trip through `Event::Clipboard` field
+    /// for field, and `"clipboard"` is announced in `DAEMON_FEATURES`.
+    #[test]
+    fn protocol_md_1_12_examples_are_wire_types() {
+        assert_eq!(PROTO, [1, 12]);
+        assert!(DAEMON_FEATURES.contains(&"clipboard"));
+        assert_eq!(MAX_CLIPBOARD_BYTES, 1024 * 1024);
+
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let start = spec.find("```json\n{\"ev\": \"clipboard\"").expect("clipboard example") + 8;
+        let block = &spec[start..start + spec[start..].find("\n```").unwrap()];
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let mut decoded = Vec::new();
+        for l in &lines {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let ev: Event = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&ev).unwrap(), v, "{l}");
+            decoded.push(ev);
+        }
+        assert_eq!(
+            decoded,
+            [
+                Event::Clipboard { selection: "c".into(), text: "hello".into() },
+                Event::Clipboard { selection: "p".into(), text: String::new() },
+            ]
+        );
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

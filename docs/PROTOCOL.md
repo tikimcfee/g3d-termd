@@ -1,4 +1,4 @@
-# The termd wire, version 1.11
+# The termd wire, version 1.12
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -41,8 +41,10 @@ on `exit` and `closed`), per-handle / connection-wide delivery suspension (`susp
 (`subscribe.last_created_at` and `error.ended` on `no_terminal`, backed by a bounded in-memory
 holder close ring). What is marked **(1.11)** is new in 1.11: binary cell-delta streaming
 (`subscribe.mode = "cells"`, `CELLS` frame `0x86`, feature `cells`) and optional exact
-`Modes` fields (`mouse_tracking`, `mouse_format`, `kitty_keyboard`). The daemon speaks all of
-1.11 and announces `proto` `[1, 11]`.
+`Modes` fields (`mouse_tracking`, `mouse_format`, `kitty_keyboard`). What is marked **(1.12)** is
+new in 1.12: write-only clipboard events for `mode: "cells"` subscribers (`EVENT clipboard`,
+feature `clipboard`), plus cross-OS suppression of legacy `Meta`/`Super`+`<char>` text in `key`.
+The daemon speaks all of 1.12 and announces `proto` `[1, 12]`.
 
 ## At a glance
 
@@ -210,10 +212,10 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 11], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 12], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
- "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells"], "max_frame": 16777216}
+ "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard"], "max_frame": 16777216}
 ```
 
 - `proto`: the daemon's `[major, minor]`.
@@ -232,7 +234,7 @@ The daemon replies `WELCOME`:
   `upgrade`, `env` (1.1), `key`, `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4),
   `paste_stream` (1.5), `capture_grid` (1.7), `terminals_follow` (1.8), `take_if_vacant`,
   `release`, `transient_take`, `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta`,
-  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (1.11).
+  `mouse_grab` (1.9), `state_table`, `suspend` (1.10), `cells` (1.11), `clipboard` (1.12).
 - `max_frame`: the largest payload either side may send.
 
 If the majors differ, the daemon sends `ERROR` with code `version` instead and closes.
@@ -945,7 +947,10 @@ A program that asked for no keyboard mode (no Kitty flags, no modifyOtherKeys) g
 with modifyOtherKeys off where Ghostty's legacy encoding would send a protocol it never asked for:
 Enter with Shift, Ctrl or Super is `\r` (with Alt, `ESC \r`); Ctrl+Shift+letter is the letter's
 C0 byte; Ctrl+`[`, Ctrl+I and Ctrl+M are `ESC`, `TAB` and `CR`; Ctrl+Backspace is `^W`, the word
-rubout a browser keeps Ctrl+W from (as VS Code's terminal binds it). Every other key, and every key
+rubout a browser keeps Ctrl+W from (as VS Code's terminal binds it); and (1.12) `Meta`/`Super`
+with printable `text` (without Control or Alt) produces no bytes on every daemon platform (so a
+macOS client forwarding an unbound Command+letter to a remote Linux daemon never types stray
+text). Every other key, and every key
 once the program asks for a mode, is Ghostty's encoding. A keypad digit `code` whose `key` is a
 navigation key (NumLock off) is that keypad navigation key, as Ghostty's own keyboard gives it.
 `"CapsLock"` and `"NumLock"` ride in the Kitty modifiers as Ghostty sends them (Shift+Enter with
@@ -1548,6 +1553,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `title` | `title` | the program set its title (OSC 0 or 2); also sent when you subscribe |
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool), plus (1.11) optional `mouse_tracking` (`"x10"`, `"normal"`, `"button"`, `"any"`), `mouse_format` (`"utf8"`, `"sgr"`, `"urxvt"`, `"sgr_pixels"`), and `kitty_keyboard` (`1..=31`) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (9, 1000, 1002 or 1003); `mouse_tracking`, `mouse_format`, and `kitty_keyboard` are omitted when off / classic X10 / 0 |
 | `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
+| `clipboard` | `selection`, `text` | (1.12, feature `clipboard`) write-only clipboard update from the program (e.g. OSC 52), delivered only to unsuspended `mode: "cells"` subscribers (`raw` subscribers already receive the raw OSC 52 write bytes in `OUTPUT`). `selection` names the target (`"c"` standard clipboard, `"p"` primary, `"s"` selection); `text` is decoded UTF-8 of at most 1 MiB (`1,048,576` bytes), or `""` for an explicit clear (`OSC 52 ; <sel> ; ST`). Clipboard read queries (`OSC 52 ; ... ; ?`) are never answered or emitted; invalid base64, invalid UTF-8, and payloads over 1 MiB are safely ignored. Not sticky state: it reaches who is subscribed then and is not replayed to later subscribers |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
 | `role` | `role`, optional `reason` | your role changed (another client took ownership, or (1.9) `release`/reinstatement, or an upgrade cut ending a transient lease, which carries `"reason": "upgrade"`; `reason` is omitted on other transitions and ignored by 1.8 clients) |
 | `owner` | `owner` (`{"conn", "client", "transient"}` or `null`), `owner_seq`, optional `reason` | (1.9, feature `owner_meta`) ownership changed (including transient take, release, EOF restore/reinstatement, recall, and upgrade cut), always strictly before the `size` event of the same change; also sent when you subscribe and after a lag resync (without incrementing `owner_seq`). `owner_seq` is per terminal instance, starting at 1 per brain, and increments once per observable ownership transition before the reply or event reporting it (unchanged on no-op self re-take and `resize`). Because both `WELCOME.conn` and `owner_seq` restart in a new brain, and a terminal `id` that exits and is recreated with `create` starts again at 1 in the same `WELCOME.generation`, clients compare `(WELCOME.generation, owner_seq)` only within one subscription of one terminal and reset it on `closed` or `exit`, or on a new `subscribe`. Lossy streams (such as `watch`) can drop `owner` events while lagging and then receive the current state on resync, so `owner_seq` may skip values or repeat the latest one; clients treat an equal `owner_seq` as idempotent and never require contiguity. `reason` is `"upgrade"` only when a transient lease ends at an upgrade cut, and omitted otherwise |
@@ -1595,6 +1601,13 @@ subscribe).
 {"ev": "closed", "ver": 5}
 ```
 
+(1.12) `clipboard` event payloads for a `mode: "cells"` handle (write and explicit clear, one per line):
+
+```json
+{"ev": "clipboard", "selection": "c", "text": "hello"}
+{"ev": "clipboard", "selection": "p", "text": ""}
+```
+
 Clients must ignore events they don't know.
 
 The title, alternate screen and mouse modes also travel inside the raw bytes. A raw
@@ -1630,8 +1643,8 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
   `lagged`, initial/unsuspend/resync `state`, `role`, `exit`, `closed`, and `error` do not count
   toward the droppable byte check, so an empty data queue always accepts a single large `REPAINT`
   or `CELLS`, including a repaint with `history_rows`). termd drops its queued `OUTPUT`,
-  `REPAINT`, `CELLS`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`, and
-  `bell` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) initial / unsuspend /
+  `REPAINT`, `CELLS`, `title`, `modes`, `pwd`, `size`, (1.9) `owner`, `writer`, (1.10) routine `state`,
+  `bell`, and (1.12) `clipboard` frames (never `role`, `lagged`, `exit`, `closed`, `error`, or (1.10) initial / unsuspend /
   resync / final `exit`-reason `state`) and queues nothing more for it until it has read everything still on its way. Then it
   **resyncs**, in this order:
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
@@ -1899,6 +1912,16 @@ cluster `"e\u0301"`):
 00b0  17 00 00 00 02 00 00 00                           ........
 ```
 
+(1.12) When the program writes to the clipboard (e.g. `ESC ] 52 ; c ; aGk= BEL`), a `mode: "cells"`
+subscriber receives an `EVENT` `clipboard` on stream 7:
+
+```
+0000  36 00 00 00 84 00 00 00 07 00 00 00 7b 22 65 76   6...........{"ev
+0010  22 3a 22 63 6c 69 70 62 6f 61 72 64 22 2c 22 73   ":"clipboard","s
+0020  65 6c 65 63 74 69 6f 6e 22 3a 22 63 22 2c 22 74   election":"c","t
+0030  65 78 74 22 3a 22 68 69 22 7d                     ext":"hi"}
+```
+
 ## A minimal client
 
 This Python 3 client (standard library only) lists terminals, then watches one and
@@ -1976,6 +1999,14 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.12**: write-only clipboard events (`EVENT clipboard` with `selection` and `text`, feature
+  `clipboard`) for unsuspended `mode: "cells"` subscribers on program clipboard writes (OSC 52,
+  bounded to 1 MiB decoded UTF-8; explicit empty clears emit `text: ""`; clipboard `?` queries
+  remain blocked, and invalid base64, invalid UTF-8, or oversized payloads are safely ignored).
+  Also normalizes legacy `key` encoding across host OSes so `Meta`/`Super` with printable `text`
+  (without `Control` or `Alt`, outside Kitty keyboard mode and `modifyOtherKeys 2`) produces no
+  bytes on Linux as well as macOS. Additive: 1.11 and earlier clients ignore unknown `clipboard`
+  events and keep `mode: "raw"` / `mode: "none"` unchanged.
 - **1.11**: finished screen cells over `CELLS` (`0x86`, feature `cells`, `subscribe.mode = "cells"`),
   carrying semantic styles, dirty rows, optional `HAS_SCROLL` vertical shifts, optional OSC 4/10/11/12
   `ColorOverrides`, grapheme clusters, optional OSC 8 `HyperlinkSection`, `SYNC_ACTIVE` (DECSET 2026),

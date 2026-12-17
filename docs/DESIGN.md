@@ -1882,7 +1882,9 @@ anything termd orders.
 - `TERM=xterm-256color`; why, and when it is reconsidered, is in [TERM and
   friends](#term-and-friends).
 - `set_title_report_enabled(false)` (title reports are a known injection vector).
-  Clipboard writes (OSC 52) are refused: no handler is installed.
+  Clipboard reads (OSC 52 `?` and OSC 5522 reads) are refused: no `on_clipboard_read` handler is
+  installed. Write-only clipboard updates (`on_clipboard_write`, bounded to `MAX_CLIPBOARD_BYTES`)
+  are forwarded to `mode: "cells"` subscribers via `EVENT clipboard` (1.12).
 
 ## Defaults
 

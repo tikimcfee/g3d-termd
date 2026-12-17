@@ -162,3 +162,28 @@ fn key_and_paste_need_a_writing_subscription() {
     let e = a.request::<WrittenReply>(key(s.handle, "", "", &[], "")).unwrap_err();
     assert_eq!(e.code(), Some(code::BAD_REQUEST));
 }
+
+/// (1.12) Legacy mode suppresses `Meta`/`Super`+`<char>` text on every host OS so a macOS client
+/// forwarding an unbound Command+letter to a remote Linux daemon never types stray characters,
+/// while Kitty keyboard mode and modifyOtherKeys 2 still deliver structured sequences.
+#[test]
+fn meta_char_is_suppressed_in_legacy_mode_and_encoded_in_kitty_and_mok() {
+    let d = Daemon::start();
+
+    let (mut c, h, mut seen) = start(&d, "legacy-meta", "");
+    let r: WrittenReply = c.request(key(h, "KeyA", "a", &["Meta"], "a")).unwrap();
+    assert_eq!(r.written, 0, "Meta+a in legacy mode must write 0 bytes");
+    let r: WrittenReply = c.request(key(h, "KeyA", "A", &["Super", "Shift"], "A")).unwrap();
+    assert_eq!(r.written, 0, "Super+Shift+A in legacy mode must write 0 bytes");
+    // Next plain key arrives alone with no stray 'a' or 'A' ahead of it.
+    let from = seen.output.len();
+    expect(&mut c, &mut seen, key(h, "KeyX", "x", &[], "x"), b"x");
+    assert!(!contains(&seen.output[from..], b"[61]"), "stray 'a' leaked into PTY");
+    assert!(!contains(&seen.output[from..], b"[41]"), "stray 'A' leaked into PTY");
+
+    let (mut c, h, mut seen) = start(&d, "kitty-meta", "\\033[>1u");
+    expect(&mut c, &mut seen, key(h, "KeyA", "a", &["Meta"], "a"), b"\x1b[97;9u");
+
+    let (mut c, h, mut seen) = start(&d, "mok-meta", "\\033[>4;2m");
+    expect(&mut c, &mut seen, key(h, "KeyA", "a", &["Meta"], "a"), b"\x1b[27;9;97~");
+}

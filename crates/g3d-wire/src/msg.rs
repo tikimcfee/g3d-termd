@@ -6,15 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 11];
+pub const PROTO: [u32; 2] = [1, 12];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
 /// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
 /// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9),
-/// `state_table` and `suspend` (1.10), and `cells` (1.11).
-pub const DAEMON_FEATURES: [&str; 25] = [
+/// `state_table` and `suspend` (1.10), `cells` (1.11), and `clipboard` (1.12).
+pub const DAEMON_FEATURES: [&str; 26] = [
     "raw",
     "view",
     "capture",
@@ -40,7 +40,12 @@ pub const DAEMON_FEATURES: [&str; 25] = [
     "state_table",
     "suspend",
     "cells",
+    "clipboard",
 ];
+
+/// (1.12, feature `clipboard`) Maximum decoded UTF-8 byte length of a single clipboard write
+/// delivered via [`Event::Clipboard`] (1 MiB). Larger payloads are safely ignored.
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 /// `HELLO`, the first frame a client sends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1598,6 +1603,14 @@ pub enum Event {
     },
     Modes(Modes),
     Bell,
+    /// (1.12, feature `clipboard`) Write-only clipboard update from the program (e.g. OSC 52),
+    /// delivered on `stream` = handle to unsuspended `mode: "cells"` subscribers. `selection`
+    /// names the target (`"c"` standard clipboard, `"p"` primary, `"s"` selection); `text` is
+    /// decoded UTF-8 of at most [`MAX_CLIPBOARD_BYTES`] bytes (`""` for an explicit clear).
+    Clipboard {
+        selection: String,
+        text: String,
+    },
     Pwd {
         pwd: String,
     },

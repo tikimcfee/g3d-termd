@@ -239,8 +239,9 @@ fn cells_subscribe_ordering_deltas_scroll_and_mixed_raw_coexistence() {
     for cli in [&mut c1, &mut c2, &mut raw] {
         cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     }
-    assert_eq!(c1.welcome.proto, [1, 11]);
+    assert_eq!(c1.welcome.proto, PROTO);
     assert!(c1.welcome.features.iter().any(|f| f == "cells"));
+    assert!(c1.welcome.features.iter().any(|f| f == "clipboard"));
 
     let gate = d.dir.join("cells-gate1.fifo");
     assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
@@ -788,4 +789,173 @@ fn cells_oversized_full_drops_without_killing_connection_and_recovers_on_shrink(
         }
     }
     assert!(vs.all_text().contains("XXXX"));
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 0x3f) as usize] as char);
+        out.push(T[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// (1.12, feature `clipboard`) Write-only OSC 52 delivery in `Mode::Cells`:
+/// - `Mode::Cells` unsuspended subscriber receives valid writes (`c`, `p`, explicit clear `""`),
+/// - `?` query is strictly blocked (zero `Event::Clipboard` and zero PTY reply bytes),
+/// - invalid base64, invalid UTF-8, and payloads > `MAX_CLIPBOARD_BYTES` are safely dropped,
+/// - `Mode::Raw` and suspended `Mode::Cells` subscribers receive zero `Event::Clipboard` frames.
+#[test]
+fn osc52_clipboard_cells_write_only_and_bounded() {
+    let d = Daemon::start();
+    let mut cells = Client::connect(&d.socket, "cells-clip").unwrap();
+    let mut susp = Client::connect(&d.socket, "cells-susp").unwrap();
+    let mut raw = Client::connect(&d.socket, "raw-clip").unwrap();
+    for cli in [&mut cells, &mut susp, &mut raw] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    assert_eq!(cells.welcome.proto, PROTO);
+    assert!(cells.welcome.features.iter().any(|f| f == "clipboard"));
+
+    // Prepare the exact OSC 52 byte stream in a file inside the test's private dir so the
+    // test is portable across Linux and macOS without external base64/python tools.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(format!("\x1b]52;c;{}\x07", b64_encode(b"hello clipboard")).as_bytes());
+    payload.extend_from_slice(format!("\x1b]52;p;{}\x1b\\", b64_encode(b"primary text")).as_bytes());
+    payload.extend_from_slice(b"\x1b]52;c;\x07"); // explicit clear -> ""
+    payload.extend_from_slice(b"\x1b]52;c;?\x07"); // query -> strictly blocked
+    payload.extend_from_slice(b"\x1b]52;c;***bad***\x07"); // invalid base64 -> dropped
+    payload.extend_from_slice(b"\x1b]52;c;/w==\x07"); // invalid UTF-8 (0xff) -> dropped
+    let oversized = vec![b'A'; MAX_CLIPBOARD_BYTES + 1];
+    payload.extend_from_slice(format!("\x1b]52;c;{}\x07", b64_encode(&oversized)).as_bytes());
+    payload.extend_from_slice(format!("\x1b]52;c;{}\x07", b64_encode(b"after-drop")).as_bytes());
+    let payload_path = d.dir.join("osc52.bin");
+    std::fs::write(&payload_path, &payload).unwrap();
+
+    let gate = d.dir.join("clip-gate.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; \
+         read -r _ < '{g}'; \
+         cat '{p}'; \
+         printf 'SENT\\r\\n'; \
+         b=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); \
+         printf 'STDIN=[%s]\\r\\n' \"$b\"; \
+         exec sleep 100",
+        g = gate.display(),
+        p = payload_path.display(),
+    );
+    let cr = create(&mut cells, "clip", &["sh", "-c", &script], 40, 8);
+    let h = cr.handle;
+
+    let _: SubscribeReply = cells.request(Op::Subscribe(sub_cells("clip", Role::Own, None, None))).unwrap();
+    let _: SubscribeReply = susp.request(Op::Subscribe(sub_cells("clip", Role::Watch, None, Some(true)))).unwrap();
+    let _: SubscribeReply = raw.request(Op::Subscribe(sub_raw("clip", Role::Watch))).unwrap();
+
+    // Drain initial FULL on `cells` so it is synced before releasing the child.
+    let mut cq = FrameQueue::new();
+    let mut cs = MiniScreen::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < until, "cells never received initial FULL");
+        let f = cq.next_for(&mut cells, h);
+        if f.ty == ty::CELLS {
+            let cf = decode_cells(&f.payload).unwrap();
+            cs.apply(&cf);
+            break;
+        }
+    }
+
+    // Release child to emit the entire OSC 52 sequence stream.
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+
+    let mut clip_events: Vec<(String, String)> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(15);
+    while !cs.all_text().contains("SENT") {
+        assert!(Instant::now() < until, "cells never saw SENT; text={:?}", cs.all_text());
+        let f = cq.next_for(&mut cells, h);
+        match f.ty {
+            ty::CELLS => cs.apply(&decode_cells(&f.payload).unwrap()),
+            ty::EVENT => {
+                if let Ok(Event::Clipboard { selection, text }) = serde_json::from_slice::<Event>(&f.payload) {
+                    clip_events.push((selection, text));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Send a single sentinel byte 'Z' (0x5a). If the OSC 52 `?` query had produced any PTY reply,
+    // the child's `dd bs=1 count=1` would read 0x1b instead of 0x5a.
+    cells.input(h, b"Z").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !cs.all_text().contains("STDIN=[") {
+        assert!(Instant::now() < until, "cells never saw STDIN marker; text={:?}", cs.all_text());
+        let f = cq.next_for(&mut cells, h);
+        match f.ty {
+            ty::CELLS => cs.apply(&decode_cells(&f.payload).unwrap()),
+            ty::EVENT => {
+                if let Ok(Event::Clipboard { selection, text }) = serde_json::from_slice::<Event>(&f.payload) {
+                    clip_events.push((selection, text));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        cs.all_text().contains("STDIN=[5a]"),
+        "OSC 52 `?` query must not inject any PTY reply; got {:?}",
+        cs.all_text()
+    );
+    assert_eq!(
+        clip_events,
+        vec![
+            ("c".into(), "hello clipboard".into()),
+            ("p".into(), "primary text".into()),
+            ("c".into(), String::new()),
+            ("c".into(), "after-drop".into()),
+        ]
+    );
+
+    // Verify `raw` subscriber received STDIN=[5a] in OUTPUT and ZERO Event::Clipboard frames.
+    let mut rq = FrameQueue::new();
+    let mut raw_bytes = Vec::new();
+    let mut raw_clip_count = 0usize;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !raw_bytes.windows(b"STDIN=[5a]".len()).any(|w| w == b"STDIN=[5a]") {
+        assert!(Instant::now() < until, "raw never saw STDIN=[5a]");
+        let f = rq.next_for(&mut raw, h);
+        match f.ty {
+            ty::OUTPUT => raw_bytes.extend_from_slice(&f.payload[8..]),
+            ty::EVENT => {
+                if matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Clipboard { .. })) {
+                    raw_clip_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(raw_clip_count, 0, "Mode::Raw subscriber must not receive Event::Clipboard");
+
+    // Verify suspended `Mode::Cells` subscriber received ZERO Event::Clipboard frames (ping acts
+    // as an ordered barrier on its socket).
+    let _: Empty = susp.request(Op::Ping).unwrap();
+    for f in susp.take_backlog() {
+        if f.ty == ty::EVENT {
+            assert!(
+                !matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Clipboard { .. })),
+                "suspended Mode::Cells subscriber must not receive Event::Clipboard"
+            );
+        }
+    }
 }

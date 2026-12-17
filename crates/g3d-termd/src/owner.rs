@@ -15,6 +15,7 @@ use g3d_wire::frame::{self, REPAINT_FLAG_VIEW, RepaintHead, ty};
 use g3d_wire::msg::*;
 use libghostty_vt::Terminal;
 use libghostty_vt::color::Rgb;
+use libghostty_vt::effect::{ClipboardLocation, ClipboardWrite, ClipboardWriteError};
 use libghostty_vt::grid_ref::TrackedGridRef;
 use libghostty_vt::mode::Mode as VtMode;
 use libghostty_vt::point::{Coordinate, Point, Space};
@@ -55,6 +56,10 @@ const COMPRESS_IDLE: Duration = Duration::from_secs(30);
 /// Maximum number of `sync` requests one connection may have queued behind an open streaming paste
 /// on a single terminal (bounds memory when a client pipelines `sync`s while another writer pastes).
 const MAX_PENDING_SYNCS_PER_CONN: usize = 64;
+/// Maximum clipboard write events buffered during a single `vt_write` chunk (bounds burst floods).
+const MAX_CLIPBOARD_EVENTS_PER_READ: usize = 16;
+/// Maximum total UTF-8 bytes buffered across `Fx::clipboard` during a single `vt_write` chunk.
+const MAX_CLIPBOARD_QUEUE_BYTES: usize = 2 * MAX_CLIPBOARD_BYTES;
 /// An `INPUT` of exactly these bytes panics the owner thread, in a build with the `test-hooks`
 /// feature (only the tests turn it on) run with `G3D_TERMD_TEST_HOOKS=1`. It exists for the
 /// panic-boundary test.
@@ -811,8 +816,77 @@ struct Fx {
     bells: Cell<u32>,
     pwd: Cell<bool>,
     reset: Cell<bool>,
+    /// True only while at least one unsuspended `Mode::Cells` subscriber is attached.
+    emit_clipboard: Cell<bool>,
+    /// (1.12, feature `clipboard`) Bounded `(selection, text)` clipboard writes captured during
+    /// `vt_write` and emitted as `Event::Clipboard` to unsuspended `Mode::Cells` subscribers.
+    clipboard: RefCell<VecDeque<(String, String)>>,
+    /// Total UTF-8 bytes currently held in `clipboard`.
+    clipboard_bytes: Cell<usize>,
     /// cols, rows, cell width px, cell height px.
     size: Cell<(u16, u16, u32, u32)>,
+}
+
+/// Legacy / one-shot emulator effects returned by `apply_effects` to emit after `OUTPUT`.
+struct LegacyEffects {
+    title: Option<String>,
+    bell: bool,
+    pwd: Option<String>,
+    modes: Option<Modes>,
+    clipboard: Vec<(String, String)>,
+}
+
+fn clipboard_location_str(loc: ClipboardLocation) -> &'static str {
+    match loc {
+        ClipboardLocation::Standard => "c",
+        ClipboardLocation::Primary => "p",
+        ClipboardLocation::Selection => "s",
+    }
+}
+
+/// Validates a native `libghostty-vt` clipboard write callback (OSC 52 / OSC 1337 / OSC 5522)
+/// without allocating: empty `contents` is an explicit clear (`""`), otherwise the first
+/// `text/plain` representation must be valid UTF-8 of at most [`MAX_CLIPBOARD_BYTES`] bytes.
+fn extract_clipboard_write<'t>(write: &ClipboardWrite<'t>) -> Result<(&'static str, &'t str), ClipboardWriteError> {
+    let selection = clipboard_location_str(write.location());
+    let mut contents = write.contents();
+    if contents.len() == 0 {
+        return Ok((selection, ""));
+    }
+    let plain = contents.find(|c| {
+        c.mime == b"text/plain"
+            || c.mime.eq_ignore_ascii_case(b"text/plain;charset=utf-8")
+            || c.mime.eq_ignore_ascii_case(b"text/plain; charset=utf-8")
+    });
+    let Some(entry) = plain else {
+        return Err(ClipboardWriteError::Unsupported);
+    };
+    if entry.data.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ClipboardWriteError::InvalidData);
+    }
+    let text = std::str::from_utf8(entry.data).map_err(|_| ClipboardWriteError::InvalidData)?;
+    Ok((selection, text))
+}
+
+fn handle_clipboard_write(fx: &Fx, write: ClipboardWrite<'_>) {
+    let res = extract_clipboard_write(&write);
+    if let Ok((selection, text)) = &res
+        && fx.emit_clipboard.get()
+        && let Ok(mut q) = fx.clipboard.try_borrow_mut()
+    {
+        let mut total = fx.clipboard_bytes.get();
+        while q.len() >= MAX_CLIPBOARD_EVENTS_PER_READ
+            || (!q.is_empty() && total.saturating_add(text.len()) > MAX_CLIPBOARD_QUEUE_BYTES)
+        {
+            if let Some((_, old)) = q.pop_front() {
+                total = total.saturating_sub(old.len());
+            }
+        }
+        total = total.saturating_add(text.len());
+        q.push_back(((*selection).to_owned(), (*text).to_owned()));
+        fx.clipboard_bytes.set(total);
+    }
+    write.reply(res.map(|_| ()), false);
 }
 
 /// A resize `set_size` made, for `announce_size` to tell the subscribers.
@@ -1109,6 +1183,7 @@ fn configure(
         .and_then(|t| t.set_terminfo_name(&meta.term))
         .and_then(|t| t.set_title_report_enabled(false))
         .and_then(|t| t.set_kitty_image_storage_limit(0))
+        .and_then(|t| t.set_clipboard_write_max_bytes(Some(MAX_CLIPBOARD_BYTES)))
         .map_err(|x| e("terminal options", &x))?;
     term.resize(cols, rows, meta.cell_px[0], meta.cell_px[1]).map_err(|x| e("terminal size", &x))?;
     let f = fx.clone();
@@ -1121,6 +1196,8 @@ fn configure(
     term.on_pwd_changed(move |_| f.pwd.set(true)).map_err(|x| e("callback", &x))?;
     let f = fx.clone();
     term.on_reset(move |_| f.reset.set(true)).map_err(|x| e("callback", &x))?;
+    let f = fx.clone();
+    term.on_clipboard_write(move |_, write| handle_clipboard_write(&f, write)).map_err(|x| e("callback", &x))?;
     let f = fx.clone();
     term.on_size(move |_| {
         let (c, r, w, h) = f.size.get();
@@ -1836,6 +1913,8 @@ impl Owner {
     }
 
     fn process(&mut self, chunk: Arc<[u8]>) {
+        let has_cells_clipboard = self.subs.iter().any(|s| s.mode == Mode::Cells && !s.is_suspended());
+        self.fx.emit_clipboard.set(has_cells_clipboard);
         self.term.vt_write(&chunk);
         let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
         let tracking = self.term.is_mouse_tracking().unwrap_or(false);
@@ -1949,10 +2028,10 @@ impl Owner {
         }
     }
 
-    /// Applies emulator effects (`title`, `bell`, `pwd`, `modes`) to `Owner` and `TermRef`,
-    /// bumps `state_ver` and emits `EVENT state` (strictly ahead of `OUTPUT` for 1.10 handles),
-    /// and returns the legacy events (`title`, `bell`, `pwd`, `modes`) to emit after `OUTPUT`.
-    fn apply_effects(&mut self) -> (Option<String>, bool, Option<String>, Option<Modes>) {
+    /// Applies emulator effects (`title`, `bell`, `pwd`, `modes`, `clipboard`) to `Owner` and
+    /// `TermRef`, bumps `state_ver` and emits `EVENT state` (strictly ahead of `OUTPUT` for 1.10
+    /// handles), and returns the legacy / one-shot events to emit after `OUTPUT`.
+    fn apply_effects(&mut self) -> LegacyEffects {
         let mut title_ev = None;
         let mut state_changed = false;
         if self.fx.title.take() {
@@ -1986,6 +2065,11 @@ impl Owner {
             modes_ev = Some(m);
             state_changed = true;
         }
+        let clipboard: Vec<(String, String)> = {
+            let mut q = self.fx.clipboard.borrow_mut();
+            self.fx.clipboard_bytes.set(0);
+            q.drain(..).collect()
+        };
         {
             let mut info = self.tref.info.lock().unwrap();
             info.seq = self.seq;
@@ -1996,17 +2080,14 @@ impl Owner {
             self.state_ver += 1;
             self.emit_state_all(false, None);
         }
-        (title_ev, bell, pwd_ev, modes_ev)
+        LegacyEffects { title: title_ev, bell, pwd: pwd_ev, modes: modes_ev, clipboard }
     }
 
-    fn emit_legacy_effects(
-        &mut self,
-        (title_ev, bell, pwd_ev, modes_ev): (Option<String>, bool, Option<String>, Option<Modes>),
-    ) {
-        if let Some(title) = title_ev {
+    fn emit_legacy_effects(&mut self, fx: LegacyEffects) {
+        if let Some(title) = fx.title {
             self.legacy_event_all(false, &Event::Title { title });
         }
-        if bell {
+        if fx.bell {
             let bytes = frame::encode_json(ty::EVENT, self.tref.handle, &Event::Bell);
             for i in 0..self.subs.len() {
                 if !self.subs[i].is_suspended() {
@@ -2014,10 +2095,21 @@ impl Owner {
                 }
             }
         }
-        if let Some(pwd) = pwd_ev {
+        for (selection, text) in fx.clipboard {
+            let ev = Event::Clipboard { selection, text };
+            let Ok(bytes) = frame::try_encode_json(ty::EVENT, self.tref.handle, &ev, frame::DEFAULT_MAX_FRAME) else {
+                continue;
+            };
+            for i in 0..self.subs.len() {
+                if self.subs[i].mode == Mode::Cells && !self.subs[i].is_suspended() {
+                    self.send(i, false, bytes.clone(), None, None);
+                }
+            }
+        }
+        if let Some(pwd) = fx.pwd {
             self.legacy_event_all(false, &Event::Pwd { pwd });
         }
-        if let Some(m) = modes_ev {
+        if let Some(m) = fx.modes {
             self.legacy_event_all(false, &Event::Modes(m));
         }
     }
@@ -4820,5 +4912,105 @@ mod tests {
         assert!(super::Owner::cells_payload_fits(max_body));
         assert!(!super::Owner::cells_payload_fits(max_body + 1));
         assert!(!super::Owner::cells_payload_fits(usize::MAX));
+    }
+
+    /// Standard RFC 4648 base64 encoder for unit tests (zero external deps).
+    fn b64(input: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(T[((n >> 18) & 0x3f) as usize] as char);
+            out.push(T[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 { T[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { T[(n & 0x3f) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    #[test]
+    fn osc52_clipboard_callback_decodes_clears_blocks_queries_and_enforces_limits() {
+        use super::*;
+
+        let fx = Rc::new(Fx::default());
+        let meta = Meta {
+            argv: vec!["/bin/sh".into()],
+            login: false,
+            cwd: "/".into(),
+            env: Vec::new(),
+            scrollback: 1024,
+            colors: Colors::default(),
+            cell_px: [8, 16],
+            term: "xterm-256color".into(),
+            created_at: 1,
+        };
+        let mut term = Terminal::new(80, 24).unwrap();
+        configure(&mut term, &fx, &meta, 80, 24, true).unwrap();
+
+        let drain = |fx: &Fx| -> Vec<(String, String)> {
+            fx.clipboard_bytes.set(0);
+            fx.clipboard.borrow_mut().drain(..).collect()
+        };
+
+        // No Cells subscribers listening -> valid write produces zero queued allocations.
+        fx.emit_clipboard.set(false);
+        term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
+        assert!(drain(&fx).is_empty());
+
+        // Enable Cells delivery: standard, primary, selection, default empty target, and clear.
+        fx.emit_clipboard.set(true);
+        term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
+        term.vt_write(b"\x1b]52;p;cHJpbWFyeQ==\x1b\\");
+        term.vt_write(b"\x1b]52;s;c2Vs\x07");
+        term.vt_write(b"\x1b]52;;ZGVmYXVsdA==\x07");
+        term.vt_write(b"\x1b]52;c;\x07");
+        assert_eq!(
+            drain(&fx),
+            vec![
+                ("c".into(), "hello".into()),
+                ("p".into(), "primary".into()),
+                ("s".into(), "sel".into()),
+                ("c".into(), "default".into()),
+                ("c".into(), String::new()),
+            ]
+        );
+
+        // OSC 52 `?` queries produce neither a PTY reply nor a clipboard event.
+        term.vt_write(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b]52;;?\x07");
+        assert!(drain(&fx).is_empty());
+        assert!(fx.replies.borrow().is_empty(), "OSC 52 query must never elicit a PTY reply");
+
+        // Invalid base64 and invalid UTF-8 (`0xff` -> `/w==`) are safely ignored.
+        term.vt_write(b"\x1b]52;c;***not-base64***\x07\x1b]52;c;/w==\x07");
+        assert!(drain(&fx).is_empty());
+
+        // Exact `MAX_CLIPBOARD_BYTES` (1 MiB) passes; 1 MiB + 1 byte is safely dropped.
+        let exact = vec![b'x'; MAX_CLIPBOARD_BYTES];
+        let seq_ok = format!("\x1b]52;c;{}\x07", b64(&exact));
+        term.vt_write(seq_ok.as_bytes());
+        let got = drain(&fx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "c");
+        assert_eq!(got[0].1.len(), MAX_CLIPBOARD_BYTES);
+
+        let over = vec![b'y'; MAX_CLIPBOARD_BYTES + 1];
+        let seq_over = format!("\x1b]52;c;{}\x07", b64(&over));
+        term.vt_write(seq_over.as_bytes());
+        assert!(drain(&fx).is_empty(), "payload > MAX_CLIPBOARD_BYTES must be dropped");
+
+        // Burst cap: > MAX_CLIPBOARD_EVENTS_PER_READ writes in one chunk stay bounded.
+        let mut burst = Vec::new();
+        for i in 0..(MAX_CLIPBOARD_EVENTS_PER_READ + 8) {
+            let payload = b64(format!("msg-{i}").as_bytes());
+            burst.extend_from_slice(format!("\x1b]52;c;{payload}\x07").as_bytes());
+        }
+        term.vt_write(&burst);
+        let kept = drain(&fx);
+        assert_eq!(kept.len(), MAX_CLIPBOARD_EVENTS_PER_READ);
+        assert_eq!(kept.first().unwrap().1, "msg-8");
+        assert_eq!(kept.last().unwrap().1, format!("msg-{}", MAX_CLIPBOARD_EVENTS_PER_READ + 7));
     }
 }

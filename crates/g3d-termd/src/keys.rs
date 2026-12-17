@@ -11,6 +11,7 @@ use g3d_wire::code;
 use g3d_wire::msg::{Key as WireKey, KeyAction, OptionAsAlt as WireOptionAsAlt};
 use libghostty_vt::Terminal;
 use libghostty_vt::key::{Action, Encoder, Event, Key, KittyKeyFlags, Mods, OptionAsAlt};
+use libghostty_vt::mode::Mode as VtMode;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -314,7 +315,8 @@ impl Keyboard {
     pub fn encode(&mut self, term: &Terminal<'_, '_>, s: &Spec) -> Result<Vec<u8>, String> {
         self.enc.set_options_from_terminal(term).set_macos_option_as_alt(OptionAsAlt::True);
         let (kitty, modify_other_keys) = self.modes(term)?;
-        if let Some(bytes) = legacy_chord(s)
+        let alt_esc_prefix = term.mode(VtMode::ALT_ESC_PREFIX).unwrap_or(true);
+        if let Some(bytes) = legacy_chord(s, alt_esc_prefix)
             && kitty == KittyKeyFlags::DISABLED
             && !modify_other_keys
         {
@@ -438,10 +440,12 @@ fn is_keypad(k: Key) -> bool {
 ///   on purpose, key_encode.zig `ctrlSeq`); with Alt, ESC first.
 /// - Ctrl+Backspace is `^W`, readline's and zsh's word rubout: VS Code's terminal binds it so
 ///   (`deleteWordLeft`), since a browser keeps Ctrl+W for itself (Ghostty: `^H`, one character).
-/// - Super/Meta+<char> (without Control or Alt) produces nothing on every host OS (Ghostty
+/// - Super/Meta+<char> (without Control, whenever Alt would not ESC-prefix it: no Alt,
+///   `option_as_alt` false, or DEC mode 1036 off) produces nothing on every host OS (Ghostty
 ///   suppresses Super+<char> text only when compiled for macOS, so a remote Linux termd would
-///   otherwise type stray letters for an unbound Cmd+<char> from a macOS client).
-fn legacy_chord(s: &Spec) -> Option<Vec<u8>> {
+///   otherwise type stray letters for an unbound Cmd+<char> or Cmd+Option+<char> from a macOS
+///   client).
+fn legacy_chord(s: &Spec, alt_esc_prefix: bool) -> Option<Vec<u8>> {
     if !matches!(s.action, Action::Press | Action::Repeat) {
         return None;
     }
@@ -455,7 +459,7 @@ fn legacy_chord(s: &Spec) -> Option<Vec<u8>> {
     match s.key {
         Key::Enter | Key::NumpadEnter if (shift || ctrl || sup) && s.text.is_none() => Some(with_alt(b'\r')),
         Key::Backspace if ctrl && !shift && !alt && !sup => Some(vec![0x17]),
-        _ if sup && !ctrl && !alt && s.text.is_some() => Some(Vec::new()),
+        _ if sup && !ctrl && s.text.is_some() && (!alt || !s.option_as_alt || !alt_esc_prefix) => Some(Vec::new()),
         _ if ctrl && !sup => match s.unshifted {
             Some(c @ 'a'..='z') if shift => Some(with_alt(c as u8 - b'a' + 1)),
             Some('[') if !shift => Some(with_alt(0x1b)),
@@ -801,9 +805,20 @@ mod tests {
             assert_eq!(enc(b"\x1b[>31u", &cmd_a), b"\x1b[97;9u");
             assert_eq!(enc(b"\x1b[>4;2m", &cmd_a), b"\x1b[27;9;97~");
 
-            // With Control or Alt held, Meta does not suppress the control/Alt encoding.
+            // With Control or Alt-as-Alt (mode 1036 on), Meta does not suppress the control/ESC encoding.
             assert_eq!(enc(b"", &w("KeyB", "b", &[meta, "Alt"], "b")), b"\x1bb");
             assert_eq!(enc(b"", &w("KeyC", "c", &[meta, "Control"], "c")), b"\x1b[99;5u");
+
+            // Cmd+Option+<char> (Option-as-character, Auto or explicit False) and Meta+Alt with
+            // DEC mode 1036 off would fall through to bare text on Linux Ghostty while macOS
+            // Ghostty suppresses them; both must produce nothing on every host OS.
+            assert_eq!(enc(b"", &w("KeyA", "å", &[meta, "Alt"], "å")), b"");
+            assert_eq!(enc(b"", &wo("KeyA", "a", &[meta, "Alt"], "a", WireOptionAsAlt::False)), b"");
+            assert_eq!(enc(b"\x1b[?1036l", &w("KeyB", "b", &[meta, "Alt"], "b")), b"");
+            // With option_as_alt: true and mode 1036 on, Cmd+Option+a still ESC-prefixes.
+            assert_eq!(enc(b"", &wo("KeyA", "å", &[meta, "Alt"], "å", WireOptionAsAlt::True)), b"\x1ba");
+            // Under Kitty keyboard mode, Cmd+Option+a still encodes its structured CSI u sequence.
+            assert_eq!(enc(b"\x1b[>1u", &w("KeyA", "å", &[meta, "Alt"], "å")), b"\x1b[97;11u");
 
             // Non-text keys with Meta keep their legacy encodings.
             assert_eq!(enc(b"", &w("Enter", "Enter", &[meta], "")), b"\r");

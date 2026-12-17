@@ -869,9 +869,12 @@ fn extract_clipboard_write<'t>(write: &ClipboardWrite<'t>) -> Result<(&'static s
 }
 
 fn handle_clipboard_write(fx: &Fx, write: ClipboardWrite<'_>) {
+    if !fx.emit_clipboard.get() {
+        write.reply(Err(ClipboardWriteError::Unsupported), false);
+        return;
+    }
     let res = extract_clipboard_write(&write);
     if let Ok((selection, text)) = &res
-        && fx.emit_clipboard.get()
         && let Ok(mut q) = fx.clipboard.try_borrow_mut()
     {
         let mut total = fx.clipboard_bytes.get();
@@ -1913,7 +1916,8 @@ impl Owner {
     }
 
     fn process(&mut self, chunk: Arc<[u8]>) {
-        let has_cells_clipboard = self.subs.iter().any(|s| s.mode == Mode::Cells && !s.is_suspended());
+        let has_cells_clipboard =
+            self.subs.iter().any(|s| s.mode == Mode::Cells && !s.is_suspended() && s.lag.is_none());
         self.fx.emit_clipboard.set(has_cells_clipboard);
         self.term.vt_write(&chunk);
         let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
@@ -2096,12 +2100,15 @@ impl Owner {
             }
         }
         for (selection, text) in fx.clipboard {
+            if !self.subs.iter().any(|s| s.mode == Mode::Cells && !s.is_suspended() && s.lag.is_none()) {
+                break;
+            }
             let ev = Event::Clipboard { selection, text };
             let Ok(bytes) = frame::try_encode_json(ty::EVENT, self.tref.handle, &ev, frame::DEFAULT_MAX_FRAME) else {
                 continue;
             };
             for i in 0..self.subs.len() {
-                if self.subs[i].mode == Mode::Cells && !self.subs[i].is_suspended() {
+                if self.subs[i].mode == Mode::Cells && !self.subs[i].is_suspended() && self.subs[i].lag.is_none() {
                     self.send(i, false, bytes.clone(), None, None);
                 }
             }
@@ -4955,10 +4962,18 @@ mod tests {
             fx.clipboard.borrow_mut().drain(..).collect()
         };
 
-        // No Cells subscribers listening -> valid write produces zero queued allocations.
+        // No Cells subscribers listening -> valid write produces zero queued allocations, and
+        // Kitty OSC 5522 writes receive ENOSYS (rather than a false DONE).
         fx.emit_clipboard.set(false);
         term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
         assert!(drain(&fx).is_empty());
+        assert!(fx.replies.borrow().is_empty());
+        term.vt_write(
+            b"\x1b]5522;type=write:id=t1;\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata;\x1b\\",
+        );
+        assert!(drain(&fx).is_empty());
+        let headless_reply = String::from_utf8_lossy(&std::mem::take(&mut *fx.replies.borrow_mut())).into_owned();
+        assert!(headless_reply.contains("ENOSYS"), "headless OSC 5522 write must reply ENOSYS, got {headless_reply:?}");
 
         // Enable Cells delivery: standard, primary, selection, default empty target, and clear.
         fx.emit_clipboard.set(true);

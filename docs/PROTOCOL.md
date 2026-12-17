@@ -948,9 +948,10 @@ with modifyOtherKeys off where Ghostty's legacy encoding would send a protocol i
 Enter with Shift, Ctrl or Super is `\r` (with Alt, `ESC \r`); Ctrl+Shift+letter is the letter's
 C0 byte; Ctrl+`[`, Ctrl+I and Ctrl+M are `ESC`, `TAB` and `CR`; Ctrl+Backspace is `^W`, the word
 rubout a browser keeps Ctrl+W from (as VS Code's terminal binds it); and (1.12) `Meta`/`Super`
-with printable `text` (without Control or Alt) produces no bytes on every daemon platform (so a
-macOS client forwarding an unbound Command+letter to a remote Linux daemon never types stray
-text). Every other key, and every key
+with printable `text` (without Control, whenever Alt would not ESC-prefix it: no Alt,
+`option_as_alt` false, or DEC mode 1036 off) produces no bytes on every daemon platform (so a
+macOS client forwarding an unbound Command+letter or Command+Option+letter to a remote Linux
+daemon never types stray text). Every other key, and every key
 once the program asks for a mode, is Ghostty's encoding. A keypad digit `code` whose `key` is a
 navigation key (NumLock off) is that keypad navigation key, as Ghostty's own keyboard gives it.
 `"CapsLock"` and `"NumLock"` ride in the Kitty modifiers as Ghostty sends them (Shift+Enter with
@@ -1548,7 +1549,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 
 | `ev` | fields | when |
 |---|---|---|
-| `state` | `ver`, `generation`, `created_at`, `cols`, `rows`, `modes`, `title`, `pwd`, `owner` (`OwnerInfo` or `null`), `last_writer` (`WriterInfo` or `null`), `you` (`{"conn", "role", "transient", "lease"?, "viewport"?, "suspended"}`), optional `reason` | (1.10, feature `state_table`) atomic per-terminal state snapshot for handles that subscribed with `state_events: true`, replacing `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on that handle (`bell`, `lagged`, `exit`, `closed`, and `error` still flow). `ver` starts at 1 per terminal per brain (resets on brain restart/upgrade) and increments strictly monotonically on every state mutation; pair with `(WELCOME.instance, generation)` and apply iff `(generation, ver) > seen_ver`. Terminal-wide changes (`cols`/`rows`, `owner`, `last_writer`, `modes`, `title`, `pwd`, `exit`) emit to every opted-in subscriber; per-subscriber `you`-only changes (`viewport`, and `suspended` when supported) also increment `ver` but emit only to the affected subscriber, so `ver` is non-dense for any given subscriber. `you.lease` is present only on the active transient lessee's own event. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the new state (including on `subscribe`, `resize`, and lag resync). `reason` is a closed enum when present: `"upgrade"`, `"take"`, `"release"`, `"recall"`, or `"exit"` (unknown future values must be ignored by clients) |
+| `state` | `ver`, `generation`, `created_at`, `cols`, `rows`, `modes`, `title`, `pwd`, `owner` (`OwnerInfo` or `null`), `last_writer` (`WriterInfo` or `null`), `you` (`{"conn", "role", "transient", "lease"?, "viewport"?, "suspended"}`), optional `reason` | (1.10, feature `state_table`) atomic per-terminal state snapshot for handles that subscribed with `state_events: true`, replacing `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` on that handle (`bell`, (1.12) `clipboard` on `mode: "cells"`, `lagged`, `exit`, `closed`, and `error` still flow). `ver` starts at 1 per terminal per brain (resets on brain restart/upgrade) and increments strictly monotonically on every state mutation; pair with `(WELCOME.instance, generation)` and apply iff `(generation, ver) > seen_ver`. Terminal-wide changes (`cols`/`rows`, `owner`, `last_writer`, `modes`, `title`, `pwd`, `exit`) emit to every opted-in subscriber; per-subscriber `you`-only changes (`viewport`, and `suspended` when supported) also increment `ver` but emit only to the affected subscriber, so `ver` is non-dense for any given subscriber. `you.lease` is present only on the active transient lessee's own event. Always queued strictly ahead of any `REPAINT` or `OUTPUT` at the new state (including on `subscribe`, `resize`, and lag resync). `reason` is a closed enum when present: `"upgrade"`, `"take"`, `"release"`, `"recall"`, or `"exit"` (unknown future values must be ignored by clients) |
 | `size` | `cols`, `rows`, `seq` | the owner resized; bytes from `seq` on are at the new size |
 | `title` | `title` | the program set its title (OSC 0 or 2); also sent when you subscribe |
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool), plus (1.11) optional `mouse_tracking` (`"x10"`, `"normal"`, `"button"`, `"any"`), `mouse_format` (`"utf8"`, `"sgr"`, `"urxvt"`, `"sgr_pixels"`), and `kitty_keyboard` (`1..=31`) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (9, 1000, 1002 or 1003); `mouse_tracking`, `mouse_format`, and `kitty_keyboard` are omitted when off / classic X10 / 0 |
@@ -2004,9 +2005,9 @@ writes, and send keystrokes as `INPUT`.
   bounded to 1 MiB decoded UTF-8; explicit empty clears emit `text: ""`; clipboard `?` queries
   remain blocked, and invalid base64, invalid UTF-8, or oversized payloads are safely ignored).
   Also normalizes legacy `key` encoding across host OSes so `Meta`/`Super` with printable `text`
-  (without `Control` or `Alt`, outside Kitty keyboard mode and `modifyOtherKeys 2`) produces no
-  bytes on Linux as well as macOS. Additive: 1.11 and earlier clients ignore unknown `clipboard`
-  events and keep `mode: "raw"` / `mode: "none"` unchanged.
+  (without `Control`, whenever `Alt` would not ESC-prefix it, outside Kitty keyboard mode and
+  `modifyOtherKeys 2`) produces no bytes on Linux as well as macOS. Additive: 1.11 and earlier
+  clients ignore unknown `clipboard` events and keep `mode: "raw"` / `mode: "none"` unchanged.
 - **1.11**: finished screen cells over `CELLS` (`0x86`, feature `cells`, `subscribe.mode = "cells"`),
   carrying semantic styles, dirty rows, optional `HAS_SCROLL` vertical shifts, optional OSC 4/10/11/12
   `ColorOverrides`, grapheme clusters, optional OSC 8 `HyperlinkSection`, `SYNC_ACTIVE` (DECSET 2026),

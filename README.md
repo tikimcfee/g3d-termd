@@ -31,6 +31,16 @@ make check                      # fmt, clippy (with and without test hooks), car
 Installing copies each binary beside the old one and renames it over, so a running daemon keeps
 its inode and `g3d upgrade` hands every terminal to the new build without ending a shell.
 
+**Upgrading across 1.14: clients first.** From protocol 1.14 the daemon sends a `mode: "cells"`
+subscriber a frame only when the subscriber has granted one (`CREDIT`), so it refuses a cells
+subscribe from a client that announces an older protocol (`unsupported`): that client would be
+sent its first screen and nothing after it. A client written for 1.14 can subscribe `raw` to an
+older daemon (glyph3d-rs's `term-session` does, by default), so the order that never leaves a
+viewer without its terminals is: update and restart every
+program that subscribes `cells` to the namespace, on every host that connects to it, then
+install the daemon and run `g3d upgrade`. Clients that subscribe `raw` (`g3d attach`, `watch`)
+are not affected ([PROTOCOL.md](docs/PROTOCOL.md), `CREDIT`).
+
 ## `g3d`: the client
 
 ```

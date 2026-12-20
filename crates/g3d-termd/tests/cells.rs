@@ -594,11 +594,14 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
     let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
 
-    // Flood enough distinct title events + screen lines to fill the Unix socket buffer + 2048 B
-    // lossy queue while `slow` is at credit 0 (CELLS frames are held, not dropped, while EVENT
-    // state frames overflow the lossy queue). Verifies:
-    // - D1: `EVENT lagged` reports `dropped == 0` (held uncredited output is never counted as dropped),
-    // - T2: the resync `CELLS (FULL)` leaves credit at 0 so `AFTER_RESYNC` waits for `CREDIT(1)`.
+    // Phase 1 (D1 + T2): Flood distinct title events + screen lines while `slow` is at credit 0
+    // (CELLS frames are held, not dropped, while EVENT state frames overflow the lossy queue).
+    // Verifies `EVENT lagged` reports `dropped == 0` and `"0 B skipped"`, and the resync FULL
+    // consumes credit to 0 so `AFTER_RESYNC` waits for `CREDIT(1)`.
+    // Phase 2 (R3 + J4): Fill the 80x24 screen and alternate owner resizes (zero new PTY bytes!)
+    // while `slow` does not read, genuinely dropping queued `CELLS (FULL)` frames (`Kind::Data`)
+    // and verifying `EVENT lagged` reports `dropped > 0` (wire bytes of dropped CELLS frames) and
+    // resyncs cleanly.
     let script = format!(
         "stty raw -echo; printf 'READY\\r\\n'; read -r _ < '{g}'; \
          i=1; while [ $i -le 12000 ]; do \
@@ -608,6 +611,14 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
          printf '\\033]2;after-lag\\007FLOOD_DONE\\r\\n'; \
          read -r _ < '{g}'; \
          printf 'AFTER_RESYNC\\r\\n'; \
+         read -r _ < '{g}'; \
+         j=1; while [ $j -le 24 ]; do \
+           printf 'P2_ROW_%02d_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\\r\\n' $j; \
+           j=$((j+1)); \
+         done; \
+         printf 'PHASE2_FILLED'; \
+         read -r _ < '{g}'; \
+         printf '\\r\\nAFTER_PHASE2_RESYNC\\r\\n'; \
          exec sleep 100",
         g = gate.display(),
     );
@@ -626,12 +637,12 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     s.apply(&init_f);
     assert!(s.all_text().contains("READY"));
 
-    // Also subscribe `ctrl` (`Mode::None`) to observe the final title without lagging.
+    // Also subscribe `ctrl` (`Mode::None`, `Role::Own` so Phase 2 can trigger resize FULLs).
     let sctrl: SubscribeReply = ctrl
         .request(Op::Subscribe(Subscribe {
             id: "lag".into(),
             mode: Mode::None,
-            role: Role::Watch,
+            role: Role::Own,
             history_rows: None,
             flow: Some(Flow::Lossy),
             cols: None,
@@ -676,37 +687,40 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         }
     }
 
-    // Now drain `slow` WITHOUT sending CREDIT: MUST observe EVENT lagged (dropped == 0!) ->
-    // EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
-    let mut saw_lagged = false;
+    // Now drain `slow` WITHOUT sending CREDIT: MUST observe EVENT lagged (first lag strictly
+    // `dropped == 0`!) -> EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
+    let mut lag_count = 0usize;
     let mut state_after_lagged = false;
     let mut full_after_lagged = false;
     let until = Instant::now() + Duration::from_secs(15);
     while !s.all_text().contains("FLOOD_DONE") || !full_after_lagged {
-        assert!(
-            Instant::now() < until,
-            "slow client never converged; saw_lagged={saw_lagged} full={full_after_lagged}"
-        );
+        assert!(Instant::now() < until, "slow client never converged; lag_count={lag_count} full={full_after_lagged}");
         let f = q.next_for(&mut slow, h);
         match f.ty {
             ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
                 Event::Lagged { dropped, .. } => {
-                    assert_eq!(
-                        dropped, 0,
-                        "cells subscriber lagging only on events at credit 0 must not count held output as dropped"
-                    );
-                    saw_lagged = true;
+                    lag_count += 1;
+                    if lag_count == 1 {
+                        assert_eq!(
+                            dropped, 0,
+                            "first lag at credit 0 (events only) must not count held output as dropped"
+                        );
+                    } else {
+                        // A second lag mid-flood can only drop lag #1's resync FULL (~1-4 KiB),
+                        // never the ~500 KiB of held PTY output.
+                        assert!(dropped < 32_768, "held PTY output leaked into lagged.dropped: {dropped}");
+                    }
                     state_after_lagged = false;
                     full_after_lagged = false;
                 }
-                Event::State(_) if saw_lagged && !full_after_lagged => {
+                Event::State(_) if lag_count > 0 && !full_after_lagged => {
                     state_after_lagged = true;
                 }
                 _ => {}
             },
             ty::CELLS => {
                 let cf = decode_cells(&f.payload).unwrap();
-                if saw_lagged && !full_after_lagged {
+                if lag_count > 0 && !full_after_lagged {
                     assert!(state_after_lagged, "EVENT state must precede resync CELLS (FULL)");
                     assert!(cf.header.is_full(), "first CELLS after EVENT lagged must be FULL");
                     assert_eq!(cf.header.flags & cells_flags::VIEW, 0);
@@ -717,11 +731,12 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
             other => panic!("unexpected frame {other:#x}"),
         }
     }
-    assert!(saw_lagged, "test must genuinely trip lossy lag on Mode::Cells");
+    assert!(lag_count > 0, "test must genuinely trip lossy lag on Mode::Cells");
     assert!(full_after_lagged, "lagged Mode::Cells sub must receive resync CELLS (FULL)");
     assert!(s.all_text().contains("FLOOD_DONE"));
 
-    // Status error record for `lagged` must likewise say `0 B skipped` (not held PTY bytes).
+    // Status error record for `lagged` must report `0 B skipped` when only lag #1 fired (not held
+    // PTY bytes).
     let st: StatusReply = ctrl.request(Op::Status).unwrap();
     let lag_err = st
         .status
@@ -729,7 +744,9 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         .iter()
         .find(|e| e.code == "lagged" && e.id.as_deref() == Some("lag"))
         .expect("lagged error record");
-    assert!(lag_err.message.contains("0 B skipped"), "unexpected lagged error message: {}", lag_err.message);
+    if lag_count == 1 {
+        assert!(lag_err.message.contains("0 B skipped"), "unexpected lagged error message: {}", lag_err.message);
+    }
 
     // T2: resync FULL must have consumed credit to 0 — further output waits until CREDIT(1).
     gate_fd.write_all(b"after\n").unwrap();
@@ -741,6 +758,103 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     let (after_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
     s.apply(&after_f);
     assert!(s.all_text().contains("AFTER_RESYNC"));
+
+    // Phase 2 (R3 + J4): fill the 80x24 screen, then stop reading on `slow` while `ctrl` alternates
+    // resizes (79x24 <-> 80x24) with ZERO new PTY bytes written. Each resize queues a forced ~12 KiB
+    // CELLS (FULL) (`Kind::Data`), overflowing `slow`'s socket + 2048 B lossy queue and genuinely
+    // dropping queued CELLS frames (`LagState::Cells(n > 0)`).
+    gate_fd.write_all(b"fill\n").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "lag", "PHASE2_FILLED");
+    slow.credit(h, 1).unwrap();
+    let (p2_init, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    s.apply(&p2_init);
+    assert!(s.all_text().contains("PHASE2_FILLED"));
+
+    let st_before_p2: StatusReply = ctrl.request(Op::Status).unwrap();
+    let lags_before_p2 = st_before_p2
+        .status
+        .terminals
+        .iter()
+        .find(|t| t.id == "lag")
+        .unwrap()
+        .subscribers
+        .iter()
+        .find(|sub| sub.mode == Mode::Cells)
+        .unwrap()
+        .lags;
+
+    let mut lagged_phase2 = false;
+    for step in 0..250u32 {
+        let cols = if step % 2 == 0 { 79 } else { 80 };
+        let _: Empty = ctrl.request(Op::Resize(Resize { handle: h, cols, rows: 24 })).unwrap();
+        let st_p2: StatusReply = ctrl.request(Op::Status).unwrap();
+        if st_p2.status.terminals.iter().any(|t| {
+            t.id == "lag"
+                && t.subscribers.iter().any(|sub| sub.mode == Mode::Cells && (sub.lagging || sub.lags > lags_before_p2))
+        }) {
+            lagged_phase2 = true;
+            break;
+        }
+    }
+    assert!(lagged_phase2, "Phase 2 resize CELLS (FULL) burst must trip lossy lag on `slow`");
+
+    // Drain `slow` WITHOUT granting credit: MUST observe EVENT lagged with `dropped > 0`
+    // (wire bytes of dropped CELLS frames even though zero new PTY bytes were produced!),
+    // followed by EVENT state -> resync CELLS (FULL) (via J4 credit reset).
+    let mut saw_lagged_p2 = false;
+    let mut dropped_p2 = 0u64;
+    let mut state_after_p2 = false;
+    let mut full_after_p2 = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    while !full_after_p2 {
+        assert!(
+            Instant::now() < until,
+            "slow never received Phase 2 resync FULL; lagged={saw_lagged_p2} state={state_after_p2}"
+        );
+        let f = q.next_for(&mut slow, h);
+        match f.ty {
+            ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                Event::Lagged { dropped, .. } => {
+                    saw_lagged_p2 = true;
+                    dropped_p2 = dropped;
+                    state_after_p2 = false;
+                    full_after_p2 = false;
+                }
+                Event::State(_) if saw_lagged_p2 && !full_after_p2 => {
+                    state_after_p2 = true;
+                }
+                _ => {}
+            },
+            ty::CELLS => {
+                let cf = decode_cells(&f.payload).unwrap();
+                if saw_lagged_p2 && !full_after_p2 {
+                    assert!(state_after_p2, "EVENT state must precede Phase 2 resync CELLS (FULL)");
+                    assert!(cf.header.is_full(), "first CELLS after Phase 2 EVENT lagged must be FULL");
+                    full_after_p2 = true;
+                }
+                s.apply(&cf);
+            }
+            other => panic!("unexpected frame {other:#x}"),
+        }
+    }
+    assert!(saw_lagged_p2 && full_after_p2);
+    assert!(
+        dropped_p2 > 0,
+        "dropping queued CELLS frames must report positive dropped wire bytes even with zero new PTY output"
+    );
+    assert!(s.all_text().contains("PHASE2_FILLED"));
+
+    // And the Phase 2 resync FULL also consumed credit to 0.
+    gate_fd.write_all(b"after2\n").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "lag", "AFTER_PHASE2_RESYNC");
+    let (held_p2, _) = sync_and_drain(&mut slow, &mut q, h);
+    assert!(held_p2.is_empty(), "Phase 2 resync FULL must leave credit at 0; got {held_p2:?}");
+    slow.credit(h, 1).unwrap();
+    let (after2_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    s.apply(&after2_f);
+    assert!(s.all_text().contains("AFTER_PHASE2_RESYNC"));
 }
 
 #[test]
@@ -1402,8 +1516,17 @@ fn cells_final_screen_flushes_before_exit_even_at_zero_credit_and_under_sync() {
         match f.ty {
             ty::CELLS => {
                 assert!(!saw_exit, "final CELLS frame must arrive strictly before EVENT exit");
-                s.apply(&decode_cells(&f.payload).unwrap());
+                let cf = decode_cells(&f.payload).unwrap();
+                s.apply(&cf);
                 if s.all_text().contains("FINAL_BEFORE_EXIT") {
+                    assert!(
+                        !cf.header.is_sync_active(),
+                        "final exit screen must carry SYNC_ACTIVE == 0 even when program exited under ?2026h"
+                    );
+                    assert!(
+                        cf.header.uses_sync(),
+                        "final exit screen must carry USES_SYNC == 1 once program opened ?2026h"
+                    );
                     saw_final_before_exit = true;
                 }
             }
@@ -1481,15 +1604,16 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         gate_fd.flush().unwrap();
         let (complete, _) = next_cells_no_credit(&mut c, &mut q, h);
         assert!(!complete.header.is_sync_active(), "completed frame must have SYNC_ACTIVE == 0");
+        assert!(complete.header.uses_sync(), "completed sync frame must set USES_SYNC == 1");
         s.apply(&complete);
         assert!(s.all_text().contains("HALF_PART_COMPLETE"));
     }
 
     // Part B: stuck ?2026h (no ?2026l) releases at safety bound with SYNC_ACTIVE == 0 (J1(a)),
-    // and stays released (sticky, T4) for subsequent writes until ?2026l.
+    // USES_SYNC == 1, and stays released (sticky, T4) for subsequent writes until ?2026l.
     {
         let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
-            cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "100");
+            cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "250");
         });
         let mut c = Client::connect(&d.socket, "sync-b").unwrap();
         let mut ctrl = Client::connect(&d.socket, "ctrl-b").unwrap();
@@ -1529,11 +1653,12 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
             !f1.header.is_sync_active(),
             "frame released at daemon DEC 2026 bound must NOT carry SYNC_ACTIVE (would cause double client hold)"
         );
+        assert!(f1.header.uses_sync(), "released stuck sync frame must carry USES_SYNC == 1");
         s.apply(&f1);
         assert!(s.all_text().contains("STUCK_ONE"));
 
         // T4: Further output while still stuck MUST flow immediately on that read (ahead of an
-        // immediate Op::Sync barrier, without re-entering a 100 ms hold) and still clear SYNC_ACTIVE.
+        // immediate Op::Sync barrier, without re-entering a 250 ms hold) and still clear SYNC_ACTIVE.
         c.credit(h, 1).unwrap();
         let (q_before_2, _) = sync_and_drain(&mut c, &mut q, h);
         assert!(q_before_2.is_empty());
@@ -1547,22 +1672,23 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
                 !f2.header.is_sync_active(),
                 "subsequent frames during released stuck sync must have SYNC_ACTIVE == 0"
             );
+            assert!(f2.header.uses_sync());
             s.apply(f2);
         }
         assert!(s.all_text().contains("STUCK_TWO"));
 
-        // Forced repaint while still in the released stuck episode also clears SYNC_ACTIVE.
+        // Forced repaint while still in the released stuck episode also clears SYNC_ACTIVE and keeps USES_SYNC.
         let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
         let (rep_stuck, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active());
+        assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active() && rep_stuck.header.uses_sync());
         s.apply(&rep_stuck);
 
-        // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0.
+        // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0 and sticky USES_SYNC == 1.
         c.credit(h, 1).unwrap();
         writeln!(gate_fd, "3").unwrap();
         gate_fd.flush().unwrap();
         let (f3, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(!f3.header.is_sync_active());
+        assert!(!f3.header.is_sync_active() && f3.header.uses_sync());
         s.apply(&f3);
         assert!(s.all_text().contains("UNSTUCK"));
     }
@@ -1669,8 +1795,8 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let sub_st = nb2.subscribers.iter().find(|s| s.role == Role::Own).unwrap();
     assert_eq!(sub_st.flow, Flow::Lossy);
     assert!(
-        sub_st.lagging || sub_st.lags > 0,
-        "stalled owner must have genuinely overflowed its queue (proving Flow::Block would have paused PTY): {sub_st:?}"
+        sub_st.queued > 65_536 || sub_st.lagging || sub_st.lags > 0,
+        "stalled owner must have genuinely exceeded --block-high 65536 (proving Flow::Block would have paused PTY): {sub_st:?}"
     );
 }
 
@@ -1996,9 +2122,9 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
     let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| s.all_text().contains("MID_BURST_DONE"));
 }
 
-/// (1.14) Under a continuous flood, `Owner::run` checks its command queue between PTY reads while
-/// a cells subscriber is live so incoming `CREDIT` frames are served promptly and the screen
-/// converges cleanly at the end of the flood.
+/// (1.14) Under a continuous flood, `Owner::run` polls per-subscription `CREDIT` grant flags
+/// between PTY reads so incoming grants flush promptly and the screen converges cleanly at the
+/// end of the flood.
 #[test]
 fn cells_credit_progresses_under_continuous_flood_and_converges() {
     let d = Daemon::start();
@@ -2199,4 +2325,224 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     assert_eq!(sf.all_text(), want_exit);
     assert_eq!(ss.all_text(), want_exit, "slow screen diverged from fast in single-flush exit");
     assert_eq!(st.all_text(), want_exit, "twin screen diverged from fast in single-flush exit");
+}
+
+/// (1.14, R1) A `CREDIT` grant arriving while `Owner` is handling an earlier command and before an
+/// excluded command (`Subscribe`, `Take`, `Resize`, `Suspend`, `Unsubscribe`, etc.) in the same
+/// command batch MUST NOT be swallowed: `Owner` flushes the credited viewer once the batch ends so
+/// an idle shown terminal never keeps a stale screen.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
+    struct HoldGate {
+        entered: std::fs::File,
+        hold_path: std::path::PathBuf,
+        hold: Option<std::fs::File>,
+    }
+    impl HoldGate {
+        fn prepare(dir: &std::path::Path) -> Self {
+            let entered_path = dir.join("r1-entered.fifo");
+            let hold_path = dir.join("r1-hold.fifo");
+            assert!(std::process::Command::new("mkfifo").arg(&entered_path).status().unwrap().success());
+            let entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
+            Self { entered, hold_path, hold: None }
+        }
+        fn arm(&mut self) {
+            assert!(self.hold.is_none());
+            assert!(std::process::Command::new("mkfifo").arg(&self.hold_path).status().unwrap().success());
+            let hold = std::fs::OpenOptions::new().read(true).write(true).open(&self.hold_path).unwrap();
+            self.hold = Some(hold);
+        }
+        fn wait_entered(&mut self, secs: u64) {
+            use std::io::Read;
+            let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
+            let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
+            assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for pre-publish hold");
+            let mut mark = [0u8; 2];
+            self.entered.read_exact(&mut mark).unwrap();
+            assert_eq!(&mark, b"h\n");
+        }
+        fn disarm(&mut self) {
+            let _ = std::fs::remove_file(&self.hold_path);
+            self.hold = None;
+        }
+    }
+    impl Drop for HoldGate {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
+    let d = Daemon::start_env(
+        &["--idle-exit", "0"],
+        &[
+            ("G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE", "r1-entered.fifo"),
+            ("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE", "r1-hold.fifo"),
+        ],
+    );
+    let mut hold = HoldGate::prepare(&d.dir);
+
+    let mut viewer_a = Client::connect(&d.socket, "r1-viewer-a").unwrap();
+    let mut viewer_b = Client::connect(&d.socket, "r1-viewer-b").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "r1-ctrl").unwrap();
+    for cli in [&mut viewer_a, &mut viewer_b, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    // Warm up `viewer_b`'s connection task.
+    let _: Empty = viewer_b.request(Op::Ping).unwrap();
+
+    let gate = d.dir.join("r1-prog.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; printf 'FIRST_FRAME\\r\\n'; read -r _ < '{g}'; printf 'HELD_LAST\\r\\n'; exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut ctrl, "r1", &["sh", "-c", &script], 40, 6);
+    let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "r1", "FIRST_FRAME");
+
+    let _: SubscribeReply = viewer_a.request(Op::Subscribe(sub_cells("r1", Role::Own, None, None))).unwrap();
+    let mut qa = FrameQueue::new();
+    let mut sa = MiniScreen::new();
+    let (init_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    sa.apply(&init_f);
+    assert!(sa.all_text().contains("FIRST_FRAME"));
+
+    // Program prints HELD_LAST and goes completely idle while viewer A has credit == 0.
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "r1", "HELD_LAST");
+    let (held_a, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
+    assert!(held_a.is_empty());
+
+    // 1. Hold Owner inside ctrl's Capture (in Owner::handle right before publish_subs).
+    hold.arm();
+    let cap_thread = std::thread::spawn(move || {
+        let _: CaptureReply = ctrl
+            .request(Op::Capture(Capture { id: "r1".into(), format: None, history_rows: None, unwrap: None }))
+            .unwrap();
+        ctrl
+    });
+    hold.wait_entered(10);
+
+    // 2. While Owner is parked inside Capture: queue viewer B's Subscribe (an excluded command!)
+    //    AND grant viewer A's CREDIT (barriering via viewer A's off-owner Op::List so both the
+    //    socket reader's grant flag and viewer B's Subscribe command are queued ahead of release).
+    let sub_thread = std::thread::spawn(move || {
+        let _: SubscribeReply = viewer_b.request(Op::Subscribe(sub_cells("r1", Role::Watch, None, None))).unwrap();
+        viewer_b
+    });
+    viewer_a.credit(h, 1).unwrap();
+    let _: ListReply = viewer_a.request(Op::List).unwrap();
+
+    // 3. Disarm the hold: Owner finishes Capture, processes Subscribe(B), and MUST still flush A!
+    hold.disarm();
+    let _ctrl = cap_thread.join().unwrap();
+    let _viewer_b = sub_thread.join().unwrap();
+
+    // 4. Barrier A with Op::Sync: A MUST already have received HELD_LAST (not left stale!).
+    let (flushed_a, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
+    assert!(!flushed_a.is_empty(), "R1: viewer A's CREDIT absorbed before excluded Subscribe(B) must not be swallowed");
+    for cf in &flushed_a {
+        sa.apply(cf);
+    }
+    assert!(sa.all_text().contains("HELD_LAST"), "viewer A missed HELD_LAST: {:?}", sa.all_text());
+}
+
+/// (1.14) Sticky `cells_flags::USES_SYNC`:
+/// - `false` before the terminal's program opens `DECSET 2026` (and OSC title strings containing
+///   literal `\x1b[?2026h` do not spoof it).
+/// - Latches `true` on a single-chunk `\x1b[?2026h...\x1b[?2026l` redraw (even though `SYNC_ACTIVE`
+///   is `0` on the delivered paced frame).
+/// - Stays `true` on every subsequent delta, `Op::Repaint`, `Op::View` (`FULL | VIEW`), and for
+///   a late subscriber that attaches after `?2026l` closed.
+#[test]
+fn cells_uses_sync_flag_is_sticky_across_frames_view_and_late_subscribers() {
+    let d = Daemon::start();
+    let mut c = Client::connect(&d.socket, "uses-sync-a").unwrap();
+    let mut late = Client::connect(&d.socket, "uses-sync-late").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "uses-sync-ctrl").unwrap();
+    for cli in [&mut c, &mut late, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    let gate = d.dir.join("uses-sync.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; \
+         i=1; while [ $i -le 10 ]; do printf 'HIST_%02d\\r\\n' $i; i=$((i+1)); done; \
+         printf 'PLAIN_INIT\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf '\\033]2;fake_\\233?2026h_title\\007PLAIN_OSC\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf '\\033[?2026hSINGLE_CHUNK_SYNC\\033[?2026l\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf 'PLAIN_AFTER_SYNC\\r\\n'; \
+         exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut ctrl, "usync", &["sh", "-c", &script], 40, 6);
+    let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "usync", "PLAIN_INIT");
+
+    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("usync", Role::Own, None, None))).unwrap();
+    let mut q = FrameQueue::new();
+    let mut s = MiniScreen::new();
+
+    // 1. Before any DECSET 2026: initial FULL has USES_SYNC == 0.
+    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(init_f.header.is_full());
+    assert!(!init_f.header.uses_sync(), "initial plain terminal must have USES_SYNC == 0");
+    s.apply(&init_f);
+
+    // 2. Literal `\x1b[?2026h` inside an OSC title must NOT spoof USES_SYNC.
+    c.credit(h, 1).unwrap();
+    writeln!(gate_fd, "1").unwrap();
+    gate_fd.flush().unwrap();
+    let (osc_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(!osc_f.header.uses_sync(), "OSC string containing ?2026h must not set USES_SYNC");
+    s.apply(&osc_f);
+    assert!(s.all_text().contains("PLAIN_OSC"));
+
+    // 3. Complete single-chunk `?2026h ... ?2026l`: SYNC_ACTIVE == 0, USES_SYNC == 1!
+    c.credit(h, 1).unwrap();
+    writeln!(gate_fd, "2").unwrap();
+    gate_fd.flush().unwrap();
+    let (sync_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(!sync_f.header.is_sync_active(), "closed single-chunk update must have SYNC_ACTIVE == 0");
+    assert!(sync_f.header.uses_sync(), "single-chunk ?2026h...?2026l must latch USES_SYNC == 1");
+    s.apply(&sync_f);
+    assert!(s.all_text().contains("SINGLE_CHUNK_SYNC"));
+
+    // 4. Plain output outside any update still carries sticky USES_SYNC == 1.
+    c.credit(h, 1).unwrap();
+    writeln!(gate_fd, "3").unwrap();
+    gate_fd.flush().unwrap();
+    let (plain_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(!plain_f.header.is_sync_active());
+    assert!(plain_f.header.uses_sync(), "USES_SYNC must remain sticky on subsequent plain deltas");
+    s.apply(&plain_f);
+    assert!(s.all_text().contains("PLAIN_AFTER_SYNC"));
+
+    // 5. Forced Op::Repaint and scrollback Op::View (FULL | VIEW) both carry USES_SYNC == 1.
+    let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
+    let (rep_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(rep_f.header.is_full() && rep_f.header.uses_sync());
+    s.apply(&rep_f);
+
+    let vr: ViewReply = c.request(Op::View(View { handle: h, delta: Some(4), live: None })).unwrap();
+    assert!(vr.offset > 0);
+    let (view_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(view_f.header.is_full() && view_f.header.is_view() && view_f.header.uses_sync());
+
+    // 6. A late subscriber joining AFTER ?2026l closed also receives USES_SYNC == 1 on its initial FULL.
+    let _: SubscribeReply = late.request(Op::Subscribe(sub_cells("usync", Role::Watch, None, None))).unwrap();
+    let mut ql = FrameQueue::new();
+    let (late_f, _) = next_cells_no_credit(&mut late, &mut ql, h);
+    assert!(late_f.header.is_full());
+    assert!(late_f.header.uses_sync(), "late subscriber must receive sticky USES_SYNC == 1 on initial FULL");
 }

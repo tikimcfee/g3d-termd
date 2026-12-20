@@ -1138,6 +1138,9 @@ struct Owner {
     /// (1.14) True once the 1 s DEC 2026 safety bound fired while `VtMode::SYNC_OUTPUT` stayed on;
     /// cleared when `VtMode::SYNC_OUTPUT` turns off.
     cells_sync_released: bool,
+    /// (1.14) Sticky per terminal: true once the daemon has seen a `DECSET 2026` update open on
+    /// this terminal; emitted as `cells_flags::USES_SYNC` on every `CELLS` frame from then on.
+    cells_uses_sync: bool,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1522,9 +1525,13 @@ impl Owner {
             cells_error_logged: false,
             cells_sync_since: None,
             cells_sync_released: false,
+            cells_uses_sync: false,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
+        if o.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
+            o.cells_uses_sync = true;
+        }
         {
             let st = &o.tref.stats;
             st.snapshot_bytes.store(snap_sizes.iter().sum(), SeqCst);
@@ -1666,7 +1673,7 @@ impl Owner {
         let mut granted = false;
         for s in &mut self.subs {
             if let Some(flag) = &s.cells_credit_grant
-                && flag.load(std::sync::atomic::Ordering::Relaxed)
+                && flag.load(std::sync::atomic::Ordering::Acquire)
                 && flag.swap(false, SeqCst)
                 && !s.is_suspended()
             {
@@ -1691,6 +1698,7 @@ impl Owner {
             self.cells_sync_released = false;
             return false;
         }
+        self.cells_uses_sync = true;
         if self.cells_sync_released {
             return false;
         }
@@ -1724,40 +1732,41 @@ impl Owner {
         waiting.then(|| max.saturating_sub(since.elapsed()))
     }
 
-    /// True while `DECSET 2026` (`SYNC_OUTPUT`) is active and within its safety bound, holding
-    /// paced `CELLS` sends so a half-drawn frame spends no credit.
-    fn cells_sync_holding(&mut self) -> bool {
-        self.observe_sync_output()
-    }
-
     fn run(&mut self) {
         let mut buf = vec![0u8; READ_CHUNK];
         while !self.done {
-            if self.drain_credit_grants() && !self.cut {
-                self.flush_cells(false);
-            }
+            // Drain grants before commands, pre-flush ahead of ordered non-excluded commands (e.g.
+            // `Sync`), and flush any grant absorbed before an excluded command once the batch ends
+            // so a shown terminal can never be left stale after `Subscribe`/`Take`/`Resize`/etc.
+            let mut credit_pending = self.drain_credit_grants();
             while let Ok(cmd) = self.rx.try_recv() {
-                if self.drain_credit_grants()
-                    && !self.cut
-                    && !matches!(
-                        cmd.op,
-                        TermOp::Resize { .. }
-                            | TermOp::Cut { .. }
-                            | TermOp::Suspend { .. }
-                            | TermOp::SuspendConn { .. }
-                            | TermOp::Unsubscribe
-                            | TermOp::Detach
-                            | TermOp::Take(_)
-                            | TermOp::Release { .. }
-                            | TermOp::Subscribe { .. }
-                    )
-                {
-                    self.flush_cells(false);
+                let excluded = matches!(
+                    cmd.op,
+                    TermOp::Resize { .. }
+                        | TermOp::Cut { .. }
+                        | TermOp::Suspend { .. }
+                        | TermOp::SuspendConn { .. }
+                        | TermOp::Unsubscribe
+                        | TermOp::Detach
+                        | TermOp::Take(_)
+                        | TermOp::Release { .. }
+                        | TermOp::Subscribe { .. }
+                );
+                if !excluded {
+                    credit_pending |= self.drain_credit_grants();
+                    if credit_pending && !self.cut {
+                        self.flush_cells(false);
+                        credit_pending = false;
+                    }
                 }
                 self.handle(cmd);
                 if self.done {
                     return;
                 }
+            }
+            credit_pending |= self.drain_credit_grants();
+            if credit_pending && !self.cut {
+                self.flush_cells(false);
             }
             self.resync_drained();
             if let Some(e) = self.exit
@@ -2138,6 +2147,9 @@ impl Owner {
         self.fx.emit_clipboard.set(has_cells_clipboard);
         self.term.vt_write(&chunk);
         let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
+        if self.mouse_reset.take_sync_opened() {
+            self.cells_uses_sync = true;
+        }
         let tracking = self.term.is_mouse_tracking().unwrap_or(false);
         self.sync_mouse_reset_scanner();
         if !tracking {
@@ -2649,7 +2661,7 @@ impl Owner {
     /// (`SYNC_OUTPUT`) is active (up to `CELLS_SYNC_HOLD_MAX`). When `force` is true (final screen
     /// before terminal exit/close), both credit and the DEC 2026 hold are bypassed.
     fn flush_cells(&mut self, force: bool) {
-        if !force && self.cells_sync_holding() {
+        if !force && self.observe_sync_output() {
             return;
         }
         let mut eligible: Vec<usize> = Vec::new();
@@ -2683,11 +2695,12 @@ impl Owner {
         }
         let seq = self.seq;
         let suppress_sync_active = self.cells_sync_released || force;
+        let uses_sync = self.cells_uses_sync;
         type EncodedList = Vec<(usize, Option<crate::cells::EncodedCells>)>;
         type CacheEntry = (Option<(u64, u64)>, Option<crate::cells::EncodedCells>);
         let encode_res: Result<(EncodedList, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term, suppress_sync_active)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active, uses_sync)?;
             let cur_epoch = synced.epoch();
             let cur_gen = synced.rev();
             let mut cache: Vec<CacheEntry> = Vec::new();
@@ -2788,9 +2801,10 @@ impl Owner {
         let seq = self.seq;
         let _ = self.observe_sync_output();
         let suppress_sync_active = self.cells_sync_released;
+        let uses_sync = self.cells_uses_sync;
         let encode_res: Result<(crate::cells::EncodedCells, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term, suppress_sync_active)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active, uses_sync)?;
             let enc = synced.encode_full(seq)?;
             let cur_baseline = synced.to_baseline();
             Ok((enc, cur_baseline))
@@ -2831,7 +2845,7 @@ impl Owner {
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return;
         }
-        let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top) {
+        let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top, self.cells_uses_sync) {
             Ok(enc) => enc,
             Err(e) => {
                 self.log_cells_error_once(format!("terminal {}: cells view encode: {e}", self.tref.id));

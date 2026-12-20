@@ -1548,13 +1548,16 @@ offset  size  type  field
 30      2     u16   dirty_row_count  number of RowRecord entries (0..=rows)
 ```
 
-`flags` bits (bits 7..31 reserved, must be 0):
+`flags` bits (bits 8..31 reserved, must be 0):
 
 - `0x0000_0001` (`FULL`): full screen replacement (`frame_id` must be 1). Rows omitted from
   `dirty_row_count` are blank default-styled unwrapped rows; if `HAS_COLORS` is absent,
   OSC 4/10/11/12 overrides reset to none; hyperlinks reset to empty if `HAS_HYPERLINKS` is absent.
 - `0x0000_0002` (`VIEW`): scrollback slice (`Op::View`), always paired with `FULL`; cursor hidden.
-- `0x0000_0004` (`SYNC_ACTIVE`): `DECSET 2026` (`Mode::SYNC_OUTPUT`) is active at `seq`.
+- `0x0000_0004` (`SYNC_ACTIVE`): `DECSET 2026` (`Mode::SYNC_OUTPUT`) is active at `seq` and the
+  daemon has not released the frame past its 1 s hold bound (1.14: frames released at the bound,
+  subsequent frames in that released episode, and the terminal's final exit screen carry `0`
+  because the daemon has decided to show them; see [`CREDIT`](#credit-client--daemon-114)).
 - `0x0000_0008` (`HAS_COLORS`): optional `ColorOverrides` section follows.
 - `0x0000_0010` (`HAS_HYPERLINKS`): optional `HyperlinkSection` follows the cluster table.
 - `0x0000_0020` (`HAS_SCROLL`): optional 8-byte `ScrollShift` follows the header (delta frames only, never paired with `FULL`).
@@ -2126,15 +2129,19 @@ writes, and send keystrokes as `INPUT`.
 
 - **1.14**: client-driven frame-credit pacing for `mode: "cells"` (`CREDIT` frame `0x04`, announced
   by `proto: [1, 14]`, no new `features` token): 0/1 credit per `(terminal, cells subscriber)`
-  starting at `1` on subscribe and unsuspend, set to `1` by `CREDIT` (`u16 add >= 1`; bad length or
-  `0` is `ERROR bad_frame`; non-cells/unknown handles ignored), and cleared to `0` by every live
-  `CELLS` frame sent (forced `FULL`s included; `VIEW` replies leave credit unchanged). Single
-  per-terminal per-row generation tracker with independent per-subscriber baselines so fast and slow
-  viewers never clear each other's dirty rows; daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold
-  bounded to 1 s for paced frames; `mode: "cells"` is always latest-wins (`flow: "lossy"`, never
-  pauses the PTY, explicit `flow: "block"` refused `bad_request`); `Owner::run` checks commands
-  between PTY reads while a cells subscriber is live; and `subscribe` with `mode: "cells"` from a
-  client announcing below `[1, 14]` is refused `unsupported` (raw and none modes stay compatible).
+  starting at `1` on subscribe, unsuspend, and ahead of a lag-resync `FULL`, set to `1` by
+  `CREDIT` (`u16 add >= 1`; bad length or `0` is `ERROR bad_frame`; non-cells/unknown handles
+  ignored), and cleared to `0` by every live `CELLS` frame sent (forced `FULL`s included; `VIEW`
+  replies do not wait for credit). Single per-terminal per-row generation tracker with independent
+  per-subscriber baselines so fast and slow viewers never clear each other's dirty rows;
+  daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold bounded to 1 s for paced frames (clearing
+  `SYNC_ACTIVE` to `0` once released or on the final exit screen), plus sticky `USES_SYNC`
+  (`0x0000_0080`) on every `CELLS` frame once the daemon has seen a `DECSET 2026` update open;
+  `mode: "cells"` is always latest-wins (`flow: "lossy"`, never pauses the PTY, explicit
+  `flow: "block"` refused `bad_request`, and `EVENT lagged.dropped` counts dropped `CELLS` wire
+  bytes only); `Owner::run` polls per-subscription `CREDIT` grant flags between PTY reads; and
+  `subscribe` with `mode: "cells"` from a client announcing below `[1, 14]` is refused
+  `unsupported` (raw and none modes stay compatible).
 
 - **1.13**: terminal labels (feature `label`): `set_label` (`id`, `label`; `""` clears) sets the
   display name every client shows beside the fixed `id`, cleaned by termd (controls and bidi/format

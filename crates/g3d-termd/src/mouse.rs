@@ -217,6 +217,7 @@ enum ResetScanState {
         saw_digit: bool,
         params_idx: u8,
         seq_mask: u8,
+        saw_sync: bool,
     },
     CsiIgnore,
     DcsEntry,
@@ -249,6 +250,8 @@ enum ResetScanState {
 pub struct MouseResetScanner {
     st: ResetScanState,
     active: u8,
+    /// (1.14) Set when a `DECSET 2026` (`CSI ? ... 2026 ... h`) sequence completed in a fed chunk.
+    sync_opened: bool,
 }
 
 impl Default for MouseResetScanner {
@@ -259,7 +262,12 @@ impl Default for MouseResetScanner {
 
 impl MouseResetScanner {
     pub fn new() -> Self {
-        Self { st: ResetScanState::Ground, active: 0 }
+        Self { st: ResetScanState::Ground, active: 0, sync_opened: false }
+    }
+
+    /// Returns and clears whether a `DECSET 2026` open sequence was seen since the last call.
+    pub fn take_sync_opened(&mut self) -> bool {
+        std::mem::replace(&mut self.sync_opened, false)
     }
 
     /// Synchronizes the 4-bit active mode mask from `Terminal`'s live mode bits after a read.
@@ -365,70 +373,87 @@ impl MouseResetScanner {
                 }
                 ResetScanState::CsiEntry => match b {
                     b'?' => {
-                        self.st = ResetScanState::CsiPriv { cur: 0, saw_digit: false, params_idx: 0, seq_mask: 0 };
+                        self.st = ResetScanState::CsiPriv {
+                            cur: 0,
+                            saw_digit: false,
+                            params_idx: 0,
+                            seq_mask: 0,
+                            saw_sync: false,
+                        };
                     }
                     0x20..=0x3e => self.st = ResetScanState::CsiIgnore,
                     0x40..=0x7e => self.st = ResetScanState::Ground,
                     _ => {}
                 },
-                ResetScanState::CsiPriv { mut cur, mut saw_digit, mut params_idx, mut seq_mask } => match b {
-                    b'0'..=b'9' => {
-                        if params_idx < MAX_CSI_PARAMS {
-                            cur = cur.saturating_mul(10).saturating_add(u16::from(b - b'0'));
-                            saw_digit = true;
-                        }
-                        self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask };
-                    }
-                    b';' => {
-                        if params_idx < MAX_CSI_PARAMS {
-                            if saw_digit {
-                                seq_mask |= mouse_mode_bit(cur);
+                ResetScanState::CsiPriv { mut cur, mut saw_digit, mut params_idx, mut seq_mask, mut saw_sync } => {
+                    match b {
+                        b'0'..=b'9' => {
+                            if params_idx < MAX_CSI_PARAMS {
+                                cur = cur.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                                saw_digit = true;
                             }
-                            params_idx += 1;
-                            cur = 0;
-                            saw_digit = false;
+                            self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask, saw_sync };
                         }
-                        self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask };
-                    }
-                    b'h' => {
-                        if params_idx < MAX_CSI_PARAMS {
-                            if saw_digit {
-                                seq_mask |= mouse_mode_bit(cur);
+                        b';' => {
+                            if params_idx < MAX_CSI_PARAMS {
+                                if saw_digit {
+                                    seq_mask |= mouse_mode_bit(cur);
+                                    if cur == 2026 {
+                                        saw_sync = true;
+                                    }
+                                }
+                                params_idx += 1;
+                                cur = 0;
+                                saw_digit = false;
                             }
-                            self.active |= seq_mask;
+                            self.st = ResetScanState::CsiPriv { cur, saw_digit, params_idx, seq_mask, saw_sync };
                         }
-                        self.st = ResetScanState::Ground;
-                    }
-                    b'l' => {
-                        if params_idx < MAX_CSI_PARAMS {
-                            if saw_digit {
-                                seq_mask |= mouse_mode_bit(cur);
+                        b'h' => {
+                            if params_idx < MAX_CSI_PARAMS {
+                                if saw_digit {
+                                    seq_mask |= mouse_mode_bit(cur);
+                                    if cur == 2026 {
+                                        saw_sync = true;
+                                    }
+                                }
+                                self.active |= seq_mask;
+                                if saw_sync {
+                                    self.sync_opened = true;
+                                }
                             }
-                            if seq_mask != 0 {
-                                let was_on = self.active != 0;
-                                self.active &= !seq_mask;
-                                if was_on && self.active == 0 {
+                            self.st = ResetScanState::Ground;
+                        }
+                        b'l' => {
+                            if params_idx < MAX_CSI_PARAMS {
+                                if saw_digit {
+                                    seq_mask |= mouse_mode_bit(cur);
+                                }
+                                if seq_mask != 0 {
+                                    let was_on = self.active != 0;
+                                    self.active &= !seq_mask;
+                                    if was_on && self.active == 0 {
+                                        hit = true;
+                                    }
+                                }
+                            }
+                            self.st = ResetScanState::Ground;
+                        }
+                        b'r' => {
+                            if params_idx < MAX_CSI_PARAMS {
+                                if saw_digit {
+                                    seq_mask |= mouse_mode_bit(cur);
+                                }
+                                if seq_mask != 0 {
                                     hit = true;
                                 }
                             }
+                            self.st = ResetScanState::Ground;
                         }
-                        self.st = ResetScanState::Ground;
+                        0x40..=0x7e => self.st = ResetScanState::Ground,
+                        0x20..=0x2f | b':' | 0x3c..=0x3f => self.st = ResetScanState::CsiIgnore,
+                        _ => {}
                     }
-                    b'r' => {
-                        if params_idx < MAX_CSI_PARAMS {
-                            if saw_digit {
-                                seq_mask |= mouse_mode_bit(cur);
-                            }
-                            if seq_mask != 0 {
-                                hit = true;
-                            }
-                        }
-                        self.st = ResetScanState::Ground;
-                    }
-                    0x40..=0x7e => self.st = ResetScanState::Ground,
-                    0x20..=0x2f | b':' | 0x3c..=0x3f => self.st = ResetScanState::CsiIgnore,
-                    _ => {}
-                },
+                }
                 ResetScanState::CsiIgnore => {
                     if (0x40..=0x7e).contains(&b) {
                         self.st = ResetScanState::Ground;

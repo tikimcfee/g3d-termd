@@ -55,6 +55,7 @@ pub struct CellsBaseline {
     cursor: CursorSnap,
     colors: ColorOverrides,
     sync_active: bool,
+    uses_sync: bool,
     reverse_video: bool,
 }
 
@@ -67,6 +68,7 @@ impl CellsBaseline {
         self.cursor = CursorSnap::default();
         self.colors = ColorOverrides::default();
         self.sync_active = false;
+        self.uses_sync = false;
         self.reverse_video = false;
     }
 
@@ -107,6 +109,7 @@ struct TrackerState {
     cur_cursor: CursorSnap,
     cur_colors: ColorOverrides,
     cur_sync_active: bool,
+    cur_uses_sync: bool,
     cur_reverse_video: bool,
     // Reusable scratch buffers to keep steady-state syncs and deltas low-allocation.
     pre_dirty: Vec<bool>,
@@ -161,6 +164,7 @@ impl CellsTracker {
                 cur_cursor: CursorSnap::default(),
                 cur_colors: ColorOverrides::default(),
                 cur_sync_active: false,
+                cur_uses_sync: false,
                 cur_reverse_video: false,
                 pre_dirty: Vec::new(),
                 next_row_ids: Vec::new(),
@@ -197,10 +201,14 @@ impl CellsTracker {
     /// When `suppress_sync_active` is `true` (a frame the daemon has decided to release past its
     /// `DECSET 2026` hold bound, or a terminal's final exit screen), the encoded wire frames carry
     /// `SYNC_ACTIVE = 0` so downstream clients do not hold them a second time.
+    ///
+    /// When `uses_sync` is `true` (sticky per terminal once the daemon has seen a `DECSET 2026`
+    /// update open), every encoded frame carries [`cells_flags::USES_SYNC`].
     pub fn sync<'a, 't>(
         &'a mut self,
         term: &'t Term,
         suppress_sync_active: bool,
+        uses_sync: bool,
     ) -> Result<SyncedCells<'a, 't>, String> {
         let cols = term.cols().map_err(|e| format!("cols: {e}"))?;
         let rows = term.rows().map_err(|e| format!("rows: {e}"))?;
@@ -242,6 +250,7 @@ impl CellsTracker {
                 cursor,
                 colors,
                 sync_active,
+                uses_sync,
                 reverse_video,
             )?;
             let _ = snapshot.clean();
@@ -252,6 +261,7 @@ impl CellsTracker {
         let meta_changed = cursor != st.cur_cursor
             || colors != st.cur_colors
             || sync_active != st.cur_sync_active
+            || uses_sync != st.cur_uses_sync
             || reverse_video != st.cur_reverse_video;
 
         if dirty_kind == Dirty::Clean {
@@ -260,6 +270,7 @@ impl CellsTracker {
                 st.cur_cursor = cursor;
                 st.cur_colors = colors;
                 st.cur_sync_active = sync_active;
+                st.cur_uses_sync = uses_sync;
                 st.cur_reverse_video = reverse_video;
             }
             return Ok(SyncedCells { snapshot, state: st, term });
@@ -298,6 +309,7 @@ impl CellsTracker {
                 cursor,
                 colors,
                 sync_active,
+                uses_sync,
                 reverse_video,
             )?;
             let _ = snapshot.clean();
@@ -354,6 +366,7 @@ impl CellsTracker {
             st.cur_cursor = cursor;
             st.cur_colors = colors;
             st.cur_sync_active = sync_active;
+            st.cur_uses_sync = uses_sync;
             st.cur_reverse_video = reverse_video;
         }
         let _ = snapshot.clean();
@@ -372,6 +385,7 @@ impl TrackerState {
         cursor: CursorSnap,
         colors: ColorOverrides,
         sync_active: bool,
+        uses_sync: bool,
         reverse_video: bool,
     ) -> Result<(), String> {
         self.synced = false;
@@ -403,6 +417,7 @@ impl TrackerState {
         self.cur_cursor = cursor;
         self.cur_colors = colors;
         self.cur_sync_active = sync_active;
+        self.cur_uses_sync = uses_sync;
         self.cur_reverse_video = reverse_video;
         self.synced = true;
         Ok(())
@@ -428,6 +443,7 @@ impl SyncedCells<'_, '_> {
             cursor: self.state.cur_cursor,
             colors: self.state.cur_colors.clone(),
             sync_active: self.state.cur_sync_active,
+            uses_sync: self.state.cur_uses_sync,
             reverse_video: self.state.cur_reverse_video,
         }
     }
@@ -501,6 +517,9 @@ impl SyncedCells<'_, '_> {
         if self.state.cur_sync_active {
             flags |= cells_flags::SYNC_ACTIVE;
         }
+        if self.state.cur_uses_sync {
+            flags |= cells_flags::USES_SYNC;
+        }
         if self.state.cur_reverse_video {
             flags |= cells_flags::REVERSE_VIDEO;
         }
@@ -557,6 +576,7 @@ impl SyncedCells<'_, '_> {
         let cursor_changed = self.state.cur_cursor != baseline.cursor;
         let colors_changed = self.state.cur_colors != baseline.colors;
         let sync_changed = self.state.cur_sync_active != baseline.sync_active;
+        let uses_sync_changed = self.state.cur_uses_sync != baseline.uses_sync;
         let reverse_changed = self.state.cur_reverse_video != baseline.reverse_video;
 
         self.state.row_selected.clear();
@@ -627,6 +647,7 @@ impl SyncedCells<'_, '_> {
             && !cursor_changed
             && !colors_changed
             && !sync_changed
+            && !uses_sync_changed
             && !reverse_changed
         {
             return Ok(None);
@@ -636,11 +657,14 @@ impl SyncedCells<'_, '_> {
             return self.encode_full(seq).map(Some);
         }
 
-        // Fast path: 0-row metadata-only delta (cursor / colors / sync / reverse video).
+        // Fast path: 0-row metadata-only delta (cursor / colors / sync / uses_sync / reverse video).
         if !any_row_selected && scroll_shift.is_none() {
             let mut flags = 0u32;
             if self.state.cur_sync_active {
                 flags |= cells_flags::SYNC_ACTIVE;
+            }
+            if self.state.cur_uses_sync {
+                flags |= cells_flags::USES_SYNC;
             }
             if self.state.cur_reverse_video {
                 flags |= cells_flags::REVERSE_VIDEO;
@@ -748,6 +772,9 @@ impl SyncedCells<'_, '_> {
         if self.state.cur_sync_active {
             flags |= cells_flags::SYNC_ACTIVE;
         }
+        if self.state.cur_uses_sync {
+            flags |= cells_flags::USES_SYNC;
+        }
         if self.state.cur_reverse_video {
             flags |= cells_flags::REVERSE_VIDEO;
         }
@@ -788,7 +815,7 @@ impl SyncedCells<'_, '_> {
 
 /// Encodes a scrollback `Op::View` slice (`FULL | VIEW`, cursor hidden, `frame_id = 1`)
 /// covering screen rows `top..top + rows` without disturbing `CellsTracker`'s live `RenderState`.
-pub fn encode_view_cells(term: &Term, seq: u64, top: u32) -> Result<EncodedCells, String> {
+pub fn encode_view_cells(term: &Term, seq: u64, top: u32, uses_sync: bool) -> Result<EncodedCells, String> {
     let cols = term.cols().map_err(|e| format!("cols: {e}"))?;
     let rows = term.rows().map_err(|e| format!("rows: {e}"))?;
     let total = term.total_rows().map_err(|e| format!("total_rows: {e}"))? as u32;
@@ -907,6 +934,9 @@ pub fn encode_view_cells(term: &Term, seq: u64, top: u32) -> Result<EncodedCells
 
     let include_colors = !colors_are_default(&colors);
     let mut flags = cells_flags::FULL | cells_flags::VIEW;
+    if uses_sync {
+        flags |= cells_flags::USES_SYNC;
+    }
     if reverse_video {
         flags |= cells_flags::REVERSE_VIDEO;
     }
@@ -1459,14 +1489,14 @@ mod tests {
     use g3d_wire::cells::{decode_cells, encode_cells_payload};
 
     fn sync_full(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> EncodedCells {
-        let mut synced = tracker.sync(term, false).unwrap();
+        let mut synced = tracker.sync(term, false, false).unwrap();
         let enc = synced.encode_full(seq).unwrap();
         *base = synced.to_baseline();
         enc
     }
 
     fn sync_delta(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> Option<EncodedCells> {
-        let mut synced = tracker.sync(term, false).unwrap();
+        let mut synced = tracker.sync(term, false, false).unwrap();
         let enc = synced.encode_delta(base, seq).unwrap();
         *base = synced.to_baseline();
         enc
@@ -1560,7 +1590,7 @@ mod tests {
         assert_eq!((hd.header.cursor_col, hd.header.cursor_row), (5, 5));
 
         // View scrollback slice at top = 0 (contains "line0").
-        let view = encode_view_cells(&term, 140, 0).unwrap();
+        let view = encode_view_cells(&term, 140, 0, false).unwrap();
         assert!(view.is_full);
         let mut vpayload = Vec::new();
         vpayload.extend_from_slice(&140u64.to_le_bytes());
@@ -1667,7 +1697,7 @@ mod tests {
 
         term.vt_write(b"R0\r\nR1\r\nR2\r\nR3\r\nR4\r\nR5");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false).unwrap();
+            let mut synced = tracker.sync(&term, false, false).unwrap();
             let f = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1724,7 +1754,7 @@ mod tests {
 
         term.vt_write(b"hello");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false).unwrap();
+            let mut synced = tracker.sync(&term, false, false).unwrap();
             let _ = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1825,7 +1855,7 @@ mod tests {
 
         term.vt_write(b"PRIMARY");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false).unwrap();
+            let mut synced = tracker.sync(&term, false, false).unwrap();
             let _ = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1850,5 +1880,48 @@ mod tests {
         assert!(fb.is_full, "epoch mismatch must force FULL for slow viewer B");
         assert_eq!(row_ascii(&decode_body(3, 1, &fb.body), 0).as_deref(), Some("PRIMARY_BACK"));
         assert_eq!(base_b.epoch(), base_a.epoch());
+    }
+
+    #[test]
+    fn uses_sync_propagates_to_full_meta_delta_row_delta_and_view() {
+        let mut term = Terminal::new(20, 4).unwrap();
+        let mut tracker = CellsTracker::new().unwrap();
+
+        term.vt_write(b"LINE0\r\nLINE1\r\nLINE2\r\nLINE3\r\nLINE4");
+        let (f0, mut base) = {
+            let mut synced = tracker.sync(&term, false, false).unwrap();
+            let enc = synced.encode_full(1).unwrap();
+            (decode_body(1, 1, &enc.body), synced.to_baseline())
+        };
+        assert!(!f0.header.uses_sync());
+
+        // 0-row metadata-only transition false -> true must emit a delta carrying USES_SYNC.
+        let f1 = {
+            let mut synced = tracker.sync(&term, false, true).unwrap();
+            let enc = synced.encode_delta(&base, 2).unwrap().expect("uses_sync meta delta");
+            base = synced.to_baseline();
+            decode_body(2, 2, &enc.body)
+        };
+        assert!(!f1.header.is_full() && f1.rows.is_empty());
+        assert!(f1.header.uses_sync());
+
+        // Subsequent row delta, FULL, and VIEW all keep USES_SYNC set.
+        term.vt_write(b"X");
+        let f2 = {
+            let mut synced = tracker.sync(&term, false, true).unwrap();
+            let enc = synced.encode_delta(&base, 3).unwrap().expect("row delta");
+            decode_body(3, 3, &enc.body)
+        };
+        assert!(!f2.header.is_full() && !f2.rows.is_empty() && f2.header.uses_sync());
+
+        let f3 = {
+            let mut synced = tracker.sync(&term, false, true).unwrap();
+            decode_body(4, 1, &synced.encode_full(4).unwrap().body)
+        };
+        assert!(f3.header.is_full() && f3.header.uses_sync());
+
+        let v = encode_view_cells(&term, 5, 0, true).unwrap();
+        let vd = decode_body(5, 1, &v.body);
+        assert!(vd.header.is_full() && vd.header.is_view() && vd.header.uses_sync());
     }
 }

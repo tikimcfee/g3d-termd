@@ -1794,10 +1794,13 @@ the terminal's **owner thread**, and it does everything that touches the termina
   `RenderState::update` work while all viewers have `credit == 0`. Paced flushes hold while
   `DECSET 2026` (`SYNC_OUTPUT`) is active (observed at PTY read boundaries, bounded to 1 s; frames
   released past the bound and the final exit screen clear `SYNC_ACTIVE` to `0` so clients do not
-  hold them a second time). `Owner::run` checks the atomic grant flags between PTY reads inside its
-  8-read burst so a fresh `CREDIT` flushes immediately without adding a second command-dispatch
-  site. Pre-1.14 clients asking for `mode: "cells"` are refused `unsupported` (no compatibility
-  mode).
+  hold them a second time). `Owner` also latches a sticky `cells_uses_sync` flag (via both
+  `MouseResetScanner` seeing `CSI ? ... 2026 ... h` inside any read chunk and `observe_sync_output`)
+  and sets `cells_flags::USES_SYNC` (`0x80`) on every `CELLS` frame from then on (`FULL`, delta, and
+  `VIEW`). `Owner::run` checks the atomic grant flags between PTY reads inside its 8-read burst and
+  flushes any grant absorbed before an excluded command once the command batch finishes, without
+  adding a second command-dispatch site. Pre-1.14 clients asking for `mode: "cells"` are refused
+  `unsupported` (no compatibility mode).
 - The brain forks nothing: programs are started by the holder, which is single-threaded
   ([Spawning a terminal](#spawning-a-terminal)). An owner thread adopts the master fd the
   holder returns. The Pdeathsig trap in the plan (tokio's blocking pool retires the forking

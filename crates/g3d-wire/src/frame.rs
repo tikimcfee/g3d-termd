@@ -13,6 +13,8 @@ pub mod ty {
     pub const HELLO: u8 = 0x01;
     pub const REQUEST: u8 = 0x02;
     pub const INPUT: u8 = 0x03;
+    /// (1.14) Room for more screen frames on one cells subscription.
+    pub const CREDIT: u8 = 0x04;
     pub const WELCOME: u8 = 0x81;
     pub const REPLY: u8 = 0x82;
     pub const OUTPUT: u8 = 0x83;
@@ -256,6 +258,18 @@ pub struct RepaintHead {
     pub flags: u32,
 }
 
+/// A whole `CREDIT` frame (1.14): the subscriber of `stream` can take `add` more screen frames.
+/// PROTOCOL.md "Frame types".
+pub fn encode_credit(stream: u32, add: u16) -> Vec<u8> {
+    encode(ty::CREDIT, stream, &add.to_le_bytes())
+}
+
+/// A `CREDIT` payload's count: `None` unless it is exactly two bytes and not zero.
+pub fn parse_credit(payload: &[u8]) -> Option<u16> {
+    let add = u16::from_le_bytes(payload.try_into().ok()?);
+    (add > 0).then_some(add)
+}
+
 /// A whole `REPAINT` frame.
 pub fn encode_repaint(stream: u32, head: RepaintHead, vt: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + REPAINT_PREFIX + vt.len());
@@ -280,4 +294,24 @@ pub fn parse_repaint(payload: &[u8]) -> Option<(RepaintHead, &[u8])> {
         flags: u32::from_le_bytes(payload[12..16].try_into().unwrap()),
     };
     Some((head, &payload[REPAINT_PREFIX..]))
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    #[test]
+    fn a_credit_frame_is_its_header_and_a_two_byte_count() {
+        let bytes = encode_credit(7, 3);
+        assert_eq!(bytes.len(), HEADER_LEN + 2);
+        assert_eq!(&bytes[0..4], &10u32.to_le_bytes(), "len counts the 8 header bytes after it");
+        assert_eq!(bytes[4], ty::CREDIT);
+        assert_eq!(&bytes[8..12], &7u32.to_le_bytes());
+        assert_eq!(parse_credit(&bytes[HEADER_LEN..]), Some(3));
+        // Nothing but a count of one or more, in exactly two bytes, is a credit.
+        assert_eq!(parse_credit(&0u16.to_le_bytes()), None);
+        assert_eq!(parse_credit(&[1]), None);
+        assert_eq!(parse_credit(&[1, 0, 0]), None);
+        assert_eq!(parse_credit(&u16::MAX.to_le_bytes()), Some(u16::MAX));
+    }
 }

@@ -149,6 +149,7 @@ numbers below belong to this socket only.
 | `0x01` | `HELLO` | client → daemon | 0 | JSON |
 | `0x02` | `REQUEST` | client → daemon | 0 | JSON |
 | `0x03` | `INPUT` | client → daemon | handle | raw bytes for the PTY |
+| `0x04` | `CREDIT` | client → daemon | handle | (1.14) `u16 add`: room for that many more screen frames on this cells subscription |
 | `0x81` | `WELCOME` | daemon → client | 0 | JSON |
 | `0x82` | `REPLY` | daemon → client | 0 | JSON |
 | `0x83` | `OUTPUT` | daemon → client | handle | `u64 seq` + raw PTY bytes |

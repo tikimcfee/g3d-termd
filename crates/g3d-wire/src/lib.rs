@@ -9,7 +9,7 @@ pub mod sanitize;
 
 pub use cells::*;
 pub use filter::QueryFilter;
-pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, ty};
+pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, encode_credit, parse_credit, ty};
 pub use msg::*;
 pub use sanitize::{
     MAX_CLIENT_BYTES, MAX_LABEL_BYTES, is_disallowed_client_char, needs_client_sanitize, sanitize_client,

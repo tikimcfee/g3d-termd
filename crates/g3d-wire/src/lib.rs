@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn protocol_md_examples_round_trip() {
         let v = spec_vectors();
-        assert_eq!(v.len(), 12, "PROTOCOL.md has twelve hex examples");
+        assert_eq!(v.len(), 13, "PROTOCOL.md has thirteen hex examples");
 
         // HELLO
         let f = one_frame(&v[0]);
@@ -257,6 +257,12 @@ mod tests {
         let ev: Event = serde_json::from_slice(&f.payload).unwrap();
         assert_eq!(ev, Event::Clipboard { selection: "c".into(), text: "hi".into() });
         assert_eq!(encode_json(ty::EVENT, 7, &ev), v[11]);
+
+        // CREDIT (1.14)
+        let f = one_frame(&v[12]);
+        assert_eq!((f.ty, f.stream), (ty::CREDIT, 7));
+        assert_eq!(parse_credit(&f.payload), Some(1));
+        assert_eq!(encode_credit(7, 1), v[12]);
     }
 
     #[test]
@@ -602,7 +608,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 13]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 14]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -821,7 +827,7 @@ mod tests {
     /// `list` entries and status terminals (so a 1.12 reader sees exactly what it saw before).
     #[test]
     fn protocol_md_1_13_examples_are_wire_types() {
-        assert_eq!(PROTO, [1, 13]);
+        assert!(PROTO >= [1, 13]);
         assert!(DAEMON_FEATURES.contains(&"label"));
         assert!(KNOWN_OPS.contains(&"set_label"));
         let spec = include_str!("../../../docs/PROTOCOL.md");
@@ -855,6 +861,15 @@ mod tests {
         let old: Create = serde_json::from_str(r#"{"id":"t","cols":80,"rows":24}"#).unwrap();
         assert_eq!(old.label, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("label"));
+    }
+
+    /// (1.14) Protocol version is `[1, 14]` (announced by `PROTO`, no extra feature token), and
+    /// `CREDIT` is `0x04`.
+    #[test]
+    fn protocol_md_1_14_version_and_credit() {
+        assert_eq!(PROTO, [1, 14]);
+        assert_eq!(ty::CREDIT, 0x04);
+        assert!(DAEMON_FEATURES.contains(&"cells"));
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

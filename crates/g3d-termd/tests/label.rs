@@ -52,7 +52,7 @@ fn reconnect_gen(d: &Daemon, want: u64) -> Client {
 fn a_label_is_set_changed_cleared_and_cleaned() {
     let d = Daemon::start();
     let mut c = d.client();
-    assert_eq!(c.welcome.proto, [1, 13]);
+    assert!(c.welcome.proto >= [1, 13]);
     assert!(c.welcome.features.iter().any(|f| f == "label"));
     create(&mut c, "t1", SLEEPER, 80, 24);
     assert_eq!(listed_label(&mut c, "t1"), "", "no label until one is set");

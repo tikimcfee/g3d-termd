@@ -545,6 +545,12 @@ impl Client {
         self.sock.write_all(&frame::encode(ty::INPUT, handle, bytes))
     }
 
+    /// (1.14) Sends `CREDIT` for `handle`, adding `add` screen frames of room (`add >= 1`).
+    pub fn credit(&mut self, handle: u32, add: u16) -> io::Result<()> {
+        debug_assert!(add >= 1, "CREDIT add must be >= 1");
+        self.sock.write_all(&frame::encode_credit(handle, add))
+    }
+
     /// (1.8) Follows the set of terminals (PROTOCOL.md "`terminals_follow`"): returns the set now;
     /// from that moment every change comes as a [`SetEvent`], read with
     /// [`next_set_event`](Self::next_set_event). Again after a [`SetEvent::Lagged`], for a fresh

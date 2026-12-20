@@ -812,13 +812,20 @@ fn no_descriptors(srv: &Server) -> Vec<u8> {
     frame::encode_json(ty::ERROR, 0, &WireError::new(code::NO_DESCRIPTORS, message))
 }
 
+struct SubEntry {
+    term: Arc<TermRef>,
+    mode: Mode,
+}
+
 struct Conn {
     id: u64,
     out: Arc<ConnOut>,
     hello: bool,
+    /// The protocol `[major, minor]` this client announced in `HELLO`.
+    proto: [u32; 2],
     /// The peer's `HELLO.client` name (passed to owner threads for `OwnerInfo`).
     client: String,
-    subs: HashMap<u32, Arc<TermRef>>,
+    subs: HashMap<u32, SubEntry>,
     /// The peer's pid, from its credentials.
     pid: Option<u32>,
     /// Counted in `Server::passive`: it follows status or the terminal set and has done nothing
@@ -872,6 +879,7 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         id: srv.next_conn.fetch_add(1, SeqCst),
         out: out.clone(),
         hello: false,
+        proto: [0, 0],
         client: String::new(),
         subs: HashMap::new(),
         pid,
@@ -935,8 +943,8 @@ async fn conn_task(srv: &Arc<Server>, stream: UnixStream) {
         srv.passive.fetch_sub(1, SeqCst);
     }
     if !srv.committing.load(SeqCst) {
-        for t in c.subs.values() {
-            owner::detach(t, c.id);
+        for entry in c.subs.values() {
+            owner::detach(&entry.term, c.id);
         }
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
@@ -959,6 +967,7 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             );
         }
         c.hello = true;
+        c.proto = hello.proto;
         c.client = g3d_wire::sanitize_client(&hello.client);
         if let Some(entry) = srv.outs.lock().unwrap().get_mut(&c.id) {
             entry.client = c.client.clone();
@@ -988,9 +997,9 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
                 c.out.frame(frame::encode_json(ty::EVENT, f.stream, &Event::Error { code: code.into(), message: msg }));
             };
             match c.subs.get(&f.stream) {
-                Some(t) => {
+                Some(entry) => {
                     let cmd = Cmd { conn: c.id, out: c.out.clone(), req: 0, op: TermOp::Input(f.payload), done: None };
-                    if t.send(cmd).is_err() {
+                    if entry.term.send(cmd).is_err() {
                         c.subs.remove(&f.stream);
                         err(code::NO_TERMINAL, format!("handle {} is closed", f.stream));
                     }
@@ -999,6 +1008,24 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
                     err(code::NOT_SUBSCRIBED, format!("INPUT for handle {} without a subscription", f.stream))
                 }
                 None => err(code::NO_TERMINAL, format!("no terminal with handle {}", f.stream)),
+            }
+            Flow::Continue
+        }
+        ty::CREDIT => {
+            if g3d_wire::parse_credit(&f.payload).is_none() {
+                return fatal(
+                    &c.out,
+                    code::BAD_FRAME,
+                    format!("CREDIT payload must be a non-zero u16 (got {} byte(s))", f.payload.len()),
+                );
+            }
+            if let Some(entry) = c.subs.get(&f.stream)
+                && entry.mode == Mode::Cells
+            {
+                let cmd = Cmd { conn: c.id, out: c.out.clone(), req: 0, op: TermOp::Credit, done: None };
+                if entry.term.send(cmd).is_err() {
+                    c.subs.remove(&f.stream);
+                }
             }
             Flow::Continue
         }
@@ -1027,7 +1054,7 @@ async fn to_owner(c: &Conn, t: &TermRef, req: u64, op: TermOp) -> bool {
 /// The terminal a handle-addressed op names, if this connection subscribes to it.
 fn subscribed<'a>(srv: &Server, c: &'a Conn, req: u64, handle: u32) -> Option<&'a Arc<TermRef>> {
     match c.subs.get(&handle) {
-        Some(t) => Some(t),
+        Some(entry) => Some(&entry.term),
         None => {
             if srv.reg.by_handle(handle).is_some() {
                 reply_err(&c.out, req, code::NOT_SUBSCRIBED, format!("not subscribed to handle {handle}"));
@@ -1189,7 +1216,20 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             }
         }
         Op::Subscribe(s) => {
+            if s.mode == Mode::Cells && c.proto < [1, 14] {
+                reply_err(
+                    &c.out,
+                    req,
+                    code::UNSUPPORTED,
+                    format!(
+                        "mode \"cells\" requires protocol 1.14 (client announced {}.{}); upgrade the client",
+                        c.proto[0], c.proto[1]
+                    ),
+                );
+                return Flow::Continue;
+            }
             let last_created_at = s.last_created_at;
+            let mode = s.mode;
             let Some(t) = srv.reg.by_id(&s.id) else {
                 let msg = format!("no terminal {:?}", s.id);
                 match srv.reg.lookup_ended(&s.id, last_created_at) {
@@ -1222,7 +1262,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 } else {
                     match rx.await {
                         Ok(true) => {
-                            c.subs.insert(t.handle, t);
+                            c.subs.insert(t.handle, SubEntry { term: t, mode });
                         }
                         Ok(false) => {}
                         Err(_) => {
@@ -1277,7 +1317,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             }
             (None, Some(true)) => {
                 c.conn_suspended = sp.suspended;
-                let mut handles: Vec<(u32, Arc<TermRef>)> = c.subs.iter().map(|(&h, t)| (h, t.clone())).collect();
+                let mut handles: Vec<(u32, Arc<TermRef>)> = c.subs.iter().map(|(&h, e)| (h, e.term.clone())).collect();
                 handles.sort_by_key(|(h, _)| *h);
                 let mut waits = Vec::with_capacity(handles.len());
                 let mut stale = Vec::new();

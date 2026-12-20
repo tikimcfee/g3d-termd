@@ -1772,9 +1772,25 @@ the terminal's **owner thread**, and it does everything that touches the termina
 - The socket side is a tokio runtime holding no terminal state: it parses frames, routes
   commands by handle, and drains each subscription's queue into its connection's writer.
   A `Terminal` never crosses into it.
-- Blocking flow (`own` with `flow: "block"`): the owner thread stops polling the PTY for
-  reads while the owner's queue is over its high mark, and the socket side wakes it when
-  the queue drains below the low mark.
+- Blocking flow (`own` with `flow: "block"` in `mode: "raw"` or `"none"`): the owner thread stops
+  polling the PTY for reads while the owner's queue is over its high mark, and the socket side wakes
+  it when the queue drains below the low mark.
+- **Cells credit pacing (protocol 1.14).** `mode: "cells"` is latest-wins for every role (always
+  `flow: "lossy"`, never pauses PTY reads; explicit `flow: "block"` is refused `bad_request`) and
+  paced by per-subscription binary `CREDIT` frames (`0x04`). Each `(terminal, cells subscriber)`
+  holds one `credit` flag (`0` or `1`, saturating at `1`; `1` at subscribe and unsuspend). Every
+  live `CELLS` frame sent — paced or forced (`subscribe`, `repaint`, `view` back to live, `resize`,
+  lag resync, `unsuspend`, final screen before `exit`/`closed`) — clears `credit` to `0`, while
+  `VIEW` replies leave it unchanged. Each `Owner` maintains a single lazy `CellsTracker`
+  (`RenderState` + monotonic `epoch`, `rev`, and per-row `cur_row_gen` preserved across clean
+  scroll shifts) drained once per sync (`RenderState::update` + `Snapshot::clean`), and each cells
+  subscriber carries a small `CellsBaseline` (~400 B) so fast and slow viewers compute exact
+  independent deltas without clearing each other's dirty rows and without any `RenderState::update`
+  work while all viewers have `credit == 0`. Paced flushes hold while `DECSET 2026` (`SYNC_OUTPUT`)
+  is active (bounded to 1 s per active episode) so half-drawn frames spend no credit; `Owner::run`
+  drains its command queue between PTY reads while a cells subscriber is live so an incoming
+  `CREDIT` is not delayed behind a full 8-read burst. Pre-1.14 clients asking for `mode: "cells"`
+  are refused `unsupported` (no compatibility mode).
 - The brain forks nothing: programs are started by the holder, which is single-threaded
   ([Spawning a terminal](#spawning-a-terminal)). An owner thread adopts the master fd the
   holder returns. The Pdeathsig trap in the plan (tokio's blocking pool retires the forking
@@ -1791,7 +1807,7 @@ the terminal's **owner thread**, and it does everything that touches the termina
 | Idle history | After 30 s with no output, `compress(Incremental)` in steps until complete, restarted when `compression_activity` changes. Resident memory drops; contents don't change. |
 | Unfinished input | `set_continuation_max_bytes(64 KiB)`. Needed for mid-sequence repaints. |
 | Kitty images | `kitty_image_storage_limit` 0 (termd draws no images, and no client draws them yet). |
-| Per subscription | Every frame counts: output, repaints and events. Lossy queue 4 MiB, then drop everything droppable, queue nothing until the subscriber has read what is left, then one `lagged` + repaint (or `size`) + state. Blocking owner: pause PTY reads at 1 MiB, resume at 256 KiB; a `take` demotes it to lossy. BELs coalesce to one `bell` per read. |
+| Per subscription | Every frame counts: output, repaints and events. Lossy queue 4 MiB, then drop everything droppable, queue nothing until the subscriber has read what is left, then one `lagged` + repaint (or `size`) + state. Blocking owner (`raw`/`none` only): pause PTY reads at 1 MiB, resume at 256 KiB; a `take` demotes it to lossy. `cells` subscriptions are always latest-wins and credit-paced (0/1 credit, never pausing the PTY; 4 MiB lossy limit kept as a wedged-socket backstop). BELs coalesce to one `bell` per read. |
 | PTY input buffer | 16 MiB per terminal (whole frames accepted or refused). |
 | Crash snapshots | two LZ4-compressed slots per terminal in memfds the holder keeps; about a tenth of the history's resident size on text (measured). The status stream reports the store's total. |
 | Frames | 16 MiB payload. |

@@ -1,4 +1,4 @@
-# The termd wire, version 1.13
+# The termd wire, version 1.14
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -47,14 +47,18 @@ feature `clipboard`), plus cross-OS suppression of legacy `Meta`/`Super`+`<char>
 What is marked **(1.13)** is new in 1.13: a terminal's label, the display name people and agents
 give it apart from its fixed `id` and its program's `title` (`set_label`, `create`'s `label`, `label`
 in `list`, the status document and `terminals_follow`, the `labeled` change, feature `label`).
-The daemon speaks all of 1.13 and announces `proto` `[1, 13]`.
+What is marked **(1.14)** is new in 1.14: client-driven frame credit pacing for `mode: "cells"`
+(`CREDIT` frame `0x04`, 0/1 credit per cells subscription, latest-wins flow refusing `flow: "block"`,
+per-subscriber delta baselines from one change record, daemon-side `DECSET 2026` hold bounded to
+1 s, and `unsupported` refusal for pre-1.14 `mode: "cells"` subscribes).
+The daemon speaks all of 1.14 and announces `proto` `[1, 14]`.
 
 ## At a glance
 
 - A Unix stream socket. Every message is a **frame**: a 12-byte little-endian header,
   then a payload.
 - **Control** frames (handshake, requests, replies, events) carry one UTF-8 JSON
-  object. **Data** frames (input, output, repaint, cells) carry raw bytes behind a small fixed
+  object. **Data** frames (input, credit, output, repaint, cells) carry raw bytes behind a small fixed
   binary prefix. Bytes are never base64'd or JSON-escaped.
 - A connection says `HELLO`, gets `WELCOME`, then sends `REQUEST`s. Each request gets
   exactly one `REPLY`, matched by `req`.
@@ -216,7 +220,7 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 13], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 14], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
  "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard", "label"], "max_frame": 16777216}
@@ -248,9 +252,11 @@ If the majors differ, the daemon sends `ERROR` with code `version` instead and c
 (2 s), reading and discarding, so a `HELLO` written meanwhile lands; but a client must read what
 is waiting even when its `HELLO` write fails (`EPIPE`, `ECONNRESET`): the `ERROR` is there, and
 says why. A client in a language that dies of `SIGPIPE` by default (C) ignores it, or writes with
-`MSG_NOSIGNAL`. Minors never cause a refusal: a newer minor only adds fields, events and features, and
-an older peer ignores them. Until `WELCOME`, the only frame a client may send is
-`HELLO`.
+`MSG_NOSIGNAL`. Minors never cause a refusal at `HELLO`: a newer minor only adds fields, events and features, and
+an older peer ignores them (exception: **(1.14)** `subscribe` with `mode: "cells"` requires a client
+announcing `[1, 14]` or newer and is refused `unsupported` otherwise, because credit pacing changes
+the cells stream contract; `mode: "raw"` and `mode: "none"` continue unchanged for older clients).
+Until `WELCOME`, the only frame a client may send is `HELLO`.
 
 ## Requests and replies
 
@@ -510,10 +516,10 @@ says what each step reached.
 
 | field | default | meaning |
 |---|---|---|
-| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"` (1.11, feature `cells`): binary `CELLS` snapshots and row deltas (never sends `REPAINT` or `OUTPUT`) |
+| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"` (1.11, feature `cells`; **(1.14)** requires client `HELLO.proto >= [1, 14]`, otherwise refused `unsupported`): binary `CELLS` snapshots and row deltas paced by [`CREDIT`](#credit-client--daemon-114) (never sends `REPAINT` or `OUTPUT`) |
 | `role` | required | `"watch"`, `"attach"` or `"own"` (below) |
 | `history_rows` | `0` | scrollback rows to include before the screen in the first repaint (ignored in `mode: "cells"`; view scrollback on demand with [`view`](#view)) |
-| `flow` | `"block"` for `own`, `"lossy"` otherwise | see [Flow control](#flow-control). Only `own` may ask for `"block"` |
+| `flow` | `"block"` for `own` in `"raw"`/`"none"`, `"lossy"` otherwise | see [Flow control](#flow-control). Only `own` may ask for `"block"`. **(1.14)** `mode: "cells"` is always latest-wins (`"lossy"`) for every role; an explicit `flow: "block"` with `mode: "cells"` is refused `bad_request` |
 | `cols`, `rows` | none | with `role: "own"`: resize to this as part of taking ownership |
 | `if_vacant` | `false` | (1.9, feature `take_if_vacant`) with `role: "own"`: checked before resizing; refused with `owned` and `error.owner` when another connection owns the terminal (passes for a valid same-generation `lease` recall when only automatic EOF reinstatement happened since) |
 | `transient` | `false` | (1.9, feature `transient_take`) with `role: "own"`: take a timerless transient lease instead of durable ownership (see [`take`](#take)) |
@@ -612,7 +618,8 @@ self re-take; a 1.8 daemon answers `{"req": 6, "ok": true, "role": "own"}`.) Ref
 {"req": 6, "ok": false, "error": {"code": "owned", "message": "terminal \"t1\" is owned by another connection", "owner": {"conn": 12, "client": "example-client/1.0", "transient": false}}}
 ```
 
-The new owner's flow becomes the `flow` it asked for when it subscribed, else `"block"`.
+For `mode: "raw"` and `mode: "none"`, the new owner's flow becomes the `flow` it asked for when it
+subscribed, else `"block"`; for `mode: "cells"` (1.14), flow always stays `"lossy"`.
 The previous owner, if any, is demoted to `attach` with `flow: "lossy"`, so an owner that
 stopped reading no longer holds the program back once someone takes the terminal.
 
@@ -626,7 +633,8 @@ or a transient lease (`transient: true`), with zero timers:
   resizing while already holding a transient lease keeps its `pre_lease_size`, `prior_owner` and
   `lease` token intact.
 - **Explicit `release`** atomically restores `pre_lease_size` (or an explicit `restore` size),
-  reinstates `prior_owner` as `own` with its original `flow` preference if its subscription is still
+  reinstates `prior_owner` as `own` with its original `flow` preference (always `"lossy"` for
+  `mode: "cells"`, 1.14) if its subscription is still
   open (unsubscribing clears it; else vacant), demotes the caller in place to `attach` (`lossy`),
   and clears `last_lease`.
 - **`unsubscribe` or connection EOF (`SIGKILL` / drop)** restores `pre_lease_size` and reinstates
@@ -671,7 +679,8 @@ Feature `release`. Gives up ownership in place, demoting this connection's `own`
 - For a **durable** owner: ownership becomes vacant and the PTY size stays put unless `restore`
   is given (1 to 4096 each).
 - For a **transient** lessee: restores `pre_lease_size` (or `restore` if given) and reinstates
-  `prior_owner` as `own` with its original `flow` preference if still subscribed (else vacant).
+  `prior_owner` as `own` with its original `flow` preference (always `"lossy"` for `mode: "cells"`,
+  1.14) if still subscribed (else vacant).
 - Clears any inert `last_lease`.
 - If the restore resize fails (`too_large`), nothing changes: the caller keeps ownership (and its
   lease, if transient) and receives `ok: false` with `too_large`.
@@ -756,7 +765,9 @@ While effectively suspended:
   or via `repaint {history_rows}` while effectively suspended is remembered per subscriber as the
   largest pending count, applied to the live `REPAINT` sent on unsuspend, and cleared afterward.
 - **On unsuspend (effective `true → false`):** termd restores `flow` to the subscriber's requested
-  flow if `role` is `"own"`, increments `state_ver`, and immediately queues one `EVENT state`
+  flow if `role` is `"own"` (always `"lossy"` for `mode: "cells"`, 1.14), resets `mode: "cells"`
+  credit to `1` before the forced `FULL` (which consumes it to `0` on send), increments `state_ver`,
+  and immediately queues one `EVENT state`
   (marked keep so it is never dropped and does not count against the lossy check) at the current
   `ver` followed by a fresh `REPAINT` (live with any pending `history_rows`, or view, for
   `mode: "raw"`) or `CELLS` (`FULL`, or `FULL | VIEW` if scrolled back, for `mode: "cells"`)
@@ -1230,7 +1241,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 13],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 14],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1592,6 +1603,44 @@ Lifecycle: `EVENT state` is always queued strictly ahead of any `CELLS` frame at
 and `Flow::Lossy` lag recovery (after `EVENT lagged` and `EVENT state`). On a `frame_id` gap, a
 viewer requests `Op::Repaint` to resynchronize.
 
+### `CREDIT` (client → daemon) (1.14)
+
+Fire-and-forget binary frame (`ty = 0x04`, `stream` = handle) telling the daemon that a
+`mode: "cells"` subscriber has room for its next screen frame:
+
+```
+offset  size  type  field
+0       2     u16   add    number of frames of room (>= 1, little-endian)
+```
+
+No reply is sent. A payload whose length is not 2 bytes or whose `add` is `0` is a protocol error
+(`ERROR` `bad_frame`, connection closed). A valid `CREDIT` for a handle that is not subscribed in
+`mode: "cells"` on this connection (unknown, unsubscribed, `raw`, or `none`) is silently ignored.
+
+Pacing rule (1.14, announced by `proto >= [1, 14]`, no separate `features` token):
+
+- Each `(terminal, cells subscriber)` holds a single `credit` state of `0` or `1` in the daemon.
+  Because `cells` is latest-wins, `CREDIT` saturates at `1` (`add` is a `u16` on the wire for
+  future windowed streams; for `cells`, any `add >= 1` sets credit to `1`).
+- Credit starts at `1` at `subscribe` and at `unsuspend`.
+- Every live `CELLS` frame sent on the subscription — paced deltas/FULLs and forced FULLs alike
+  (the `FULL` answering `subscribe`, `repaint`, `view` back to live, `resize`, lag resync,
+  `unsuspend`, and the final screen before `exit`/`closed`) — leaves credit at `0`. Forced frames
+  do not *wait* for credit, but they still consume it; `VIEW` (`FULL | VIEW`) replies answer a
+  scrollback request and leave credit unchanged.
+- When `credit == 1` and the terminal has visible screen changes since what this subscriber was last
+  sent, the daemon encodes a delta (or `FULL`) against that subscriber's own baseline, sends it, and
+  sets `credit = 0`. When `credit == 0`, the daemon sends nothing; changes accumulate in the
+  terminal's per-row generations until `CREDIT` arrives. If a `CREDIT` arrives while no changes are
+  pending, credit stays `1` so the next screen change after a quiet spell goes out immediately.
+- **Synchronized output (`DECSET 2026`):** while `Mode::SYNC_OUTPUT` is active, the daemon holds
+  paced `CELLS` frames (up to a 1 s safety bound per active episode, so a program that never sends
+  `?2026l` cannot freeze a viewer), ensuring half-drawn frames spend no credit. Forced `FULL`
+  frames, the final screen before `exit`/`closed`, and all `EVENT` frames are never held.
+- **No compatibility mode:** a `subscribe` with `mode: "cells"` on a connection whose `HELLO.proto`
+  was below `[1, 14]` is refused with `unsupported` and a message naming `1.14` to prompt a client
+  upgrade. `mode: "raw"` and `mode: "none"` subscriptions are unaffected.
+
 ## Events
 
 `EVENT` frames carry `{"ev": "<name>", ...}` with `stream` = the handle. Events reach
@@ -1718,12 +1767,16 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
   Your screen and state are right again; only the dropped bytes' scrollback is missing
   from your emulator. Each lag ends in exactly one `lagged`. A subscriber that keeps
   falling behind lags again, each time with its own `lagged` and repaint.
-- **`flow: "block"`** (the default for `own`): when the owner's queue passes 1 MiB,
+- **`flow: "block"`** (the default for `own` in `mode: "raw"` and `mode: "none"`): when the owner's queue passes 1 MiB,
   termd stops reading the PTY until it drains below 256 KiB. The program blocks on its
   writes, as it would with a slow real terminal, and nothing is dropped. Other
   subscribers keep their own lossy queues. An owner that stops reading holds the program
   back until it reads again, unsubscribes, or someone `take`s the terminal (which makes
   it lossy).
+- **`mode: "cells"` (1.14)** is always latest-wins and paced by [`CREDIT`](#credit-client--daemon-114)
+  regardless of role (`watch`, `attach`, or `own`): a cells subscriber never pauses reading the PTY,
+  defaults to `"lossy"`, and refuses an explicit `flow: "block"` with `bad_request`. The 4 MiB lossy
+  queue limit remains as a safety backstop for wedged sockets (for instance under an `EVENT` flood).
 
 The queues are per subscription; the socket is per connection. Frames of every subscription on
 one connection are written in the order they were queued, so a connection that is slow to read
@@ -1815,7 +1868,7 @@ the connection:
 
 | code | when |
 |---|---|
-| `bad_frame` | `len` under 8; an unknown frame type; a control payload that isn't one JSON object; a `REQUEST` without an integer `req`; any frame but `HELLO` before `WELCOME`; a second `HELLO` |
+| `bad_frame` | `len` under 8; an unknown frame type; a control payload that isn't one JSON object; a `REQUEST` without an integer `req`; any frame but `HELLO` before `WELCOME`; a second `HELLO`; (1.14) a `CREDIT` payload that is not 2 bytes or has `add` 0 |
 | `too_large` | `len` over `max_frame` |
 | `version` | `HELLO` with a different major |
 | `auth` | the peer is another user |
@@ -1975,6 +2028,13 @@ subscriber receives an `EVENT` `clipboard` on stream 7:
 0030  65 78 74 22 3a 22 68 69 22 7d                     ext":"hi"}
 ```
 
+(1.14) After presenting a `CELLS` frame on stream 7, the client grants room for the next screen
+with one `CREDIT` frame (`add` = 1):
+
+```
+0000  0a 00 00 00 04 00 00 00 07 00 00 00 01 00         ..............
+```
+
 ## A minimal client
 
 This Python 3 client (standard library only) lists terminals, then watches one and
@@ -2047,10 +2107,22 @@ writes, and send keystrokes as `INPUT`.
   `op` it doesn't know with `unknown_op` and keeps the connection.
 - Changing the meaning, type or default of an existing field, or the frame header, is a
   major change: a new `proto` major, refused by older peers at `HELLO`.
-- Frame types `0x04`–`0x7F` (client → daemon) and `0x87`–`0xFE` (daemon → client) are
+- Frame types `0x05`–`0x7F` (client → daemon) and `0x87`–`0xFE` (daemon → client) are
   free for future minors.
 
 ## Versions
+
+- **1.14**: client-driven frame-credit pacing for `mode: "cells"` (`CREDIT` frame `0x04`, announced
+  by `proto: [1, 14]`, no new `features` token): 0/1 credit per `(terminal, cells subscriber)`
+  starting at `1` on subscribe and unsuspend, set to `1` by `CREDIT` (`u16 add >= 1`; bad length or
+  `0` is `ERROR bad_frame`; non-cells/unknown handles ignored), and cleared to `0` by every live
+  `CELLS` frame sent (forced `FULL`s included; `VIEW` replies leave credit unchanged). Single
+  per-terminal per-row generation tracker with independent per-subscriber baselines so fast and slow
+  viewers never clear each other's dirty rows; daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold
+  bounded to 1 s for paced frames; `mode: "cells"` is always latest-wins (`flow: "lossy"`, never
+  pauses the PTY, explicit `flow: "block"` refused `bad_request`); `Owner::run` checks commands
+  between PTY reads while a cells subscriber is live; and `subscribe` with `mode: "cells"` from a
+  client announcing below `[1, 14]` is refused `unsupported` (raw and none modes stay compatible).
 
 - **1.13**: terminal labels (feature `label`): `set_label` (`id`, `label`; `""` clears) sets the
   display name every client shows beside the fixed `id`, cleaned by termd (controls and bidi/format

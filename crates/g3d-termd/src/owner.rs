@@ -460,6 +460,8 @@ pub enum TermOp {
     },
     Capture(Capture),
     Input(Vec<u8>),
+    /// (1.14) Client grants screen frame credit (saturates at 1) for a cells subscription.
+    Credit,
     /// (1.2) A key event, encoded here against the terminal's live modes.
     Key(Box<keys::Spec>),
     /// (1.4) A pointer event, encoded here against the terminal's live mouse modes.
@@ -966,12 +968,24 @@ struct Sub {
     /// (1.11, feature `cells`) Last `CELLS` `frame_id` queued for a live `Mode::Cells` subscriber
     /// (`0` when not yet synced, lagging, suspended, or viewing scrollback; next live frame must be `FULL`).
     cells_frame_id: u64,
+    /// (1.14) Per-subscriber screen baseline for independent delta encoding against `Owner::cells`.
+    cells_baseline: crate::cells::CellsBaseline,
+    /// (1.14) Wire credit (0 or 1) for a live `Mode::Cells` subscriber: `true` at subscribe and
+    /// unsuspend and on `CREDIT`; cleared to `false` by every live `CELLS` frame sent (including
+    /// forced `FULL`s; `VIEW` replies leave it unchanged).
+    cells_credit: bool,
 }
 
 impl Sub {
     fn is_suspended(&self) -> bool {
         self.handle_suspended || self.conn_suspended
     }
+}
+
+/// Effective flow control for a subscription: `Mode::Cells` is always latest-wins (`Flow::Lossy`)
+/// regardless of role, and suspended / non-owner subscriptions are always lossy.
+fn effective_flow(mode: Mode, role: Role, want_flow: Option<Flow>, suspended: bool) -> Flow {
+    if suspended || mode == Mode::Cells || role != Role::Own { Flow::Lossy } else { want_flow.unwrap_or(Flow::Block) }
 }
 
 /// (1.9, feature `mouse_grab`) Timerless pointer drag grab: tracks the connection holding one or
@@ -1097,6 +1111,12 @@ struct Owner {
     /// (1.11, feature `cells`) Rate-limits repeated encode or `max_frame` overflow diagnostics;
     /// cleared on the next successful `CELLS` frame.
     cells_error_logged: bool,
+    /// (1.14) When `DECSET 2026` (`VtMode::SYNC_OUTPUT`) became active for holding paced `CELLS`
+    /// frames (`None` when inactive or once the 1 s safety bound already fired for this epoch).
+    cells_sync_since: Option<Instant>,
+    /// (1.14) True once the 1 s DEC 2026 safety bound fired while `VtMode::SYNC_OUTPUT` stayed on;
+    /// cleared when `VtMode::SYNC_OUTPUT` turns off.
+    cells_sync_released: bool,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1183,6 +1203,10 @@ struct CutPaste {
 /// How often an owner thread samples its terminal's gauges (scrollback rows, memory) for the
 /// status document: on its own loop, which wakes at least this often anyway.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
+/// (1.14) Upper bound on holding paced `CELLS` frames while `DECSET 2026` (`SYNC_OUTPUT`) is on,
+/// so a program that forgets `?2026l` cannot freeze a viewer forever.
+const CELLS_SYNC_HOLD_MAX: Duration = Duration::from_secs(1);
 
 fn fd_len(fd: &OwnedFd) -> u64 {
     rustix::fs::fstat(fd).map_or(0, |st| st.st_size as u64)
@@ -1475,6 +1499,8 @@ impl Owner {
             cells: None,
             cells_dirty: false,
             cells_error_logged: false,
+            cells_sync_since: None,
+            cells_sync_released: false,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
@@ -1595,6 +1621,63 @@ impl Owner {
         Some(every.saturating_sub(self.last_snap.elapsed()))
     }
 
+    fn cells_sync_hold_max(&self) -> Duration {
+        #[cfg(feature = "test-hooks")]
+        if self.reg.cfg.test_hooks
+            && let Ok(ms) = std::env::var("G3D_TERMD_TEST_SYNC_HOLD_MS")
+            && let Ok(ms) = ms.parse::<u64>()
+        {
+            return Duration::from_millis(ms);
+        }
+        CELLS_SYNC_HOLD_MAX
+    }
+
+    fn has_live_cells_sub(&self) -> bool {
+        self.subs.iter().any(|s| s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none())
+    }
+
+    fn cells_sub_has_pending(&self, s: &Sub) -> bool {
+        self.cells_dirty || self.cells.as_ref().is_none_or(|t| t.has_pending_for(&s.cells_baseline))
+    }
+
+    /// Remaining hold time for a `DECSET 2026` (`SYNC_OUTPUT`) frame while at least one credited
+    /// live cells subscriber has pending screen changes waiting on it.
+    fn cells_sync_due(&self) -> Option<Duration> {
+        if self.cut || self.cells_sync_released {
+            return None;
+        }
+        let since = self.cells_sync_since?;
+        let waiting = self.subs.iter().any(|s| {
+            s.mode == Mode::Cells
+                && s.view.is_none()
+                && !s.is_suspended()
+                && s.lag.is_none()
+                && s.cells_credit
+                && self.cells_sub_has_pending(s)
+        });
+        waiting.then(|| self.cells_sync_hold_max().saturating_sub(since.elapsed()))
+    }
+
+    /// True while `DECSET 2026` (`SYNC_OUTPUT`) is active and within its safety bound, holding
+    /// paced `CELLS` sends so a half-drawn frame spends no credit.
+    fn cells_sync_holding(&mut self) -> bool {
+        if !self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
+            self.cells_sync_since = None;
+            self.cells_sync_released = false;
+            return false;
+        }
+        if self.cells_sync_released {
+            return false;
+        }
+        let since = *self.cells_sync_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= self.cells_sync_hold_max() {
+            self.cells_sync_released = true;
+            self.cells_sync_since = None;
+            return false;
+        }
+        true
+    }
+
     fn run(&mut self) {
         let mut buf = vec![0u8; READ_CHUNK];
         while !self.done {
@@ -1608,9 +1691,10 @@ impl Owner {
             if let Some(e) = self.exit
                 && (!self.cut || self.leaving_kill)
             {
-                // The program exited. Take what it left in the PTY, then close.
+                // The program exited. Take what it left in the PTY, flush any pending final
+                // screen regardless of credit/DEC-2026, then close.
                 while !self.eof && !self.cut && self.read_once(&mut buf) == Some(true) {}
-                self.flush_cells();
+                self.flush_cells(true);
                 self.finish(Some(e));
                 return;
             }
@@ -1622,6 +1706,7 @@ impl Owner {
                     "terminal {}: the holder never reported the program's end; closing it",
                     self.tref.id
                 ));
+                self.flush_cells(true);
                 self.finish(None);
                 return;
             }
@@ -1639,6 +1724,9 @@ impl Owner {
                 timeout = timeout.min(d.max(Duration::from_millis(1)));
             }
             if let Some(d) = self.paste_due() {
+                timeout = timeout.min(d.max(Duration::from_millis(1)));
+            }
+            if let Some(d) = self.cells_sync_due() {
                 timeout = timeout.min(d.max(Duration::from_millis(1)));
             }
             let ts = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
@@ -1667,8 +1755,38 @@ impl Owner {
             }
             if pty_flags.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) && reading {
                 // A few reads per wakeup, then back to commands so resizes and input
-                // aren't starved by a flood.
-                for _ in 0..8 {
+                // aren't starved by a flood. While a cells subscriber is live, check the
+                // command queue between reads so an incoming CREDIT is not delayed behind
+                // a full burst of reads.
+                for step in 0..8 {
+                    if step > 0 && self.has_live_cells_sub() {
+                        let mut got_cmd = false;
+                        while let Ok(cmd) = self.rx.try_recv() {
+                            got_cmd = true;
+                            if self.cells_dirty
+                                && !self.cut
+                                && !matches!(
+                                    cmd.op,
+                                    TermOp::Credit
+                                        | TermOp::Resize { .. }
+                                        | TermOp::Cut { .. }
+                                        | TermOp::Suspend { .. }
+                                        | TermOp::SuspendConn { .. }
+                                        | TermOp::Unsubscribe
+                                        | TermOp::Detach
+                                )
+                            {
+                                self.flush_cells(false);
+                            }
+                            self.handle(cmd);
+                            if self.done {
+                                return;
+                            }
+                        }
+                        if got_cmd && (!self.reading() || self.exit.is_some()) {
+                            break;
+                        }
+                    }
                     match self.read_once(&mut buf) {
                         Some(true) => {
                             if !self.reading() {
@@ -1678,7 +1796,12 @@ impl Owner {
                         _ => break,
                     }
                 }
-                self.flush_cells();
+                if !self.cut {
+                    self.flush_cells(false);
+                }
+            }
+            if !self.cut && self.cells_sync_due() == Some(Duration::ZERO) {
+                self.flush_cells(false);
             }
             if pty_flags.contains(PollFlags::OUT) {
                 self.flush_input();
@@ -1965,6 +2088,14 @@ impl Owner {
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
         self.compress_pending = true;
         self.cells_dirty = true;
+        if self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
+            if !self.cells_sync_released && self.cells_sync_since.is_none() {
+                self.cells_sync_since = Some(Instant::now());
+            }
+        } else {
+            self.cells_sync_since = None;
+            self.cells_sync_released = false;
+        }
         // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
         // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
         let legacy = self.apply_effects();
@@ -2169,6 +2300,7 @@ impl Owner {
             let stop = s.out.drop_sub_frames(&s.shared);
             s.lag = Some(stop.unwrap_or(s.sent_end));
             s.cells_frame_id = 0;
+            s.cells_baseline.reset();
             s.shared.lagging.store(true, SeqCst);
             // It may have drained already; otherwise written() wakes us when it does.
             self.wake.wake();
@@ -2223,14 +2355,24 @@ impl Owner {
                 if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
-                        None => self.push_live_repaint(i, 0),
+                        None => {
+                            if self.subs[i].mode == Mode::Cells {
+                                self.subs[i].cells_credit = true;
+                            }
+                            self.push_live_repaint(i, 0);
+                        }
                     }
                 }
             } else {
                 if matches!(self.subs[i].mode, Mode::Raw | Mode::Cells) {
                     match self.view_top(i) {
                         Some(top) => self.push_view_repaint(i, top),
-                        None => self.push_live_repaint(i, 0),
+                        None => {
+                            if self.subs[i].mode == Mode::Cells {
+                                self.subs[i].cells_credit = true;
+                            }
+                            self.push_live_repaint(i, 0);
+                        }
                     }
                 } else {
                     let (cols, rows) = self.cols_rows();
@@ -2392,6 +2534,7 @@ impl Owner {
         for s in &mut self.subs {
             if s.mode == Mode::Cells && s.view.is_none() {
                 s.cells_frame_id = 0;
+                s.cells_baseline.reset();
             }
         }
     }
@@ -2405,22 +2548,53 @@ impl Owner {
         }
     }
 
-    /// Flushes any pending PTY updates as one `CELLS` frame (shared zero-copy body) to every
-    /// live `Mode::Cells` subscriber. Called once per `poll()` read burst (zero timers).
-    fn flush_cells(&mut self) {
-        if !self.cells_dirty {
+    /// Single sender for live `CELLS` frames: queues the frame, updates `cells_frame_id` and
+    /// `cells_baseline`, and clears `cells_credit` to `false` (protocol 1.14: every live `CELLS`
+    /// frame sent — paced or forced — uses up credit).
+    fn send_live_cells_frame(
+        &mut self,
+        i: usize,
+        enc: &crate::cells::EncodedCells,
+        baseline: &crate::cells::CellsBaseline,
+    ) -> bool {
+        let next_id = if enc.is_full { 1 } else { self.subs[i].cells_frame_id + 1 };
+        let seq = self.seq;
+        let head = g3d_wire::cells_head(self.tref.handle, seq, next_id, enc.body.len());
+        if self.send(i, false, head, Some(enc.body.clone()), Some(seq)) {
+            let s = &mut self.subs[i];
+            s.cells_frame_id = next_id;
+            s.cells_baseline.clone_from(baseline);
+            s.cells_credit = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Flushes pending screen changes to every eligible live `Mode::Cells` subscriber, paced by
+    /// per-subscriber wire credit (`cells_credit == true`) and held while `DECSET 2026`
+    /// (`SYNC_OUTPUT`) is active (up to `CELLS_SYNC_HOLD_MAX`). When `force` is true (final screen
+    /// before terminal exit/close), both credit and the DEC 2026 hold are bypassed.
+    fn flush_cells(&mut self, force: bool) {
+        if !force && self.cells_sync_holding() {
             return;
         }
-        self.cells_dirty = false;
-        let mut live_indices: Vec<usize> = Vec::new();
+        let mut eligible: Vec<usize> = Vec::new();
+        let mut any_live = false;
         for (i, s) in self.subs.iter().enumerate() {
             if s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none() {
-                live_indices.push(i);
+                any_live = true;
+                if (force || s.cells_credit) && self.cells_sub_has_pending(s) {
+                    eligible.push(i);
+                }
             }
         }
-        if live_indices.is_empty() {
-            if let Some(c) = &mut self.cells {
-                c.invalidate();
+        if eligible.is_empty() {
+            if self.cells_dirty && !any_live {
+                self.cells_dirty = false;
+                if let Some(c) = &mut self.cells {
+                    c.invalidate();
+                }
             }
             return;
         }
@@ -2434,50 +2608,76 @@ impl Owner {
                 }
             }
         }
-        let encoded = {
+        let seq = self.seq;
+        type EncodedList = Vec<(usize, Option<crate::cells::EncodedCells>)>;
+        type CacheEntry = (Option<(u64, u64)>, Option<crate::cells::EncodedCells>);
+        let encode_res: Result<(EncodedList, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            match tracker.update_and_encode_delta(&self.term, self.seq) {
-                Ok(Some(enc)) => enc,
-                Ok(None) => return,
-                Err(e) => {
-                    self.invalidate_cells_live();
-                    self.log_cells_error_once(format!("terminal {}: cells delta encode: {e}", self.tref.id));
-                    return;
+            let mut synced = tracker.sync(&self.term)?;
+            let cur_epoch = synced.epoch();
+            let cur_gen = synced.rev();
+            let mut cache: Vec<CacheEntry> = Vec::new();
+            let mut results: EncodedList = Vec::with_capacity(eligible.len());
+            for &i in &eligible {
+                let s = &self.subs[i];
+                if s.cells_frame_id != 0
+                    && s.cells_baseline.epoch() == cur_epoch
+                    && s.cells_baseline.last_gen() == cur_gen
+                {
+                    continue;
                 }
+                let key = if s.cells_frame_id == 0 { None } else { s.cells_baseline.cache_key(cur_epoch) };
+                let enc = if let Some((_, cached)) = cache.iter().find(|(k, _)| *k == key) {
+                    cached.as_ref().map(|e| crate::cells::EncodedCells { is_full: e.is_full, body: e.body.clone() })
+                } else {
+                    let built = match key {
+                        None => Some(synced.encode_full(seq)?),
+                        Some(_) => synced.encode_delta(&s.cells_baseline, seq)?,
+                    };
+                    let copy =
+                        built.as_ref().map(|e| crate::cells::EncodedCells { is_full: e.is_full, body: e.body.clone() });
+                    cache.push((key, built));
+                    copy
+                };
+                results.push((i, enc));
+            }
+            let cur_baseline = synced.to_baseline();
+            Ok((results, cur_baseline))
+        })();
+        let (results, cur_baseline) = match encode_res {
+            Ok(v) => {
+                self.cells_dirty = false;
+                v
+            }
+            Err(e) => {
+                self.invalidate_cells_live();
+                self.log_cells_error_once(format!("terminal {}: cells delta encode: {e}", self.tref.id));
+                return;
             }
         };
-        if !Self::cells_payload_fits(encoded.body.len()) {
-            let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
-            self.invalidate_cells_live();
-            self.log_cells_error_once(format!(
-                "terminal {}: CELLS frame ({payload_len} B) exceeds max_frame ({} B); dropping frame",
-                self.tref.id,
-                frame::DEFAULT_MAX_FRAME
-            ));
-            return;
-        }
-        self.cells_error_logged = false;
-        let handle = self.tref.handle;
-        let seq = self.seq;
-        let mut need_full: Vec<usize> = Vec::new();
-        for i in live_indices {
-            if encoded.is_full {
-                let head = g3d_wire::cells_head(handle, seq, 1, encoded.body.len());
-                if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
-                    self.subs[i].cells_frame_id = 1;
+        for (i, enc) in results {
+            match enc {
+                None => {
+                    // Intermediate changes cancelled out relative to this subscriber's baseline:
+                    // advance baseline, send nothing, and preserve credit.
+                    self.subs[i].cells_baseline.clone_from(&cur_baseline);
                 }
-            } else if self.subs[i].cells_frame_id == 0 {
-                need_full.push(i);
-            } else {
-                let next_id = self.subs[i].cells_frame_id + 1;
-                let head = g3d_wire::cells_head(handle, seq, next_id, encoded.body.len());
-                if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
-                    self.subs[i].cells_frame_id = next_id;
+                Some(enc) => {
+                    if !Self::cells_payload_fits(enc.body.len()) {
+                        let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(enc.body.len());
+                        self.subs[i].cells_frame_id = 0;
+                        self.subs[i].cells_baseline.reset();
+                        self.log_cells_error_once(format!(
+                            "terminal {}: CELLS frame ({payload_len} B) exceeds max_frame ({} B); dropping frame",
+                            self.tref.id,
+                            frame::DEFAULT_MAX_FRAME
+                        ));
+                        continue;
+                    }
+                    self.cells_error_logged = false;
+                    self.send_live_cells_frame(i, &enc, &cur_baseline);
                 }
             }
-        }
-        if !need_full.is_empty() {
-            self.push_live_cells_full_indices(&need_full);
         }
     }
 
@@ -2485,13 +2685,15 @@ impl Owner {
         self.push_live_cells_full_indices(&[i]);
     }
 
-    /// Encodes one shared `CELLS (FULL)` body and sends it to every ready `Mode::Cells`
-    /// subscriber in `indices` (zeroing `cells_frame_id` for lagging/suspended ones).
+    /// Encodes one shared forced `CELLS (FULL)` body and sends it to every ready `Mode::Cells`
+    /// subscriber in `indices` (does not wait for credit, and clears `cells_credit` to `false` on
+    /// send). Syncs `CellsTracker` once without disturbing other live subscribers' baselines.
     fn push_live_cells_full_indices(&mut self, indices: &[usize]) {
         let mut ready: Vec<usize> = Vec::with_capacity(indices.len());
         for &i in indices {
             if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
                 self.subs[i].cells_frame_id = 0;
+                self.subs[i].cells_baseline.reset();
             } else {
                 ready.push(i);
             }
@@ -2509,20 +2711,31 @@ impl Owner {
                 }
             }
         }
-        let encoded = {
+        let seq = self.seq;
+        let encode_res: Result<(crate::cells::EncodedCells, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            match tracker.encode_live_full(&self.term, self.seq) {
-                Ok(enc) => enc,
-                Err(e) => {
-                    self.invalidate_cells_live();
-                    self.log_cells_error_once(format!("terminal {}: cells full encode: {e}", self.tref.id));
-                    return;
-                }
+            let mut synced = tracker.sync(&self.term)?;
+            let enc = synced.encode_full(seq)?;
+            let cur_baseline = synced.to_baseline();
+            Ok((enc, cur_baseline))
+        })();
+        let (encoded, cur_baseline) = match encode_res {
+            Ok(v) => {
+                self.cells_dirty = false;
+                v
+            }
+            Err(e) => {
+                self.invalidate_cells_live();
+                self.log_cells_error_once(format!("terminal {}: cells full encode: {e}", self.tref.id));
+                return;
             }
         };
         if !Self::cells_payload_fits(encoded.body.len()) {
             let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
-            self.invalidate_cells_live();
+            for i in ready {
+                self.subs[i].cells_frame_id = 0;
+                self.subs[i].cells_baseline.reset();
+            }
             self.log_cells_error_once(format!(
                 "terminal {}: CELLS FULL ({payload_len} B) exceeds max_frame ({} B); dropping frame",
                 self.tref.id,
@@ -2531,18 +2744,14 @@ impl Owner {
             return;
         }
         self.cells_error_logged = false;
-        let handle = self.tref.handle;
-        let seq = self.seq;
         for i in ready {
-            let head = g3d_wire::cells_head(handle, seq, 1, encoded.body.len());
-            if self.send(i, false, head, Some(encoded.body.clone()), Some(seq)) {
-                self.subs[i].cells_frame_id = 1;
-            }
+            self.send_live_cells_frame(i, &encoded, &cur_baseline);
         }
     }
 
     fn push_view_cells(&mut self, i: usize, top: u32) {
         self.subs[i].cells_frame_id = 0;
+        self.subs[i].cells_baseline.reset();
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return;
         }
@@ -2564,6 +2773,7 @@ impl Owner {
         }
         self.cells_error_logged = false;
         let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
+        // A VIEW reply answers a request and leaves `cells_credit` unchanged.
         self.send(i, false, head, Some(encoded.body), Some(self.seq));
     }
 
@@ -2682,23 +2892,23 @@ impl Owner {
     }
 
     /// Makes subscription `i` the owner, with the flow it asked for at subscribe, else
-    /// `block` (or `lossy` while suspended). Any other owner is demoted first.
+    /// `block` (or `lossy` while suspended or in `Mode::Cells`). Any other owner is demoted first.
     fn make_owner(&mut self, i: usize) {
         self.demote_owners(Some(i), None);
         let s = &mut self.subs[i];
         s.role = Role::Own;
-        s.flow = if s.is_suspended() { Flow::Lossy } else { s.want_flow.unwrap_or(Flow::Block) };
+        s.flow = effective_flow(s.mode, Role::Own, s.want_flow, s.is_suspended());
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
     }
 
     /// Reinstates `j` as durable owner with its original `want_flow` preference (or `lossy` while
-    /// suspended) and notifies it.
+    /// suspended or in `Mode::Cells`) and notifies it.
     fn reinstate_owner(&mut self, j: usize) {
         let s = &mut self.subs[j];
         s.role = Role::Own;
-        s.flow = if s.is_suspended() { Flow::Lossy } else { s.want_flow.unwrap_or(Flow::Block) };
+        s.flow = effective_flow(s.mode, Role::Own, s.want_flow, s.is_suspended());
         if s.flow == Flow::Block {
             s.shared.maybe_pause();
         }
@@ -2723,20 +2933,23 @@ impl Owner {
             s.sent_end = self.seq;
             s.lag = None;
             s.cells_frame_id = 0;
+            s.cells_baseline.reset();
+            s.cells_credit = false;
             s.shared.lagging.store(false, SeqCst);
             if was_paused {
                 self.wake.wake();
             }
             self.state_ver += 1;
         } else {
-            // Effective `true -> false`: restore owner's requested flow, bump `state_ver`, send
-            // one authoritative `EVENT state` (`keep: true`) at current `ver`, then a fresh
-            // `REPAINT` (carrying any pending `history_rows` requested while suspended, strictly
-            // ahead of any subsequent `OUTPUT`).
+            // Effective `true -> false`: restore owner's requested flow, reset cells credit to 1,
+            // bump `state_ver`, send one authoritative `EVENT state` (`keep: true`) at current
+            // `ver`, then a fresh `REPAINT` / `CELLS (FULL)` (carrying any pending `history_rows`
+            // requested while suspended, strictly ahead of any subsequent `OUTPUT`).
             let history_rows = {
                 let s = &mut self.subs[i];
-                if s.role == Role::Own {
-                    s.flow = s.want_flow.unwrap_or(Flow::Block);
+                s.flow = effective_flow(s.mode, s.role, s.want_flow, false);
+                if s.mode == Mode::Cells {
+                    s.cells_credit = true;
                 }
                 std::mem::take(&mut s.pending_history_rows)
             };
@@ -2911,17 +3124,23 @@ impl Owner {
                 || std::env::var_os("G3D_TERMD_TEST_RESIZE_FAIL_FILE")
                     .is_some_and(|p| std::path::Path::new(&p).exists()))
         {
-            self.flush_cells();
+            self.flush_cells(false);
             return Err(refused("test hook".into()));
         }
         if let Err(e) = self.term.resize(cols, rows, cw, ch) {
             crate::log(&format!("terminal {}: resize {cols}x{rows}: {e}", self.tref.id));
-            self.flush_cells();
+            self.flush_cells(false);
             return Err(refused(e.to_string()));
         }
         self.cells_dirty = false;
         if let Some(c) = &mut self.cells {
             c.invalidate();
+        }
+        for s in &mut self.subs {
+            if s.mode == Mode::Cells {
+                s.cells_frame_id = 0;
+                s.cells_baseline.reset();
+            }
         }
         if let Some(m) = &self.master {
             let _ = rustix::termios::tcsetwinsize(m, spawn::winsize(cols, rows));
@@ -3011,7 +3230,20 @@ impl Owner {
                     );
                     return false;
                 }
-                let req_flow = s.flow.unwrap_or(if s.role == Role::Own { Flow::Block } else { Flow::Lossy });
+                if s.mode == Mode::Cells && s.flow == Some(Flow::Block) {
+                    self.reply_err_published(
+                        out,
+                        req,
+                        code::BAD_REQUEST,
+                        "mode \"cells\" uses credit pacing and does not accept flow \"block\"",
+                    );
+                    return false;
+                }
+                let req_flow = s.flow.unwrap_or(if s.role == Role::Own && s.mode != Mode::Cells {
+                    Flow::Block
+                } else {
+                    Flow::Lossy
+                });
                 if req_flow == Flow::Block && s.role != Role::Own {
                     self.reply_err_published(
                         out,
@@ -3023,7 +3255,7 @@ impl Owner {
                 }
                 let handle_suspended = s.suspended == Some(true);
                 let is_suspended = handle_suspended || conn_suspended;
-                let flow = if is_suspended { Flow::Lossy } else { req_flow };
+                let flow = effective_flow(s.mode, s.role, s.flow, is_suspended);
                 let if_vacant = s.if_vacant == Some(true);
                 let transient = s.transient == Some(true);
                 if s.role != Role::Own && (if_vacant || transient || s.lease.is_some()) {
@@ -3147,6 +3379,8 @@ impl Owner {
                         0
                     },
                     cells_frame_id: 0,
+                    cells_baseline: crate::cells::CellsBaseline::default(),
+                    cells_credit: s.mode == Mode::Cells,
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
@@ -3734,6 +3968,17 @@ impl Owner {
                     }
                 }
             }
+            TermOp::Credit => {
+                if let Some(i) = self.sub_index(conn)
+                    && self.subs[i].mode == Mode::Cells
+                {
+                    self.subs[i].cells_credit = true;
+                    if !self.cut {
+                        self.flush_cells(false);
+                    }
+                }
+                true
+            }
             TermOp::Key(spec) => {
                 let i = match self.writer(conn, "key") {
                     Ok(i) => i,
@@ -3831,6 +4076,7 @@ impl Owner {
             }
             TermOp::Resume => {
                 self.cut = false;
+                self.flush_cells(false);
                 true
             }
         }
@@ -4666,6 +4912,7 @@ impl Owner {
             cmd.op,
             TermOp::Detach
                 | TermOp::Input(_)
+                | TermOp::Credit
                 | TermOp::Exited(_)
                 | TermOp::Saved { .. }
                 | TermOp::Resume

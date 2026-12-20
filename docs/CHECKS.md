@@ -183,6 +183,21 @@ temporary directory.
   kept across a brain crash, an upgrade and a holder upgrade, a clear kept too; under a hold-2.3
   holder, the brain's only, said in the log, gone after a crash; `busy` during an upgrade's cut in
   `tests/daemon.rs`);
+  packed cell streaming and credit pacing (protocol 1.11/1.12/1.14, `src/cells.rs` unit tests,
+  `g3d-wire` `PROTOCOL.md` `CELLS`/`CREDIT` hex vectors, and `tests/cells.rs`: subscribe/state/CELLS
+  ordering, `HAS_SCROLL` in-place edit preservation, rich styles/wide CJK/ZWJ clusters/OSC 8
+  hyperlinks/OSC 4/10/12 colors/DECSCNM/extended `Modes`, `repaint`/`view`/input-snap/`resize`/
+  `suspend`, lossy lag recovery, oversized `CELLS` drop + shrink recovery, write-only OSC 52
+  clipboard; and 1.14 `CREDIT` (`0x04`) 0/1 pacing — initial and forced `FULL`s not waiting for
+  credit and leaving credit 0, `CREDIT(add > 1)` saturating at 1, quiet `CREDIT` preserving one free
+  send, `EVENT` frames never held at credit 0, fast and slow viewers sharing one per-row generation
+  `CellsTracker` without clearing each other's dirty rows across edits/scrolls/alt-screen round
+  trips/cancelling metadata, final screen flush before `exit`/`closed` at credit 0 and under open
+  `DECSET 2026`, daemon-side `DECSET 2026` hold until `?2026l` plus safety timeout bound, explicit
+  `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber never pausing PTY
+  reads, pre-1.14 `mode: "cells"` refused `unsupported` while `raw`/`none` remain allowed, malformed
+  `CREDIT` payload `ERROR bad_frame` and valid `CREDIT` on non-cells/unknown handles ignored, and
+  flood convergence);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

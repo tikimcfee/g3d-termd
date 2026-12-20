@@ -192,7 +192,8 @@ temporary directory.
   credit and leaving credit 0, `CREDIT(add > 1)` saturating at 1, quiet `CREDIT` preserving one free
   send, `EVENT` frames never held at credit 0, fast and slow viewers sharing one per-row generation
   `CellsTracker` without clearing each other's dirty rows across edits/scrolls/alt-screen round
-  trips/cancelling metadata, final screen flush before `exit`/`closed` at credit 0 and under open
+  trips/cancelling metadata (including three subscribers at distinct and shared baselines served in
+  one `Owner::flush_cells` pass on `DECSET 2026` release and on forced exit), final screen flush before `exit`/`closed` at credit 0 and under open
   `DECSET 2026`, daemon-side `DECSET 2026` hold until `?2026l` plus safety timeout bound, explicit
   `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber never pausing PTY
   reads, pre-1.14 `mode: "cells"` refused `unsupported` while `raw`/`none` remain allowed, malformed

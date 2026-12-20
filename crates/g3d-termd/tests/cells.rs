@@ -1755,3 +1755,181 @@ fn cells_credit_progresses_under_continuous_flood_and_converges() {
     assert!(!frames.is_empty());
     assert!(s.all_text().contains("FLOOD_END_MARKER"));
 }
+
+/// (1.14) Multiple subscribers with DIFFERENT baselines served by ONE `Owner::flush_cells` call:
+/// - Part A (`flush_cells(false)`): a `DECSET 2026` hold ends while `fast` (baseline B1), `slow`
+///   (baseline B0), and `twin` (baseline B0, same as `slow`) all hold credit 1 simultaneously; each
+///   must be encoded against its OWN baseline (distinct scroll deltas `-1` vs `-2` and row edits).
+/// - Part B (`flush_cells(true)`): terminal exits while `fast` (baseline B3) and `slow`/`twin`
+///   (baseline B2) are all at credit 0; the single forced final flush must converge all three
+///   bit-exact before `EVENT exit`.
+#[test]
+fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "5000");
+    });
+    let mut fast = Client::connect(&d.socket, "same-flush-fast").unwrap();
+    let mut slow = Client::connect(&d.socket, "same-flush-slow").unwrap();
+    let mut twin = Client::connect(&d.socket, "same-flush-twin").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "same-flush-ctrl").unwrap();
+    for cli in [&mut fast, &mut slow, &mut twin, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    let gate = d.dir.join("same-flush.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; \
+         printf 'R0\\r\\nR1\\r\\nR2\\r\\nR3\\r\\nR4\\r\\nR5'; \
+         read -r _ < '{g}'; \
+         printf '\\033[4;1HR3_EDITED\\033[6;1HR5\\r\\nR6'; \
+         read -r _ < '{g}'; \
+         printf '\\033[?2026h\\033[4;1HR4_SYNC'; \
+         read -r _ < '{g}'; \
+         printf '\\033[6;1HR6\\r\\nR7\\033[?2026l'; \
+         read -r _ < '{g}'; \
+         printf '\\033[3;1HR4_PRE_EXIT\\033[6;1HR7\\r\\nR8'; \
+         read -r _ < '{g}'; \
+         printf '\\033[6;1HR8\\r\\nEXIT_ROW'; \
+         exit 0",
+        g = gate.display(),
+    );
+    let cr = create(&mut ctrl, "sameflush", &["sh", "-c", &script], 24, 6);
+    let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "sameflush", "R5");
+
+    // Subscribe fast (index 0), slow (index 1), twin (index 2).
+    let _: SubscribeReply = fast.request(Op::Subscribe(sub_cells("sameflush", Role::Own, None, None))).unwrap();
+    let _: SubscribeReply = slow.request(Op::Subscribe(sub_cells("sameflush", Role::Watch, None, None))).unwrap();
+    let _: SubscribeReply = twin.request(Op::Subscribe(sub_cells("sameflush", Role::Watch, None, None))).unwrap();
+
+    let mut qf = FrameQueue::new();
+    let mut qs = FrameQueue::new();
+    let mut qt = FrameQueue::new();
+    let mut sf = MiniScreen::new();
+    let mut ss = MiniScreen::new();
+    let mut st = MiniScreen::new();
+
+    // All three receive initial FULL (baseline B0, credit == 0).
+    let (fi, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (si, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    let (ti, _) = next_cells_no_credit(&mut twin, &mut qt, h);
+    sf.apply(&fi);
+    ss.apply(&si);
+    st.apply(&ti);
+    assert_eq!(sf.all_text(), ss.all_text());
+    assert_eq!(ss.all_text(), st.all_text());
+
+    // Stage 1: only `fast` has credit -> advances to baseline B1 (`R3_EDITED` + scroll 1 -> `R6`),
+    // while `slow` and `twin` remain at baseline B0 and credit 0.
+    fast.credit(h, 1).unwrap();
+    writeln!(gate_fd, "1").unwrap();
+    gate_fd.flush().unwrap();
+    let (f1, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    sf.apply(&f1);
+    assert_eq!(sf.row_text(2), "R3_EDITED");
+    assert_eq!(sf.row_text(5), "R6");
+    let (s_held, _) = sync_and_drain(&mut slow, &mut qs, h);
+    let (t_held, _) = sync_and_drain(&mut twin, &mut qt, h);
+    assert!(s_held.is_empty() && t_held.is_empty());
+
+    // Stage 2: enter DECSET 2026 (`?2026h`) and edit row 3 (`R4_SYNC`). Once daemon holds the
+    // update, credit ALL THREE subscribers and barrier on Op::Sync so all three hold credit == 1
+    // simultaneously with distinct baselines (fast=B1, slow=B0, twin=B0).
+    writeln!(gate_fd, "2").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "sameflush", "R4_SYNC");
+
+    fast.credit(h, 1).unwrap();
+    slow.credit(h, 1).unwrap();
+    twin.credit(h, 1).unwrap();
+    let (fh, _) = sync_and_drain(&mut fast, &mut qf, h);
+    let (sh, _) = sync_and_drain(&mut slow, &mut qs, h);
+    let (th, _) = sync_and_drain(&mut twin, &mut qt, h);
+    assert!(fh.is_empty() && sh.is_empty() && th.is_empty(), "all three must still be held under DECSET 2026");
+
+    // Stage 3: end DECSET 2026 (`?2026l`) after one more scroll (`R7`). A SINGLE `flush_cells(false)`
+    // serves all three subscribers: `fast` needs scroll delta -1, `slow` and `twin` need delta -2
+    // plus `R3_EDITED` and `R6`.
+    writeln!(gate_fd, "3").unwrap();
+    gate_fd.flush().unwrap();
+
+    let (f_rel, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (s_rel, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    let (t_rel, _) = next_cells_no_credit(&mut twin, &mut qt, h);
+    assert!(!f_rel.header.is_full() && !s_rel.header.is_full() && !t_rel.header.is_full());
+    assert_eq!(f_rel.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
+    assert_eq!(s_rel.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
+    assert_eq!(t_rel.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
+    sf.apply(&f_rel);
+    ss.apply(&s_rel);
+    st.apply(&t_rel);
+
+    let want_stage3 = "R2\nR3_EDITED\nR4_SYNC\nR5\nR6\nR7";
+    assert_eq!(sf.all_text(), want_stage3, "fast screen mismatch after single-flush DEC 2026 release");
+    assert_eq!(ss.all_text(), want_stage3, "slow screen diverged from fast in single-flush DEC 2026 release");
+    assert_eq!(st.all_text(), want_stage3, "twin screen diverged from fast in single-flush DEC 2026 release");
+
+    // Part B: diverge `fast` to baseline B3 while `slow`/`twin` stay at baseline B2 (all credit 0),
+    // then exit so a SINGLE `flush_cells(true)` serves all three with distinct baselines.
+    fast.credit(h, 1).unwrap();
+    writeln!(gate_fd, "4").unwrap();
+    gate_fd.flush().unwrap();
+    let (f4, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    sf.apply(&f4);
+    assert_eq!(sf.row_text(1), "R4_PRE_EXIT");
+    assert_eq!(sf.row_text(5), "R8");
+    let (s_held2, _) = sync_and_drain(&mut slow, &mut qs, h);
+    let (t_held2, _) = sync_and_drain(&mut twin, &mut qt, h);
+    assert!(s_held2.is_empty() && t_held2.is_empty());
+
+    writeln!(gate_fd, "5").unwrap();
+    gate_fd.flush().unwrap();
+
+    let drain_to_exit = |cli: &mut Client, q: &mut FrameQueue, screen: &mut MiniScreen| -> Vec<CellsFrame> {
+        let mut frames = Vec::new();
+        let mut saw_exit = false;
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < until, "timed out waiting for exit/closed");
+            let f = q.next_for(cli, h);
+            match f.ty {
+                ty::CELLS => {
+                    assert!(!saw_exit, "final CELLS must precede EVENT exit");
+                    let cf = decode_cells(&f.payload).unwrap();
+                    screen.apply(&cf);
+                    frames.push(cf);
+                }
+                ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
+                    Event::Exit { code, .. } => {
+                        assert_eq!(code, Some(0));
+                        saw_exit = true;
+                    }
+                    Event::Closed { .. } => {
+                        assert!(saw_exit);
+                        return frames;
+                    }
+                    _ => {}
+                },
+                other => panic!("unexpected frame {other:#x}"),
+            }
+        }
+    };
+
+    let f_exit = drain_to_exit(&mut fast, &mut qf, &mut sf);
+    let s_exit = drain_to_exit(&mut slow, &mut qs, &mut ss);
+    let t_exit = drain_to_exit(&mut twin, &mut qt, &mut st);
+    assert_eq!(f_exit.len(), 1);
+    assert_eq!(s_exit.len(), 1);
+    assert_eq!(t_exit.len(), 1);
+    assert_eq!(f_exit[0].scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
+    assert_eq!(s_exit[0].scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
+    assert_eq!(t_exit[0].scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
+
+    let want_exit = "R4_PRE_EXIT\nR5\nR6\nR7\nR8\nEXIT_ROW";
+    assert_eq!(sf.all_text(), want_exit);
+    assert_eq!(ss.all_text(), want_exit, "slow screen diverged from fast in single-flush exit");
+    assert_eq!(st.all_text(), want_exit, "twin screen diverged from fast in single-flush exit");
+}

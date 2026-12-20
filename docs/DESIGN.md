@@ -1777,20 +1777,27 @@ the terminal's **owner thread**, and it does everything that touches the termina
   it when the queue drains below the low mark.
 - **Cells credit pacing (protocol 1.14).** `mode: "cells"` is latest-wins for every role (always
   `flow: "lossy"`, never pauses PTY reads; explicit `flow: "block"` is refused `bad_request`) and
-  paced by per-subscription binary `CREDIT` frames (`0x04`). Each `(terminal, cells subscriber)`
-  holds one `credit` flag (`0` or `1`, saturating at `1`; `1` at subscribe and unsuspend). Every
-  live `CELLS` frame sent — paced or forced (`subscribe`, `repaint`, `view` back to live, `resize`,
-  lag resync, `unsuspend`, final screen before `exit`/`closed`) — clears `credit` to `0`, while
-  `VIEW` replies leave it unchanged. Each `Owner` maintains a single lazy `CellsTracker`
-  (`RenderState` + monotonic `epoch`, `rev`, and per-row `cur_row_gen` preserved across clean
-  scroll shifts) drained once per sync (`RenderState::update` + `Snapshot::clean`), and each cells
-  subscriber carries a small `CellsBaseline` (~400 B) so fast and slow viewers compute exact
-  independent deltas without clearing each other's dirty rows and without any `RenderState::update`
-  work while all viewers have `credit == 0`. Paced flushes hold while `DECSET 2026` (`SYNC_OUTPUT`)
-  is active (bounded to 1 s per active episode) so half-drawn frames spend no credit; `Owner::run`
-  drains its command queue between PTY reads while a cells subscriber is live so an incoming
-  `CREDIT` is not delayed behind a full 8-read burst. Pre-1.14 clients asking for `mode: "cells"`
-  are refused `unsupported` (no compatibility mode).
+  paced by per-subscription binary `CREDIT` frames (`0x04`). Each cells subscription shares one
+  `AtomicBool` grant flag between the connection reader and `Owner`: `ty::CREDIT` sets the flag and
+  wakes the owner thread only on a `false -> true` edge (zero command allocation, zero channel
+  traffic, and zero `publish_subs()` work even under a `CREDIT` flood). Each `(terminal, cells
+  subscriber)` holds one `credit` flag (`0` or `1`, saturating at `1`; reset to `1` at subscribe,
+  unsuspend, and ahead of a lag-resync `FULL`). Every live `CELLS` frame sent — paced or forced
+  (`subscribe`, `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, final screen
+  before `exit`/`closed`) — clears `credit` to `0`, while `VIEW` replies leave it unchanged. On
+  lossy lag, `mode: "cells"` reports only wire bytes of dropped `CELLS` frames (`0` when only events
+  overflowed, never counting held uncredited output). Each `Owner` maintains a single lazy
+  `CellsTracker` (`RenderState` + monotonic `epoch`, `rev`, and per-row `cur_row_gen` preserved
+  across clean scroll shifts) drained once per sync (`RenderState::update` + `Snapshot::clean`), and
+  each cells subscriber carries a small `CellsBaseline` (~400 B) so fast and slow viewers compute
+  exact independent deltas without clearing each other's dirty rows and without any
+  `RenderState::update` work while all viewers have `credit == 0`. Paced flushes hold while
+  `DECSET 2026` (`SYNC_OUTPUT`) is active (observed at PTY read boundaries, bounded to 1 s; frames
+  released past the bound and the final exit screen clear `SYNC_ACTIVE` to `0` so clients do not
+  hold them a second time). `Owner::run` checks the atomic grant flags between PTY reads inside its
+  8-read burst so a fresh `CREDIT` flushes immediately without adding a second command-dispatch
+  site. Pre-1.14 clients asking for `mode: "cells"` are refused `unsupported` (no compatibility
+  mode).
 - The brain forks nothing: programs are started by the holder, which is single-threaded
   ([Spawning a terminal](#spawning-a-terminal)). An owner thread adopts the master fd the
   holder returns. The Pdeathsig trap in the plan (tokio's blocking pool retires the forking

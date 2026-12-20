@@ -334,9 +334,14 @@ fn cells_subscribe_ordering_deltas_scroll_and_mixed_raw_coexistence() {
 
 #[test]
 fn cells_styles_wide_graphemes_colors_reverse_video_hyperlinks_sync_and_modes() {
-    let d = Daemon::start();
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "never");
+    });
     let mut c = Client::connect(&d.socket, "cells-rich").unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut ctrl = Client::connect(&d.socket, "cells-rich-ctrl").unwrap();
+    for cli in [&mut c, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
 
     let gate = d.dir.join("cells-rich.fifo");
     assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
@@ -344,23 +349,25 @@ fn cells_styles_wide_graphemes_colors_reverse_video_hyperlinks_sync_and_modes() 
 
     // Stage 0: styles, wide CJK with colored bg, ZWJ emoji cluster, OSC 8 hyperlink (incl. space),
     // OSC 4/10/12 overrides, DECSCNM (?5h), DECSET 2026 (?2026h), mouse button (?1002h) + sgr (?1006h),
-    // kitty keyboard (> 5 u), bar cursor (DECSCUSR 6).
+    // kitty keyboard (> 5 u), bar cursor (DECSCUSR 6), ending with DONE1 so subscribe captures all
+    // Stage 0 modes (including SYNC_ACTIVE == 1 while the daemon hold is still active, before timeout).
     // Stage 1: reset OSC 110, turn off ?5l and ?2026l, overwrite hyperlink row to clear link.
     let script = format!(
         "stty raw -echo; \
          printf '\\033[1;2;3;4:3;58:5:9;38;2;10;20;30;48;5;4mA\\033[0m'; \
          printf '\\033[41m你好\\033[0m'; \
          printf '👨‍👩‍👧‍👦\\r\\n'; \
-         printf '\\033]8;;https://example.org/x\\033\\\\link \\033]8;;\\033\\\\DONE1\\r\\n'; \
          printf '\\033]4;1;rgb:ff/11/22\\007\\033]10;#aabbcc\\007\\033]12;#010203\\007'; \
          printf '\\033[?5h\\033[?2026h\\033[?1002h\\033[?1006h\\033[>5u\\033[6 q'; \
+         printf '\\033]8;;https://example.org/x\\033\\\\link \\033]8;;\\033\\\\DONE1\\r\\n'; \
          read -r _ < '{g}'; \
          printf '\\033]110\\007\\033[?5l\\033[?2026l\\033[2;1H\\033[2KCLEAN2'; \
          exec sleep 100",
         g = gate.display(),
     );
-    let cr = create(&mut c, "rich", &["sh", "-c", &script], 40, 6);
+    let cr = create(&mut ctrl, "rich", &["sh", "-c", &script], 40, 6);
     let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "rich", "DONE1");
     let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("rich", Role::Own, None, None))).unwrap();
 
     let mut s = MiniScreen::new();
@@ -588,34 +595,36 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
 
     // Flood enough distinct title events + screen lines to fill the Unix socket buffer + 2048 B
-    // lossy queue even under 1.14 credit pacing (CELLS stops at 0 credit, while EVENT state is
-    // never held by credit), guaranteeing `slow` trips real lossy lag before `FLOOD_DONE`.
+    // lossy queue while `slow` is at credit 0 (CELLS frames are held, not dropped, while EVENT
+    // state frames overflow the lossy queue). Verifies:
+    // - D1: `EVENT lagged` reports `dropped == 0` (held uncredited output is never counted as dropped),
+    // - T2: the resync `CELLS (FULL)` leaves credit at 0 so `AFTER_RESYNC` waits for `CREDIT(1)`.
     let script = format!(
-        "stty raw -echo; printf 'READY\\r\\n'; read -r _ < '{}'; \
+        "stty raw -echo; printf 'READY\\r\\n'; read -r _ < '{g}'; \
          i=1; while [ $i -le 12000 ]; do \
            printf '\\033]2;lag_title_%06d_0123456789abcdef\\007F%06d\\r\\n' $i $i; \
            i=$((i+1)); \
          done; \
-         printf '\\033]2;after-lag\\007FLOOD_DONE'; \
+         printf '\\033]2;after-lag\\007FLOOD_DONE\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf 'AFTER_RESYNC\\r\\n'; \
          exec sleep 100",
-        gate.display(),
+        g = gate.display(),
     );
     let cr = create(&mut ctrl, "lag", &["sh", "-c", &script], 80, 24);
     let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "lag", "READY");
 
     let _: SubscribeReply =
         slow.request(Op::Subscribe(sub_cells("lag", Role::Watch, Some(Flow::Lossy), None))).unwrap();
     let mut s = MiniScreen::new();
     let mut q = FrameQueue::new();
-    let until = Instant::now() + Duration::from_secs(10);
-    while !s.all_text().contains("READY") {
-        assert!(Instant::now() < until, "slow never saw READY");
-        let f = q.next_for(&mut slow, h);
-        if f.ty == ty::CELLS {
-            s.apply(&decode_cells(&f.payload).unwrap());
-            slow.credit(h, 1).unwrap();
-        }
-    }
+    // Read initial FULL and deliberately leave `slow` at credit == 0 so zero CELLS frames are
+    // queued or dropped during the flood (only EVENT state frames overflow the lossy queue).
+    let (init_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    assert!(init_f.header.is_full());
+    s.apply(&init_f);
+    assert!(s.all_text().contains("READY"));
 
     // Also subscribe `ctrl` (`Mode::None`) to observe the final title without lagging.
     let sctrl: SubscribeReply = ctrl
@@ -667,7 +676,8 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         }
     }
 
-    // Now drain `slow`: MUST observe EVENT lagged -> EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
+    // Now drain `slow` WITHOUT sending CREDIT: MUST observe EVENT lagged (dropped == 0!) ->
+    // EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
     let mut saw_lagged = false;
     let mut state_after_lagged = false;
     let mut full_after_lagged = false;
@@ -681,7 +691,10 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         match f.ty {
             ty::EVENT => match serde_json::from_slice::<Event>(&f.payload).unwrap() {
                 Event::Lagged { dropped, .. } => {
-                    assert!(dropped > 0);
+                    assert_eq!(
+                        dropped, 0,
+                        "cells subscriber lagging only on events at credit 0 must not count held output as dropped"
+                    );
                     saw_lagged = true;
                     state_after_lagged = false;
                     full_after_lagged = false;
@@ -700,9 +713,6 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
                     full_after_lagged = true;
                 }
                 s.apply(&cf);
-                if !cf.header.is_view() {
-                    slow.credit(h, 1).unwrap();
-                }
             }
             other => panic!("unexpected frame {other:#x}"),
         }
@@ -710,6 +720,27 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     assert!(saw_lagged, "test must genuinely trip lossy lag on Mode::Cells");
     assert!(full_after_lagged, "lagged Mode::Cells sub must receive resync CELLS (FULL)");
     assert!(s.all_text().contains("FLOOD_DONE"));
+
+    // Status error record for `lagged` must likewise say `0 B skipped` (not held PTY bytes).
+    let st: StatusReply = ctrl.request(Op::Status).unwrap();
+    let lag_err = st
+        .status
+        .errors
+        .iter()
+        .find(|e| e.code == "lagged" && e.id.as_deref() == Some("lag"))
+        .expect("lagged error record");
+    assert!(lag_err.message.contains("0 B skipped"), "unexpected lagged error message: {}", lag_err.message);
+
+    // T2: resync FULL must have consumed credit to 0 — further output waits until CREDIT(1).
+    gate_fd.write_all(b"after\n").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "lag", "AFTER_RESYNC");
+    let (held_after_resync, _) = sync_and_drain(&mut slow, &mut q, h);
+    assert!(held_after_resync.is_empty(), "lag resync FULL must leave credit at 0; got {held_after_resync:?}");
+    slow.credit(h, 1).unwrap();
+    let (after_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    s.apply(&after_f);
+    assert!(s.all_text().contains("AFTER_RESYNC"));
 }
 
 #[test]
@@ -1065,9 +1096,11 @@ fn cells_credit_pacing_gates_output_saturates_at_one_and_preserves_free_send_aft
          read -r _ < '{g}'; \
          printf 'AFTER_FORCED_RESIZE\\r\\n'; \
          read -r _ < '{g}'; \
+         printf 'AFTER_UNSUSPEND\\r\\n'; \
+         read -r _ < '{g}'; \
          printf 'AFTER_VIEW_LIVE\\r\\n'; \
          read -r _ < '{g}'; \
-         printf 'SYNC_ORDER_CHECK\\r\\n'; \
+         printf 'AFTER_NOOP_VIEW\\r\\n'; \
          exec sleep 100",
         g = gate.display(),
     );
@@ -1147,13 +1180,34 @@ fn cells_credit_pacing_gates_output_saturates_at_one_and_preserves_free_send_aft
     let (held_after_rep, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(held_after_rep.is_empty(), "forced repaint FULL must leave credit at 0; got {held_after_rep:?}");
 
-    // Forced FULL (Op::Resize) while credit == 0: must NOT wait for credit and leaves credit == 0.
+    // Forced FULL (Op::Resize) while credit == 0: must NOT wait for credit.
     let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 50, rows: 10 })).unwrap();
-    let (rz_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(rz_f.header.is_full());
-    assert_eq!((rz_f.header.cols, rz_f.header.rows), (50, 10));
-    s.apply(&rz_f);
+    let (rz0_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(rz0_f.header.is_full());
+    assert_eq!((rz0_f.header.cols, rz0_f.header.rows), (50, 10));
+    s.apply(&rz0_f);
     assert!(s.all_text().contains("AFTER_FORCED_REPAINT"));
+
+    // T2: isolated Resize while credit == 1 -> MUST consume credit to 0 (verified BEFORE suspend).
+    c.credit(h, 1).unwrap();
+    let (rz_quiet, _) = sync_and_drain(&mut c, &mut q, h);
+    assert!(rz_quiet.is_empty());
+    let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 48, rows: 9 })).unwrap();
+    let (rz1_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(rz1_f.header.is_full());
+    assert_eq!((rz1_f.header.cols, rz1_f.header.rows), (48, 9));
+    s.apply(&rz1_f);
+
+    // Stage 5: output immediately after forced resize MUST be held at credit == 0.
+    writeln!(gate_fd, "5").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "cred", "AFTER_FORCED_RESIZE");
+    let (held_after_rz, _) = sync_and_drain(&mut c, &mut q, h);
+    assert!(held_after_rz.is_empty(), "forced resize FULL must leave credit at 0; got {held_after_rz:?}");
+    c.credit(h, 1).unwrap();
+    let (f5, _) = next_cells_no_credit(&mut c, &mut q, h);
+    s.apply(&f5);
+    assert!(s.all_text().contains("AFTER_FORCED_RESIZE"));
 
     // Suspend -> unsuspend sends forced FULL even from credit == 0, and leaves credit == 0.
     let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(h), all: None, suspended: true })).unwrap();
@@ -1162,58 +1216,58 @@ fn cells_credit_pacing_gates_output_saturates_at_one_and_preserves_free_send_aft
     assert!(un_f.header.is_full());
     s.apply(&un_f);
 
-    // Stage 5: output right after forced unsuspend is also held at credit == 0 until CREDIT arrives.
-    writeln!(gate_fd, "5").unwrap();
+    // Stage 6: output right after forced unsuspend is held at credit == 0 until CREDIT arrives.
+    writeln!(gate_fd, "6").unwrap();
     gate_fd.flush().unwrap();
-    wait_capture_contains(&mut ctrl, "cred", "AFTER_FORCED_RESIZE");
-    let (held_after_rz, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(held_after_rz.is_empty(), "forced unsuspend FULL must leave credit at 0; got {held_after_rz:?}");
+    wait_capture_contains(&mut ctrl, "cred", "AFTER_UNSUSPEND");
+    let (held_after_un, _) = sync_and_drain(&mut c, &mut q, h);
+    assert!(held_after_un.is_empty(), "forced unsuspend FULL must leave credit at 0; got {held_after_un:?}");
     c.credit(h, 1).unwrap();
-    let (f5, _) = next_cells_no_credit(&mut c, &mut q, h);
-    s.apply(&f5);
-    assert!(s.all_text().contains("AFTER_FORCED_RESIZE"));
+    let (f6, _) = next_cells_no_credit(&mut c, &mut q, h);
+    s.apply(&f6);
+    assert!(s.all_text().contains("AFTER_UNSUSPEND"));
 
-    // Scrollback `Op::View` works at credit == 0 (`FULL | VIEW`) and does NOT touch credit.
-    let vr: ViewReply = c.request(Op::View(View { handle: h, delta: Some(2), live: None })).unwrap();
-    assert!(vr.offset > 0);
-    let (vf, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(vf.header.is_full() && vf.header.is_view());
-    // Grant credit == 1 while scrolled back, then `Op::View` again (leaves credit == 1), then
-    // snap back to live (`Op::View { live: true }`): forced live `FULL` arrives and consumes
-    // credit to 0.
-    c.credit(h, 1).unwrap();
+    // T2: Repeated scrollback `Op::View` requests work at credit == 0 (`FULL | VIEW`) without
+    // waiting for credit; returning to live (`Op::View { live: true }`) sends a forced live `FULL`
+    // that consumes credit to 0.
+    let vr1: ViewReply = c.request(Op::View(View { handle: h, delta: Some(2), live: None })).unwrap();
+    assert!(vr1.offset > 0);
+    let (vf1, _) = next_cells_no_credit(&mut c, &mut q, h);
+    assert!(vf1.header.is_full() && vf1.header.is_view());
     let vr2: ViewReply = c.request(Op::View(View { handle: h, delta: Some(2), live: None })).unwrap();
-    assert!(vr2.offset >= vr.offset);
+    assert!(vr2.offset >= vr1.offset);
     let (vf2, _) = next_cells_no_credit(&mut c, &mut q, h);
     assert!(vf2.header.is_full() && vf2.header.is_view());
+    c.credit(h, 1).unwrap();
     let vl: ViewReply = c.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
     assert_eq!(vl.offset, 0);
     let (live_f, _) = next_cells_no_credit(&mut c, &mut q, h);
     assert!(live_f.header.is_full() && !live_f.header.is_view());
     s.apply(&live_f);
 
-    // Stage 6: output after forced `view` back to live is held at credit == 0 until CREDIT arrives.
-    writeln!(gate_fd, "6").unwrap();
+    // Stage 7: output after forced `view` back to live is held at credit == 0 until CREDIT arrives.
+    writeln!(gate_fd, "7").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "cred", "AFTER_VIEW_LIVE");
     let (held_after_view, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(held_after_view.is_empty(), "forced view->live FULL must leave credit at 0; got {held_after_view:?}");
     c.credit(h, 1).unwrap();
-    let (f6, _) = next_cells_no_credit(&mut c, &mut q, h);
-    s.apply(&f6);
+    let (f7, _) = next_cells_no_credit(&mut c, &mut q, h);
+    s.apply(&f7);
     assert!(s.all_text().contains("AFTER_VIEW_LIVE"));
 
-    // Stage 7: when credited, `CELLS` arrives strictly ahead of `Op::Sync` reply after output.
+    // Stage 8: no-op `Op::View { live: true }` while already live at credit == 1 emits no frame
+    // and leaves credit at 1 so the next output arrives without another CREDIT.
     c.credit(h, 1).unwrap();
-    writeln!(gate_fd, "7").unwrap();
+    let vl_noop: ViewReply = c.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
+    assert_eq!(vl_noop.offset, 0);
+    let (noop_cells, _) = sync_and_drain(&mut c, &mut q, h);
+    assert!(noop_cells.is_empty(), "no-op view while live must emit no CELLS");
+    writeln!(gate_fd, "8").unwrap();
     gate_fd.flush().unwrap();
-    wait_capture_contains(&mut ctrl, "cred", "SYNC_ORDER_CHECK");
-    let (sync_cells, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(!sync_cells.is_empty(), "credited CELLS must flush strictly before Op::Sync reply");
-    for cf in &sync_cells {
-        s.apply(cf);
-    }
-    assert!(s.all_text().contains("SYNC_ORDER_CHECK"));
+    let (f8, _) = next_cells_no_credit(&mut c, &mut q, h);
+    s.apply(&f8);
+    assert!(s.all_text().contains("AFTER_NOOP_VIEW"));
 }
 
 /// (1.14) Fast and slow `Mode::Cells` subscribers share one `CellsTracker` without corrupting each
@@ -1371,16 +1425,18 @@ fn cells_final_screen_flushes_before_exit_even_at_zero_credit_and_under_sync() {
 }
 
 /// (1.14) Daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold:
-/// - Part A: holds half-drawn frames without spending credit until `?2026l`, then delivers ONE
-///   complete frame (`SYNC_ACTIVE == 0`).
-/// - Part B: a program that forgets `?2026l` is released after the safety bound with `SYNC_ACTIVE == 1`,
-///   and further writes while stuck flow at credit pace without re-triggering the hold until `?2026l`.
+/// - Part A (bound disabled via `G3D_TERMD_TEST_SYNC_HOLD_MS=never`, zero wall-clock race): holds
+///   half-drawn frames without spending credit until `?2026l`, then delivers ONE complete frame
+///   (`SYNC_ACTIVE == 0`).
+/// - Part B: a program that forgets `?2026l` is released after the safety bound with
+///   `SYNC_ACTIVE == 0` (so downstream clients do not hold it a second time, J1(a)), and further
+///   writes while stuck flow immediately on credit without re-entering the hold (T4) until `?2026l`.
 #[test]
 fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
-    // Part A: normal ?2026h ... ?2026l (use generous hold cap so slow CI never races it).
+    // Part A: normal ?2026h ... ?2026l with timeout bound disabled so slow hosts never race it.
     {
         let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
-            cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "5000");
+            cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "never");
         });
         let mut c = Client::connect(&d.socket, "sync-a").unwrap();
         let mut ctrl = Client::connect(&d.socket, "ctrl-a").unwrap();
@@ -1429,7 +1485,8 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         assert!(s.all_text().contains("HALF_PART_COMPLETE"));
     }
 
-    // Part B: stuck ?2026h (no ?2026l) releases at safety bound with SYNC_ACTIVE == 1.
+    // Part B: stuck ?2026h (no ?2026l) releases at safety bound with SYNC_ACTIVE == 0 (J1(a)),
+    // and stays released (sticky, T4) for subsequent writes until ?2026l.
     {
         let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
             cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "100");
@@ -1468,20 +1525,39 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         writeln!(gate_fd, "1").unwrap();
         gate_fd.flush().unwrap();
         let (f1, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(f1.header.is_sync_active(), "safety-released frame must report SYNC_ACTIVE == 1");
+        assert!(
+            !f1.header.is_sync_active(),
+            "frame released at daemon DEC 2026 bound must NOT carry SYNC_ACTIVE (would cause double client hold)"
+        );
         s.apply(&f1);
         assert!(s.all_text().contains("STUCK_ONE"));
 
-        // Further output while still stuck flows on CREDIT without stalling again.
+        // T4: Further output while still stuck MUST flow immediately on that read (ahead of an
+        // immediate Op::Sync barrier, without re-entering a 100 ms hold) and still clear SYNC_ACTIVE.
         c.credit(h, 1).unwrap();
+        let (q_before_2, _) = sync_and_drain(&mut c, &mut q, h);
+        assert!(q_before_2.is_empty());
         writeln!(gate_fd, "2").unwrap();
         gate_fd.flush().unwrap();
-        let (f2, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(f2.header.is_sync_active());
-        s.apply(&f2);
+        wait_capture_contains(&mut ctrl, "sb", "STUCK_TWO");
+        let (f2_list, _) = sync_and_drain(&mut c, &mut q, h);
+        assert!(!f2_list.is_empty(), "released stuck DEC 2026 must stay sticky and flush STUCK_TWO without re-holding");
+        for f2 in &f2_list {
+            assert!(
+                !f2.header.is_sync_active(),
+                "subsequent frames during released stuck sync must have SYNC_ACTIVE == 0"
+            );
+            s.apply(f2);
+        }
         assert!(s.all_text().contains("STUCK_TWO"));
 
-        // Closing ?2026l clears SYNC_ACTIVE.
+        // Forced repaint while still in the released stuck episode also clears SYNC_ACTIVE.
+        let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
+        let (rep_stuck, _) = next_cells_no_credit(&mut c, &mut q, h);
+        assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active());
+        s.apply(&rep_stuck);
+
+        // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0.
         c.credit(h, 1).unwrap();
         writeln!(gate_fd, "3").unwrap();
         gate_fd.flush().unwrap();
@@ -1494,10 +1570,20 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
 
 /// (1.14) `Mode::Cells` refuses explicit `flow: "block"` with `bad_request`, always runs
 /// latest-wins (`Flow::Lossy`) across `subscribe` and `take`, and a stalled `Role::Own` cells
-/// subscriber never pauses PTY reads or causes lag under a multi-MiB flood.
+/// subscriber whose outbound queue overflows well past `--block-high` (via >400 KiB of state
+/// events) drops lossily and never pauses PTY reads.
 #[test]
 fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
-    let d = Daemon::start_with(&["--idle-exit", "0", "--block-high", "65536", "--block-low", "16384"]);
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--block-high",
+        "65536",
+        "--block-low",
+        "16384",
+        "--lossy-queue",
+        "131072",
+    ]);
     let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
     let mut stalled = stalled_client(&d);
     let mut taker = Client::connect(&d.socket, "taker").unwrap();
@@ -1512,11 +1598,15 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
     let mut done_fd = std::fs::OpenOptions::new().read(true).write(true).open(&done).unwrap();
 
+    // Emit distinct title events on every line so `stalled` genuinely queues > 400 KiB of
+    // EVENT state frames (well past `--block-high 65536` and `--lossy-queue 131072`) even at
+    // credit == 0: under `Flow::Block` this pauses the PTY and stalls the program; under
+    // `Flow::Lossy` it drops lossily and the program finishes immediately.
     let script = format!(
         "stty raw -echo; printf 'READY\\r\\n'; \
          read -r _ < '{g}'; \
          i=1; while [ $i -le 4000 ]; do \
-           printf 'L%05d_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\\r\\n' $i; \
+           printf '\\033]2;noblock_title_%05d_0123456789abcdef\\007L%05d\\r\\n' $i $i; \
            i=$((i+1)); \
          done; \
          printf 'FLOOD_FINISHED\\r\\n'; \
@@ -1556,21 +1646,32 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let (init_f, _) = next_cells_no_credit(&mut stalled, &mut sq, h);
     assert!(init_f.header.is_full());
 
-    // Flood ~320 KiB (> 64 KiB --block-high) while `stalled` reads nothing:
-    // program MUST complete without blocking and `status` MUST stay "live" with 0 lags!
+    // Flood > 400 KiB of state events + lines (> 6x --block-high) while `stalled` reads nothing:
+    // program MUST complete without blocking (poll with 10 s timeout so a reverted Flow::Block
+    // fails cleanly instead of hanging forever) and `stalled` must have genuinely hit lossy drop!
     writeln!(gate_fd, "go").unwrap();
     gate_fd.flush().unwrap();
+    let mut pfds = [rustix::event::PollFd::new(&done_fd, rustix::event::PollFlags::IN)];
+    let ts = rustix::event::Timespec { tv_sec: 10, tv_nsec: 0 };
+    assert_eq!(
+        rustix::event::poll(&mut pfds, Some(&ts)).unwrap(),
+        1,
+        "flood behind stalled cells owner blocked PTY (timed out waiting for program completion)"
+    );
     use std::io::Read;
     let mut buf = [0u8; 8];
     let n = done_fd.read(&mut buf).unwrap();
-    assert!(n > 0, "flood behind stalled cells owner must finish without blocking PTY");
+    assert!(n > 0);
 
     let st2: StatusReply = ctrl.request(Op::Status).unwrap();
     let nb2 = st2.status.terminals.iter().find(|t| t.id == "nb").unwrap();
     assert_eq!(nb2.flow, "live", "stalled cells owner must never block PTY");
     let sub_st = nb2.subscribers.iter().find(|s| s.role == Role::Own).unwrap();
     assert_eq!(sub_st.flow, Flow::Lossy);
-    assert!(!sub_st.lagging && sub_st.lags == 0, "0-credit stalled cells owner must not lag: {sub_st:?}");
+    assert!(
+        sub_st.lagging || sub_st.lags > 0,
+        "stalled owner must have genuinely overflowed its queue (proving Flow::Block would have paused PTY): {sub_st:?}"
+    );
 }
 
 /// (1.14) No compatibility mode for `mode: "cells"`: a client announcing `proto < [1, 14]` in
@@ -1727,6 +1828,172 @@ fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
         let err = bad.read_frame().unwrap_err();
         assert_eq!(err.code(), Some(code::BAD_FRAME), "payload {bad_payload:?}: {err}");
     }
+
+    // J3: a burst flood of 10,000 CREDIT frames saturates in one atomic flag with zero command
+    // backlog, stays responsive, and permits exactly one screen frame on the next output.
+    let gate = d.dir.join("credit-flood.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+    let script = format!(
+        "stty raw -echo; printf 'INIT\\r\\n'; read -r _ < '{g}'; printf 'ONE\\r\\n'; read -r _ < '{g}'; printf 'TWO\\r\\n'; exec sleep 100",
+        g = gate.display(),
+    );
+    let t_cells = create(&mut c, "t-cells", &["sh", "-c", &script], 40, 8);
+    wait_capture_contains(&mut c, "t-cells", "INIT");
+    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("t-cells", Role::Own, None, None))).unwrap();
+    let mut q = FrameQueue::new();
+    let mut s = MiniScreen::new();
+    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, t_cells.handle);
+    s.apply(&init_f);
+
+    let mut flood_bytes = Vec::with_capacity(10_000 * 14);
+    let one_credit = g3d_wire::encode_credit(t_cells.handle, 1);
+    for _ in 0..10_000 {
+        flood_bytes.extend_from_slice(&one_credit);
+    }
+    c.send(&flood_bytes).unwrap();
+    let (quiet_cells, _) = sync_and_drain(&mut c, &mut q, t_cells.handle);
+    assert!(quiet_cells.is_empty());
+
+    writeln!(gate_fd, "1").unwrap();
+    gate_fd.flush().unwrap();
+    let (f1, _) = next_cells_no_credit(&mut c, &mut q, t_cells.handle);
+    s.apply(&f1);
+    assert!(s.all_text().contains("ONE"));
+
+    writeln!(gate_fd, "2").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut c, "t-cells", "TWO");
+    let (held_two, _) = sync_and_drain(&mut c, &mut q, t_cells.handle);
+    assert!(held_two.is_empty(), "10,000 CREDIT frames must saturate at 1 so TWO waits for CREDIT");
+}
+
+/// (1.14, T1) Deterministic FIFO-barrier proof that `Owner::run` checks per-subscription `CREDIT`
+/// grant flags *between* PTY reads inside its 8-read burst: a `CREDIT(1)` arriving after `step 0`
+/// flushes a `CELLS` frame *before* `step 1`'s `read_once` runs (fails red if the mid-burst check
+/// is removed).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn cells_credit_flushes_between_pty_reads_mid_burst() {
+    struct MidBurstGate {
+        entered: std::fs::File,
+        hold_path: std::path::PathBuf,
+        hold: Option<std::fs::File>,
+    }
+    impl MidBurstGate {
+        fn prepare(dir: &std::path::Path, prefix: &str) -> Self {
+            let entered_path = dir.join(format!("{prefix}-entered.fifo"));
+            let hold_path = dir.join(format!("{prefix}-hold.fifo"));
+            assert!(std::process::Command::new("mkfifo").arg(&entered_path).status().unwrap().success());
+            let entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
+            Self { entered, hold_path, hold: None }
+        }
+        fn arm(&mut self) {
+            assert!(self.hold.is_none());
+            assert!(std::process::Command::new("mkfifo").arg(&self.hold_path).status().unwrap().success());
+            let hold = std::fs::OpenOptions::new().read(true).write(true).open(&self.hold_path).unwrap();
+            self.hold = Some(hold);
+        }
+        fn wait_entered(&mut self, secs: u64) {
+            use std::io::Read;
+            let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
+            let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
+            assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for mid-burst gate");
+            let mut mark = [0u8; 2];
+            self.entered.read_exact(&mut mark).unwrap();
+            assert_eq!(&mark, b"h\n");
+        }
+        fn disarm(&mut self) {
+            let _ = std::fs::remove_file(&self.hold_path);
+            self.hold = None;
+        }
+    }
+    impl Drop for MidBurstGate {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+
+    let d = Daemon::start_env(
+        &["--idle-exit", "0"],
+        &[
+            ("G3D_TERMD_TEST_MID_BURST_BEFORE_ENTERED", "mb-before-entered.fifo"),
+            ("G3D_TERMD_TEST_MID_BURST_BEFORE_HOLD", "mb-before-hold.fifo"),
+            ("G3D_TERMD_TEST_MID_BURST_AFTER_ENTERED", "mb-after-entered.fifo"),
+            ("G3D_TERMD_TEST_MID_BURST_AFTER_HOLD", "mb-after-hold.fifo"),
+        ],
+    );
+    let mut before_gate = MidBurstGate::prepare(&d.dir, "mb-before");
+    let mut after_gate = MidBurstGate::prepare(&d.dir, "mb-after");
+
+    let mut c = Client::connect(&d.socket, "midburst-cells").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "midburst-ctrl").unwrap();
+    for cli in [&mut c, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+
+    let gate = d.dir.join("mb-prog.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; printf 'READY\\r\\n'; read -r _ < '{g}'; \
+         i=1; while [ $i -le 4000 ]; do printf 'MID_BURST_%05d\\r\\n' $i; i=$((i+1)); done; \
+         printf 'MID_BURST_DONE\\r\\n'; exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut ctrl, "mb", &["sh", "-c", &script], 40, 8);
+    let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "mb", "READY");
+
+    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("mb", Role::Own, None, None))).unwrap();
+    let mut q = FrameQueue::new();
+    let mut s = MiniScreen::new();
+    // Initial FULL leaves credit == 0.
+    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    s.apply(&init_f);
+    assert!(s.all_text().contains("READY"));
+
+    // Arm both mid-burst gates and release the flood: Owner pauses after step 0's read_once.
+    before_gate.arm();
+    after_gate.arm();
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+    before_gate.wait_entered(10);
+
+    // Send CREDIT(1) while Owner is paused between step 0 and step 1, barrier the connection
+    // reader with Op::List (served off-owner so it proves credit_grant == true before release).
+    c.credit(h, 1).unwrap();
+    let _: ListReply = c.request(Op::List).unwrap();
+    before_gate.disarm();
+
+    // Owner advances to step 1, runs the between-reads credit check, and pauses at after_gate
+    // BEFORE step 1's read_once (and BEFORE the post-burst flush).
+    after_gate.wait_entered(10);
+
+    // Op::Ping is served on the connection task and queued onto c.out strictly AFTER any CELLS
+    // frame queued before after_gate was signaled.
+    let _: Empty = c.request(Op::Ping).unwrap();
+    let mid_cells: Vec<CellsFrame> = c
+        .take_backlog()
+        .into_iter()
+        .filter(|f| f.stream == h && f.ty == ty::CELLS)
+        .map(|f| decode_cells(&f.payload).expect("valid CELLS"))
+        .collect();
+    after_gate.disarm();
+
+    assert!(
+        !mid_cells.is_empty(),
+        "CREDIT arriving after step 0 must flush CELLS before step 1's read_once (mid-burst check)"
+    );
+    for cf in &mid_cells {
+        s.apply(cf);
+    }
+    assert!(s.all_text().contains("MID_BURST_"), "mid-burst frame must carry step-0 output: {:?}", s.all_text());
+
+    // Drain to completion.
+    c.credit(h, 1).unwrap();
+    let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| s.all_text().contains("MID_BURST_DONE"));
 }
 
 /// (1.14) Under a continuous flood, `Owner::run` checks its command queue between PTY reads while
@@ -1766,7 +2033,7 @@ fn cells_credit_progresses_under_continuous_flood_and_converges() {
 #[test]
 fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
-        cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "5000");
+        cmd.env("G3D_TERMD_TEST_SYNC_HOLD_MS", "never");
     });
     let mut fast = Client::connect(&d.socket, "same-flush-fast").unwrap();
     let mut slow = Client::connect(&d.socket, "same-flush-slow").unwrap();

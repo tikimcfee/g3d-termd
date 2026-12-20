@@ -1622,7 +1622,8 @@ Pacing rule (1.14, announced by `proto >= [1, 14]`, no separate `features` token
 - Each `(terminal, cells subscriber)` holds a single `credit` state of `0` or `1` in the daemon.
   Because `cells` is latest-wins, `CREDIT` saturates at `1` (`add` is a `u16` on the wire for
   future windowed streams; for `cells`, any `add >= 1` sets credit to `1`).
-- Credit starts at `1` at `subscribe` and at `unsuspend`.
+- Credit starts at `1` at `subscribe` and at `unsuspend` (and is reset to `1` ahead of a lag-resync
+  `FULL` so a forced `FULL` that cannot be sent never strands the subscriber at `0`).
 - Every live `CELLS` frame sent on the subscription — paced deltas/FULLs and forced FULLs alike
   (the `FULL` answering `subscribe`, `repaint`, `view` back to live, `resize`, lag resync,
   `unsuspend`, and the final screen before `exit`/`closed`) — leaves credit at `0`. Forced frames
@@ -1633,10 +1634,14 @@ Pacing rule (1.14, announced by `proto >= [1, 14]`, no separate `features` token
   sets `credit = 0`. When `credit == 0`, the daemon sends nothing; changes accumulate in the
   terminal's per-row generations until `CREDIT` arrives. If a `CREDIT` arrives while no changes are
   pending, credit stays `1` so the next screen change after a quiet spell goes out immediately.
-- **Synchronized output (`DECSET 2026`):** while `Mode::SYNC_OUTPUT` is active, the daemon holds
-  paced `CELLS` frames (up to a 1 s safety bound per active episode, so a program that never sends
-  `?2026l` cannot freeze a viewer), ensuring half-drawn frames spend no credit. Forced `FULL`
-  frames, the final screen before `exit`/`closed`, and all `EVENT` frames are never held.
+- **Synchronized output (`DECSET 2026`):** while `Mode::SYNC_OUTPUT` is active (observed at PTY
+  read boundaries), the daemon holds paced `CELLS` frames up to a 1 s safety bound so half-drawn
+  frames spend no credit. If the 1 s bound expires while `SYNC_OUTPUT` is still set, the daemon
+  releases the frame — and subsequent frames until `?2026l` clears the mode — with
+  `SYNC_ACTIVE = 0` (the daemon has decided to show them, so clients do not hold them a second
+  time). Forced `FULL` frames sent while the hold is still active (before the bound) still reflect
+  `SYNC_OUTPUT`; the final screen before `exit`/`closed` (sent with `SYNC_ACTIVE = 0`) and all
+  `EVENT` frames are never held.
 - **No compatibility mode:** a `subscribe` with `mode: "cells"` on a connection whose `HELLO.proto`
   was below `[1, 14]` is refused with `unsupported` and a message naming `1.14` to prompt a client
   upgrade. `mode: "raw"` and `mode: "none"` subscriptions are unaffected.
@@ -1752,7 +1757,9 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
   1. one `lagged` event. Its `seq` is the current `seq`, where output resumes. `dropped`
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
      `OUTPUT` you got (0 for `mode: "none"` and for a subscriber scrolled back with `view`,
-     which get no output);
+     which get no output; for `mode: "cells"` (1.14), the wire bytes of dropped `CELLS`
+     frames — `0` when only events overflowed the queue, since uncredited output is held
+     rather than dropped);
   2. (1.10) for `state_events: true` handles: one `EVENT state` (marked keep) at the current `ver`
      (no `ver` increment), strictly ahead of a `REPAINT` (for `mode: "raw"`) or a `CELLS` (`FULL`,
      or `FULL | VIEW` if scrolled back, for `mode: "cells"`) at that `seq`. Because resync restates

@@ -193,12 +193,20 @@ impl CellsTracker {
     /// (`RenderState::update` and `Snapshot::clean`), returning a [`SyncedCells`] view that can
     /// encode any number of per-subscriber `FULL` or delta frames without touching libghostty's
     /// dirty bits again.
-    pub fn sync<'a, 't>(&'a mut self, term: &'t Term) -> Result<SyncedCells<'a, 't>, String> {
+    ///
+    /// When `suppress_sync_active` is `true` (a frame the daemon has decided to release past its
+    /// `DECSET 2026` hold bound, or a terminal's final exit screen), the encoded wire frames carry
+    /// `SYNC_ACTIVE = 0` so downstream clients do not hold them a second time.
+    pub fn sync<'a, 't>(
+        &'a mut self,
+        term: &'t Term,
+        suppress_sync_active: bool,
+    ) -> Result<SyncedCells<'a, 't>, String> {
         let cols = term.cols().map_err(|e| format!("cols: {e}"))?;
         let rows = term.rows().map_err(|e| format!("rows: {e}"))?;
         let alt_screen = matches!(term.active_screen(), Ok(Screen::Alternate));
         let colors = read_color_overrides(term);
-        let sync_active = term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false);
+        let sync_active = !suppress_sync_active && term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false);
         let reverse_video = term.mode(VtMode::REVERSE_COLORS).unwrap_or(false);
 
         let st = &mut self.state;
@@ -1451,14 +1459,14 @@ mod tests {
     use g3d_wire::cells::{decode_cells, encode_cells_payload};
 
     fn sync_full(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> EncodedCells {
-        let mut synced = tracker.sync(term).unwrap();
+        let mut synced = tracker.sync(term, false).unwrap();
         let enc = synced.encode_full(seq).unwrap();
         *base = synced.to_baseline();
         enc
     }
 
     fn sync_delta(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> Option<EncodedCells> {
-        let mut synced = tracker.sync(term).unwrap();
+        let mut synced = tracker.sync(term, false).unwrap();
         let enc = synced.encode_delta(base, seq).unwrap();
         *base = synced.to_baseline();
         enc
@@ -1659,7 +1667,7 @@ mod tests {
 
         term.vt_write(b"R0\r\nR1\r\nR2\r\nR3\r\nR4\r\nR5");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term).unwrap();
+            let mut synced = tracker.sync(&term, false).unwrap();
             let f = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1716,7 +1724,7 @@ mod tests {
 
         term.vt_write(b"hello");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term).unwrap();
+            let mut synced = tracker.sync(&term, false).unwrap();
             let _ = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1817,7 +1825,7 @@ mod tests {
 
         term.vt_write(b"PRIMARY");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term).unwrap();
+            let mut synced = tracker.sync(&term, false).unwrap();
             let _ = synced.encode_full(1).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();

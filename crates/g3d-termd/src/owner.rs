@@ -406,6 +406,11 @@ impl TermRef {
         self.wake.wake();
         Ok(())
     }
+
+    /// Wakes the owner thread without queueing a command (used by `CREDIT` grants).
+    pub fn wake(&self) {
+        self.wake.wake();
+    }
 }
 
 /// A request for the owner thread. It answers `req` on `out` itself (so a reply and the
@@ -424,6 +429,8 @@ pub enum TermOp {
         client: String,
         /// (1.10, feature `suspend`) Connection-wide suspend flag inherited from `Conn`.
         conn_suspended: bool,
+        /// (1.14) Shared saturating credit-grant flag (`Some` for `Mode::Cells`, `None` otherwise).
+        credit: Option<Arc<AtomicBool>>,
     },
     Unsubscribe,
     Take(Box<Take>),
@@ -460,8 +467,6 @@ pub enum TermOp {
     },
     Capture(Capture),
     Input(Vec<u8>),
-    /// (1.14) Client grants screen frame credit (saturates at 1) for a cells subscription.
-    Credit,
     /// (1.2) A key event, encoded here against the terminal's live modes.
     Key(Box<keys::Spec>),
     /// (1.4) A pointer event, encoded here against the terminal's live mouse modes.
@@ -933,6 +938,17 @@ struct ViewState {
     anchor: TrackedGridRef,
 }
 
+/// How a lagging lossy subscriber's dropped-byte count is tracked until its queue drains.
+#[derive(Debug, Clone, Copy)]
+enum LagState {
+    /// `Mode::Raw` / `Mode::None`: `seq` where delivery stopped (`lag_dropped` reports
+    /// `self.seq - from` for live raw subscribers, 0 for `Mode::None` / scrolled-back views).
+    Raw(u64),
+    /// `Mode::Cells`: exact wire bytes of dropped `CELLS` (`Kind::Data`) frames (`0` when only
+    /// events overflowed the queue; uncredited held program output is never counted as dropped).
+    Cells(u64),
+}
+
 struct Sub {
     conn: ConnId,
     client: String,
@@ -948,8 +964,8 @@ struct Sub {
     view: Option<ViewState>,
     /// Where its stream stands after the last data frame queued for it.
     sent_end: u64,
-    /// Lagging (lossy only): where delivery stopped. Resynced once its queue drains.
-    lag: Option<u64>,
+    /// Lagging (lossy only): dropped tracking state. Resynced once its queue drains.
+    lag: Option<LagState>,
     /// (1.9, feature `mouse_grab`) Per-connection mouse encoder (keeps this connection's own
     /// `last_cell` deduplication state so two pointers don't clobber each other).
     mouse: Option<Mouse>,
@@ -970,10 +986,15 @@ struct Sub {
     cells_frame_id: u64,
     /// (1.14) Per-subscriber screen baseline for independent delta encoding against `Owner::cells`.
     cells_baseline: crate::cells::CellsBaseline,
-    /// (1.14) Wire credit (0 or 1) for a live `Mode::Cells` subscriber: `true` at subscribe and
-    /// unsuspend and on `CREDIT`; cleared to `false` by every live `CELLS` frame sent (including
-    /// forced `FULL`s; `VIEW` replies leave it unchanged).
+    /// (1.14) Wire credit (0 or 1) for a live `Mode::Cells` subscriber: `true` at subscribe,
+    /// unsuspend, and ahead of a lag-resync `FULL` (so a forced `FULL` that cannot be sent never
+    /// leaves the subscriber stranded at 0), and on `CREDIT` (drained from `cells_credit_grant`);
+    /// cleared to `false` by every live `CELLS` frame sent (including forced `FULL`s; `VIEW`
+    /// replies leave it unchanged).
     cells_credit: bool,
+    /// (1.14) Socket-set saturating credit grant flag (`Some` for `Mode::Cells`), drained by the
+    /// owner thread via `drain_credit_grants`.
+    cells_credit_grant: Option<Arc<AtomicBool>>,
 }
 
 impl Sub {
@@ -1621,46 +1642,50 @@ impl Owner {
         Some(every.saturating_sub(self.last_snap.elapsed()))
     }
 
-    fn cells_sync_hold_max(&self) -> Duration {
+    /// Safety cap for holding paced `CELLS` frames during an active `DECSET 2026` episode.
+    /// Returns `None` only when armed under `test-hooks` with `G3D_TERMD_TEST_SYNC_HOLD_MS=never`
+    /// (or `none`) so tests verifying hold behavior never race a wall-clock deadline.
+    fn cells_sync_hold_max(&self) -> Option<Duration> {
         #[cfg(feature = "test-hooks")]
         if self.reg.cfg.test_hooks
-            && let Ok(ms) = std::env::var("G3D_TERMD_TEST_SYNC_HOLD_MS")
-            && let Ok(ms) = ms.parse::<u64>()
+            && let Ok(val) = std::env::var("G3D_TERMD_TEST_SYNC_HOLD_MS")
         {
-            return Duration::from_millis(ms);
+            if matches!(val.as_str(), "never" | "none") {
+                return None;
+            }
+            if let Ok(ms) = val.parse::<u64>() {
+                return Some(Duration::from_millis(ms));
+            }
         }
-        CELLS_SYNC_HOLD_MAX
+        Some(CELLS_SYNC_HOLD_MAX)
     }
 
-    fn has_live_cells_sub(&self) -> bool {
-        self.subs.iter().any(|s| s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none())
+    /// Absorbs pending socket-side `CREDIT` grant flags into per-subscriber `cells_credit`.
+    /// Returns `true` if at least one unsuspended cells subscriber was granted.
+    fn drain_credit_grants(&mut self) -> bool {
+        let mut granted = false;
+        for s in &mut self.subs {
+            if let Some(flag) = &s.cells_credit_grant
+                && flag.load(std::sync::atomic::Ordering::Relaxed)
+                && flag.swap(false, SeqCst)
+                && !s.is_suspended()
+            {
+                s.cells_credit = true;
+                granted = true;
+            }
+        }
+        granted
     }
 
     fn cells_sub_has_pending(&self, s: &Sub) -> bool {
         self.cells_dirty || self.cells.as_ref().is_none_or(|t| t.has_pending_for(&s.cells_baseline))
     }
 
-    /// Remaining hold time for a `DECSET 2026` (`SYNC_OUTPUT`) frame while at least one credited
-    /// live cells subscriber has pending screen changes waiting on it.
-    fn cells_sync_due(&self) -> Option<Duration> {
-        if self.cut || self.cells_sync_released {
-            return None;
-        }
-        let since = self.cells_sync_since?;
-        let waiting = self.subs.iter().any(|s| {
-            s.mode == Mode::Cells
-                && s.view.is_none()
-                && !s.is_suspended()
-                && s.lag.is_none()
-                && s.cells_credit
-                && self.cells_sub_has_pending(s)
-        });
-        waiting.then(|| self.cells_sync_hold_max().saturating_sub(since.elapsed()))
-    }
-
-    /// True while `DECSET 2026` (`SYNC_OUTPUT`) is active and within its safety bound, holding
-    /// paced `CELLS` sends so a half-drawn frame spends no credit.
-    fn cells_sync_holding(&mut self) -> bool {
+    /// Single state-transition writer for `DECSET 2026` (`SYNC_OUTPUT`) hold tracking: observes
+    /// the emulator's mode now and returns `true` while paced `CELLS` frames should be held
+    /// (active episode still within its safety bound). Once the bound expires, marks
+    /// `cells_sync_released = true` for the remainder of the episode (until `SYNC_OUTPUT` clears).
+    fn observe_sync_output(&mut self) -> bool {
         if !self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
             self.cells_sync_since = None;
             self.cells_sync_released = false;
@@ -1670,7 +1695,9 @@ impl Owner {
             return false;
         }
         let since = *self.cells_sync_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= self.cells_sync_hold_max() {
+        if let Some(max) = self.cells_sync_hold_max()
+            && since.elapsed() >= max
+        {
             self.cells_sync_released = true;
             self.cells_sync_since = None;
             return false;
@@ -1678,10 +1705,55 @@ impl Owner {
         true
     }
 
+    /// Remaining hold time for a `DECSET 2026` (`SYNC_OUTPUT`) frame while at least one credited
+    /// live cells subscriber has pending screen changes waiting on it.
+    fn cells_sync_due(&self) -> Option<Duration> {
+        if self.cut || self.cells_sync_released {
+            return None;
+        }
+        let max = self.cells_sync_hold_max()?;
+        let since = self.cells_sync_since?;
+        let waiting = self.subs.iter().any(|s| {
+            s.mode == Mode::Cells
+                && s.view.is_none()
+                && !s.is_suspended()
+                && s.lag.is_none()
+                && s.cells_credit
+                && self.cells_sub_has_pending(s)
+        });
+        waiting.then(|| max.saturating_sub(since.elapsed()))
+    }
+
+    /// True while `DECSET 2026` (`SYNC_OUTPUT`) is active and within its safety bound, holding
+    /// paced `CELLS` sends so a half-drawn frame spends no credit.
+    fn cells_sync_holding(&mut self) -> bool {
+        self.observe_sync_output()
+    }
+
     fn run(&mut self) {
         let mut buf = vec![0u8; READ_CHUNK];
         while !self.done {
+            if self.drain_credit_grants() && !self.cut {
+                self.flush_cells(false);
+            }
             while let Ok(cmd) = self.rx.try_recv() {
+                if self.drain_credit_grants()
+                    && !self.cut
+                    && !matches!(
+                        cmd.op,
+                        TermOp::Resize { .. }
+                            | TermOp::Cut { .. }
+                            | TermOp::Suspend { .. }
+                            | TermOp::SuspendConn { .. }
+                            | TermOp::Unsubscribe
+                            | TermOp::Detach
+                            | TermOp::Take(_)
+                            | TermOp::Release { .. }
+                            | TermOp::Subscribe { .. }
+                    )
+                {
+                    self.flush_cells(false);
+                }
                 self.handle(cmd);
                 if self.done {
                     return;
@@ -1755,40 +1827,29 @@ impl Owner {
             }
             if pty_flags.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) && reading {
                 // A few reads per wakeup, then back to commands so resizes and input
-                // aren't starved by a flood. While a cells subscriber is live, check the
-                // command queue between reads so an incoming CREDIT is not delayed behind
-                // a full burst of reads.
+                // aren't starved by a flood. Between reads, poll per-subscription atomic CREDIT
+                // grant flags so a fresh grant flushes immediately instead of waiting behind the
+                // rest of the 8-read burst.
                 for step in 0..8 {
-                    if step > 0 && self.has_live_cells_sub() {
-                        let mut got_cmd = false;
-                        while let Ok(cmd) = self.rx.try_recv() {
-                            got_cmd = true;
-                            if self.cells_dirty
-                                && !self.cut
-                                && !matches!(
-                                    cmd.op,
-                                    TermOp::Credit
-                                        | TermOp::Resize { .. }
-                                        | TermOp::Cut { .. }
-                                        | TermOp::Suspend { .. }
-                                        | TermOp::SuspendConn { .. }
-                                        | TermOp::Unsubscribe
-                                        | TermOp::Detach
-                                )
-                            {
-                                self.flush_cells(false);
-                            }
-                            self.handle(cmd);
-                            if self.done {
-                                return;
-                            }
-                        }
-                        if got_cmd && (!self.reading() || self.exit.is_some()) {
-                            break;
-                        }
+                    if step > 0 && !self.cut && self.drain_credit_grants() {
+                        self.flush_cells(false);
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    if step == 1 {
+                        self.test_hold_at(
+                            "G3D_TERMD_TEST_MID_BURST_AFTER_HOLD",
+                            "G3D_TERMD_TEST_MID_BURST_AFTER_ENTERED",
+                        );
                     }
                     match self.read_once(&mut buf) {
                         Some(true) => {
+                            #[cfg(feature = "test-hooks")]
+                            if step == 0 {
+                                self.test_hold_at(
+                                    "G3D_TERMD_TEST_MID_BURST_BEFORE_HOLD",
+                                    "G3D_TERMD_TEST_MID_BURST_BEFORE_ENTERED",
+                                );
+                            }
                             if !self.reading() {
                                 break;
                             }
@@ -1796,6 +1857,7 @@ impl Owner {
                         _ => break,
                     }
                 }
+                self.drain_credit_grants();
                 if !self.cut {
                     self.flush_cells(false);
                 }
@@ -1986,10 +2048,15 @@ impl Owner {
     /// hold FIFO right before the trailing `publish_subs()` in `Owner::handle`.
     #[cfg(feature = "test-hooks")]
     fn test_hold_before_publish_subs(&self) {
+        self.test_hold_at("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE", "G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn test_hold_at(&self, hold_env: &str, entered_env: &str) {
         if !self.reg.cfg.test_hooks {
             return;
         }
-        let Ok(hold_path) = std::env::var("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE") else {
+        let Ok(hold_path) = std::env::var(hold_env) else {
             return;
         };
         if !std::path::Path::new(&hold_path).exists() {
@@ -1997,7 +2064,7 @@ impl Owner {
         }
         use std::io::{Read, Write};
         use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(ep) = std::env::var("G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE")
+        if let Ok(ep) = std::env::var(entered_env)
             && std::path::Path::new(&ep).exists()
             && let Ok(mut f) = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&ep)
         {
@@ -2088,14 +2155,7 @@ impl Owner {
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
         self.compress_pending = true;
         self.cells_dirty = true;
-        if self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
-            if !self.cells_sync_released && self.cells_sync_since.is_none() {
-                self.cells_sync_since = Some(Instant::now());
-            }
-        } else {
-            self.cells_sync_since = None;
-            self.cells_sync_released = false;
-        }
+        let _ = self.observe_sync_output();
         // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
         // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
         let legacy = self.apply_effects();
@@ -2297,8 +2357,13 @@ impl Owner {
         // causes an empty data queue to trip lag on a large history repaint.
         let droppable = s.shared.droppable_queued.load(SeqCst);
         if s.flow == Flow::Lossy && !keep && droppable > 0 && droppable + len > lossy_max() {
-            let stop = s.out.drop_sub_frames(&s.shared);
-            s.lag = Some(stop.unwrap_or(s.sent_end));
+            let dropped = s.out.drop_sub_frames(&s.shared);
+            s.lag = Some(if s.mode == Mode::Cells {
+                let cur_data = if end.is_some() { len as u64 } else { 0 };
+                LagState::Cells(dropped.data_bytes.saturating_add(cur_data))
+            } else {
+                LagState::Raw(dropped.stop.unwrap_or(s.sent_end))
+            });
             s.cells_frame_id = 0;
             s.cells_baseline.reset();
             s.shared.lagging.store(true, SeqCst);
@@ -2383,11 +2448,19 @@ impl Owner {
         }
     }
 
-    /// The `OUTPUT` / `CELLS` bytes a subscriber lagging since `from` did not get: none for one
-    /// that gets no output (`mode: "none"`, or scrolled back).
-    fn lag_dropped(&self, i: usize, from: u64) -> u64 {
+    /// The `OUTPUT` (raw) or dropped `CELLS` wire bytes (cells) a lagging subscriber did not get:
+    /// none for `mode: "none"`, scrolled-back views, or a paced `mode: "cells"` subscriber that
+    /// lagged only on events while holding uncredited screen updates.
+    fn lag_dropped(&self, i: usize, lag: LagState) -> u64 {
         let s = &self.subs[i];
-        if matches!(s.mode, Mode::Raw | Mode::Cells) && s.view.is_none() { self.seq.saturating_sub(from) } else { 0 }
+        if s.view.is_some() {
+            return 0;
+        }
+        match (s.mode, lag) {
+            (Mode::Raw, LagState::Raw(from)) => self.seq.saturating_sub(from),
+            (Mode::Cells, LagState::Cells(bytes)) => bytes,
+            _ => 0,
+        }
     }
 
     /// The terminal's state as events, for a subscriber that has none of it yet or lost
@@ -2609,11 +2682,12 @@ impl Owner {
             }
         }
         let seq = self.seq;
+        let suppress_sync_active = self.cells_sync_released || force;
         type EncodedList = Vec<(usize, Option<crate::cells::EncodedCells>)>;
         type CacheEntry = (Option<(u64, u64)>, Option<crate::cells::EncodedCells>);
         let encode_res: Result<(EncodedList, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active)?;
             let cur_epoch = synced.epoch();
             let cur_gen = synced.rev();
             let mut cache: Vec<CacheEntry> = Vec::new();
@@ -2712,9 +2786,11 @@ impl Owner {
             }
         }
         let seq = self.seq;
+        let _ = self.observe_sync_output();
+        let suppress_sync_active = self.cells_sync_released;
         let encode_res: Result<(crate::cells::EncodedCells, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active)?;
             let enc = synced.encode_full(seq)?;
             let cur_baseline = synced.to_baseline();
             Ok((enc, cur_baseline))
@@ -2935,6 +3011,9 @@ impl Owner {
             s.cells_frame_id = 0;
             s.cells_baseline.reset();
             s.cells_credit = false;
+            if let Some(flag) = &s.cells_credit_grant {
+                flag.store(false, SeqCst);
+            }
             s.shared.lagging.store(false, SeqCst);
             if was_paused {
                 self.wake.wake();
@@ -3220,7 +3299,7 @@ impl Owner {
     ) -> bool {
         let handle = self.tref.handle;
         match op {
-            TermOp::Subscribe { sub: s, client, conn_suspended } => {
+            TermOp::Subscribe { sub: s, client, conn_suspended, credit } => {
                 if self.sub_index(conn).is_some() {
                     self.reply_err_published(
                         out,
@@ -3239,12 +3318,7 @@ impl Owner {
                     );
                     return false;
                 }
-                let req_flow = s.flow.unwrap_or(if s.role == Role::Own && s.mode != Mode::Cells {
-                    Flow::Block
-                } else {
-                    Flow::Lossy
-                });
-                if req_flow == Flow::Block && s.role != Role::Own {
+                if s.flow == Some(Flow::Block) && s.role != Role::Own {
                     self.reply_err_published(
                         out,
                         req,
@@ -3381,6 +3455,7 @@ impl Owner {
                     cells_frame_id: 0,
                     cells_baseline: crate::cells::CellsBaseline::default(),
                     cells_credit: s.mode == Mode::Cells,
+                    cells_credit_grant: credit,
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that
@@ -3968,17 +4043,6 @@ impl Owner {
                     }
                 }
             }
-            TermOp::Credit => {
-                if let Some(i) = self.sub_index(conn)
-                    && self.subs[i].mode == Mode::Cells
-                {
-                    self.subs[i].cells_credit = true;
-                    if !self.cut {
-                        self.flush_cells(false);
-                    }
-                }
-                true
-            }
             TermOp::Key(spec) => {
                 let i = match self.writer(conn, "key") {
                     Ok(i) => i,
@@ -4076,6 +4140,7 @@ impl Owner {
             }
             TermOp::Resume => {
                 self.cut = false;
+                self.drain_credit_grants();
                 self.flush_cells(false);
                 true
             }
@@ -4912,7 +4977,6 @@ impl Owner {
             cmd.op,
             TermOp::Detach
                 | TermOp::Input(_)
-                | TermOp::Credit
                 | TermOp::Exited(_)
                 | TermOp::Saved { .. }
                 | TermOp::Resume

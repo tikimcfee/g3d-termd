@@ -199,6 +199,16 @@ impl Default for ConnOut {
     }
 }
 
+/// What [`ConnOut::drop_sub_frames`] removed from a subscription's queue.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DropResult {
+    /// `prev_end` of the first `Kind::Data` frame dropped, or `None` when only events were dropped.
+    pub stop: Option<u64>,
+    /// Total wire bytes of dropped `Kind::Data` frames (`OUTPUT` / `REPAINT` / `CELLS`), excluding
+    /// `Kind::Event` frames.
+    pub data_bytes: u64,
+}
+
 impl ConnOut {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -232,18 +242,20 @@ impl ConnOut {
     }
 
     /// Removes a subscription's queued frames, all but `Keep` ones. Frames the writer has
-    /// already taken still go out. Returns where the subscriber's stream stops: the
-    /// `prev_end` of the first `Data` frame dropped, or `None` when none was.
-    pub fn drop_sub_frames(&self, sub: &Arc<SubShared>) -> Option<u64> {
+    /// already taken still go out. Returns where the subscriber's stream stops (the
+    /// `prev_end` of the first `Data` frame dropped) and the wire bytes of dropped `Data` frames.
+    pub fn drop_sub_frames(&self, sub: &Arc<SubShared>) -> DropResult {
         let mut q = self.q.lock().unwrap();
-        let mut stop = None;
+        let mut res = DropResult::default();
         let mut freed = 0usize;
         q.items.retain(|it| {
             let mine = it.sub.as_ref().is_some_and(|s| Arc::ptr_eq(s, sub)) && it.kind != Kind::Keep;
             if mine {
-                freed += it.len();
+                let n = it.len();
+                freed += n;
                 if let Kind::Data { prev_end } = it.kind {
-                    stop.get_or_insert(prev_end);
+                    res.stop.get_or_insert(prev_end);
+                    res.data_bytes = res.data_bytes.saturating_add(n as u64);
                 }
             }
             !mine
@@ -252,7 +264,7 @@ impl ConnOut {
         if freed > 0 {
             sub.written(freed, freed);
         }
-        stop
+        res
     }
 
     /// Stops the queue now: queued frames are discarded and later pushes ignored.

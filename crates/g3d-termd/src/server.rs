@@ -814,7 +814,9 @@ fn no_descriptors(srv: &Server) -> Vec<u8> {
 
 struct SubEntry {
     term: Arc<TermRef>,
-    mode: Mode,
+    /// (1.14) Shared saturating credit-grant flag for `Mode::Cells` subscriptions (`None` for
+    /// `raw`/`none`). Socket sets `true` and wakes `term` only on a `false -> true` edge.
+    credit: Option<Arc<AtomicBool>>,
 }
 
 struct Conn {
@@ -1020,12 +1022,10 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
                 );
             }
             if let Some(entry) = c.subs.get(&f.stream)
-                && entry.mode == Mode::Cells
+                && let Some(credit) = &entry.credit
+                && !credit.swap(true, SeqCst)
             {
-                let cmd = Cmd { conn: c.id, out: c.out.clone(), req: 0, op: TermOp::Credit, done: None };
-                if entry.term.send(cmd).is_err() {
-                    c.subs.remove(&f.stream);
-                }
+                entry.term.wake();
             }
             Flow::Continue
         }
@@ -1241,6 +1241,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if c.subs.contains_key(&t.handle) {
                 reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
             } else {
+                let credit = (mode == Mode::Cells).then(|| Arc::new(AtomicBool::new(false)));
                 let (tx, rx) = oneshot::channel();
                 let cmd = Cmd {
                     conn: c.id,
@@ -1250,6 +1251,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                         sub: Box::new(s),
                         client: c.client.clone(),
                         conn_suspended: c.conn_suspended,
+                        credit: credit.clone(),
                     },
                     done: Some(tx),
                 };
@@ -1262,7 +1264,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 } else {
                     match rx.await {
                         Ok(true) => {
-                            c.subs.insert(t.handle, SubEntry { term: t, mode });
+                            c.subs.insert(t.handle, SubEntry { term: t, credit });
                         }
                         Ok(false) => {}
                         Err(_) => {

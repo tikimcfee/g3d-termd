@@ -187,18 +187,24 @@ temporary directory.
   `g3d-wire` `PROTOCOL.md` `CELLS`/`CREDIT` hex vectors, and `tests/cells.rs`: subscribe/state/CELLS
   ordering, `HAS_SCROLL` in-place edit preservation, rich styles/wide CJK/ZWJ clusters/OSC 8
   hyperlinks/OSC 4/10/12 colors/DECSCNM/extended `Modes`, `repaint`/`view`/input-snap/`resize`/
-  `suspend`, lossy lag recovery, oversized `CELLS` drop + shrink recovery, write-only OSC 52
-  clipboard; and 1.14 `CREDIT` (`0x04`) 0/1 pacing — initial and forced `FULL`s not waiting for
-  credit and leaving credit 0, `CREDIT(add > 1)` saturating at 1, quiet `CREDIT` preserving one free
-  send, `EVENT` frames never held at credit 0, fast and slow viewers sharing one per-row generation
-  `CellsTracker` without clearing each other's dirty rows across edits/scrolls/alt-screen round
-  trips/cancelling metadata (including three subscribers at distinct and shared baselines served in
-  one `Owner::flush_cells` pass on `DECSET 2026` release and on forced exit), final screen flush before `exit`/`closed` at credit 0 and under open
-  `DECSET 2026`, daemon-side `DECSET 2026` hold until `?2026l` plus safety timeout bound, explicit
-  `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber never pausing PTY
-  reads, pre-1.14 `mode: "cells"` refused `unsupported` while `raw`/`none` remain allowed, malformed
-  `CREDIT` payload `ERROR bad_frame` and valid `CREDIT` on non-cells/unknown handles ignored, and
-  flood convergence);
+  `suspend`, lossy lag recovery (including `dropped == 0` when only events overflow at credit 0 and
+  resync `FULL` consuming credit to 0), oversized `CELLS` drop + shrink recovery, write-only OSC 52
+  clipboard; and 1.14 `CREDIT` (`0x04`) 0/1 pacing — initial and isolated forced `FULL`s (`repaint`,
+  `resize`, `unsuspend`, `view` back to live, lag resync) not waiting for credit and leaving credit
+  0, repeated `FULL | VIEW` replies at credit 0 and no-op `view` preserving live credit,
+  `CREDIT(add > 1)` and a 10,000-frame `CREDIT` burst saturating at 1, quiet `CREDIT` preserving
+  one free send, `EVENT` frames never held at credit 0, fast and slow viewers sharing one per-row
+  generation `CellsTracker` without clearing each other's dirty rows across edits/scrolls/alt-screen
+  round trips/cancelling metadata (including three subscribers at distinct and shared baselines
+  served in one `Owner::flush_cells` pass on `DECSET 2026` release and on forced exit), final screen
+  flush before `exit`/`closed` at credit 0 and under open `DECSET 2026`, daemon-side `DECSET 2026`
+  hold until `?2026l` (with timeout disabled under `test-hooks` to eliminate wall-clock races) plus
+  safety timeout bound clearing `SYNC_ACTIVE` to `0` and staying sticky until `?2026l`, explicit
+  `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber overflowing >400 KiB
+  of state events past `--block-high` dropping lossily without pausing PTY reads, pre-1.14
+  `mode: "cells"` refused `unsupported` while `raw`/`none` remain allowed, malformed `CREDIT`
+  payload `ERROR bad_frame` and valid `CREDIT` on non-cells/unknown handles ignored, FIFO-barrier
+  proof that `Owner::run` flushes a mid-burst `CREDIT` between PTY reads, and flood convergence);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

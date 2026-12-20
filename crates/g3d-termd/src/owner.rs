@@ -995,6 +995,10 @@ struct Sub {
     /// (1.14) Socket-set saturating credit grant flag (`Some` for `Mode::Cells`), drained by the
     /// owner thread via `drain_credit_grants`.
     cells_credit_grant: Option<Arc<AtomicBool>>,
+    /// (1.14) Last `Owner::cells_sync_epoch` delivered to this subscriber on a live `CELLS` frame
+    /// (persists across `cells_baseline.reset()` on resize/repaint/suspend/lag/view; `USES_SYNC`
+    /// is set iff `self.cells_sync_epoch != owner.cells_sync_epoch`).
+    cells_sync_epoch: u64,
 }
 
 impl Sub {
@@ -1138,9 +1142,13 @@ struct Owner {
     /// (1.14) True once the 1 s DEC 2026 safety bound fired while `VtMode::SYNC_OUTPUT` stayed on;
     /// cleared when `VtMode::SYNC_OUTPUT` turns off.
     cells_sync_released: bool,
-    /// (1.14) Sticky per terminal: true once the daemon has seen a `DECSET 2026` update open on
-    /// this terminal; emitted as `cells_flags::USES_SYNC` on every `CELLS` frame from then on.
-    cells_uses_sync: bool,
+    /// (1.14) Monotonic per-terminal count of observed `DECSET 2026` openings (bumped on each
+    /// open via `MouseResetScanner` or a `false -> true` edge in `observe_sync_output`). A live
+    /// `CELLS` frame carries `cells_flags::USES_SYNC` iff `sub.cells_sync_epoch != cells_sync_epoch`.
+    cells_sync_epoch: u64,
+    /// (1.14) Last observed `VtMode::SYNC_OUTPUT` state so `observe_sync_output` only bumps
+    /// `cells_sync_epoch` on a `false -> true` edge (not repeatedly while stuck open).
+    cells_sync_was_on: bool,
 }
 
 /// A paste streaming into the program, chunk by chunk, under the input buffer's flow control.
@@ -1525,12 +1533,14 @@ impl Owner {
             cells_error_logged: false,
             cells_sync_since: None,
             cells_sync_released: false,
-            cells_uses_sync: false,
+            cells_sync_epoch: 0,
+            cells_sync_was_on: false,
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
         if o.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
-            o.cells_uses_sync = true;
+            o.cells_sync_epoch = 1;
+            o.cells_sync_was_on = true;
         }
         {
             let st = &o.tref.stats;
@@ -1685,7 +1695,9 @@ impl Owner {
     }
 
     fn cells_sub_has_pending(&self, s: &Sub) -> bool {
-        self.cells_dirty || self.cells.as_ref().is_none_or(|t| t.has_pending_for(&s.cells_baseline))
+        self.cells_dirty
+            || s.cells_sync_epoch != self.cells_sync_epoch
+            || self.cells.as_ref().is_none_or(|t| t.has_pending_for(&s.cells_baseline))
     }
 
     /// Single state-transition writer for `DECSET 2026` (`SYNC_OUTPUT`) hold tracking: observes
@@ -1696,9 +1708,13 @@ impl Owner {
         if !self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
             self.cells_sync_since = None;
             self.cells_sync_released = false;
+            self.cells_sync_was_on = false;
             return false;
         }
-        self.cells_uses_sync = true;
+        if !self.cells_sync_was_on {
+            self.cells_sync_was_on = true;
+            self.cells_sync_epoch = self.cells_sync_epoch.saturating_add(1);
+        }
         if self.cells_sync_released {
             return false;
         }
@@ -1735,11 +1751,13 @@ impl Owner {
     fn run(&mut self) {
         let mut buf = vec![0u8; READ_CHUNK];
         while !self.done {
-            // Drain grants before commands, pre-flush ahead of ordered non-excluded commands (e.g.
-            // `Sync`), and flush any grant absorbed before an excluded command once the batch ends
-            // so a shown terminal can never be left stale after `Subscribe`/`Take`/`Resize`/etc.
+            // Drain grants before EVERY command so a forced FULL (Resize, Take/Release resize,
+            // owner Subscribe with size, Unsuspend) consumes a prior grant instead of leaving it
+            // pending for an unpaced follow-up frame (N1); pre-flush only ahead of non-excluded
+            // commands, and flush any remaining pending grants once the batch finishes (R1).
             let mut credit_pending = self.drain_credit_grants();
             while let Ok(cmd) = self.rx.try_recv() {
+                credit_pending |= self.drain_credit_grants();
                 let excluded = matches!(
                     cmd.op,
                     TermOp::Resize { .. }
@@ -1752,12 +1770,9 @@ impl Owner {
                         | TermOp::Release { .. }
                         | TermOp::Subscribe { .. }
                 );
-                if !excluded {
-                    credit_pending |= self.drain_credit_grants();
-                    if credit_pending && !self.cut {
-                        self.flush_cells(false);
-                        credit_pending = false;
-                    }
+                if !excluded && credit_pending && !self.cut {
+                    self.flush_cells(false);
+                    credit_pending = false;
                 }
                 self.handle(cmd);
                 if self.done {
@@ -2148,7 +2163,8 @@ impl Owner {
         self.term.vt_write(&chunk);
         let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
         if self.mouse_reset.take_sync_opened() {
-            self.cells_uses_sync = true;
+            self.cells_sync_epoch = self.cells_sync_epoch.saturating_add(1);
+            self.cells_sync_was_on = self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false);
         }
         let tracking = self.term.is_mouse_tracking().unwrap_or(false);
         self.sync_mouse_reset_scanner();
@@ -2633,14 +2649,15 @@ impl Owner {
         }
     }
 
-    /// Single sender for live `CELLS` frames: queues the frame, updates `cells_frame_id` and
-    /// `cells_baseline`, and clears `cells_credit` to `false` (protocol 1.14: every live `CELLS`
-    /// frame sent — paced or forced — uses up credit).
+    /// Single sender for live `CELLS` frames: queues the frame, updates `cells_frame_id`,
+    /// `cells_baseline`, and `cells_sync_epoch`, and clears `cells_credit` to `false` (protocol
+    /// 1.14: every live `CELLS` frame sent — paced or forced — uses up credit).
     fn send_live_cells_frame(
         &mut self,
         i: usize,
         enc: &crate::cells::EncodedCells,
         baseline: &crate::cells::CellsBaseline,
+        sync_epoch: u64,
     ) -> bool {
         let next_id = if enc.is_full { 1 } else { self.subs[i].cells_frame_id + 1 };
         let seq = self.seq;
@@ -2649,6 +2666,7 @@ impl Owner {
             let s = &mut self.subs[i];
             s.cells_frame_id = next_id;
             s.cells_baseline.clone_from(baseline);
+            s.cells_sync_epoch = sync_epoch;
             s.cells_credit = false;
             true
         } else {
@@ -2695,31 +2713,35 @@ impl Owner {
         }
         let seq = self.seq;
         let suppress_sync_active = self.cells_sync_released || force;
-        let uses_sync = self.cells_uses_sync;
+        let cur_sync_epoch = self.cells_sync_epoch;
         type EncodedList = Vec<(usize, Option<crate::cells::EncodedCells>)>;
-        type CacheEntry = (Option<(u64, u64)>, Option<crate::cells::EncodedCells>);
+        type CacheKey = (Option<(u64, u64)>, bool);
+        type CacheEntry = (CacheKey, Option<crate::cells::EncodedCells>);
         let encode_res: Result<(EncodedList, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term, suppress_sync_active, uses_sync)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active, cur_sync_epoch)?;
             let cur_epoch = synced.epoch();
             let cur_gen = synced.rev();
             let mut cache: Vec<CacheEntry> = Vec::new();
             let mut results: EncodedList = Vec::with_capacity(eligible.len());
             for &i in &eligible {
                 let s = &self.subs[i];
+                let sub_uses_sync = s.cells_sync_epoch != cur_sync_epoch;
                 if s.cells_frame_id != 0
+                    && !sub_uses_sync
                     && s.cells_baseline.epoch() == cur_epoch
                     && s.cells_baseline.last_gen() == cur_gen
                 {
                     continue;
                 }
-                let key = if s.cells_frame_id == 0 { None } else { s.cells_baseline.cache_key(cur_epoch) };
+                let base_key = if s.cells_frame_id == 0 { None } else { s.cells_baseline.cache_key(cur_epoch) };
+                let key = (base_key, sub_uses_sync);
                 let enc = if let Some((_, cached)) = cache.iter().find(|(k, _)| *k == key) {
                     cached.as_ref().map(|e| crate::cells::EncodedCells { is_full: e.is_full, body: e.body.clone() })
                 } else {
-                    let built = match key {
-                        None => Some(synced.encode_full(seq)?),
-                        Some(_) => synced.encode_delta(&s.cells_baseline, seq)?,
+                    let built = match base_key {
+                        None => Some(synced.encode_full(seq, sub_uses_sync)?),
+                        Some(_) => synced.encode_delta(&s.cells_baseline, seq, sub_uses_sync)?,
                     };
                     let copy =
                         built.as_ref().map(|e| crate::cells::EncodedCells { is_full: e.is_full, body: e.body.clone() });
@@ -2762,7 +2784,7 @@ impl Owner {
                         continue;
                     }
                     self.cells_error_logged = false;
-                    self.send_live_cells_frame(i, &enc, &cur_baseline);
+                    self.send_live_cells_frame(i, &enc, &cur_baseline, cur_sync_epoch);
                 }
             }
         }
@@ -2772,9 +2794,10 @@ impl Owner {
         self.push_live_cells_full_indices(&[i]);
     }
 
-    /// Encodes one shared forced `CELLS (FULL)` body and sends it to every ready `Mode::Cells`
-    /// subscriber in `indices` (does not wait for credit, and clears `cells_credit` to `false` on
-    /// send). Syncs `CellsTracker` once without disturbing other live subscribers' baselines.
+    /// Encodes forced `CELLS (FULL)` bodies (at most two: `USES_SYNC = 0` and `USES_SYNC = 1`)
+    /// and sends them to every ready `Mode::Cells` subscriber in `indices` (does not wait for
+    /// credit, and clears `cells_credit` to `false` on send). Syncs `CellsTracker` once without
+    /// disturbing other live subscribers' baselines.
     fn push_live_cells_full_indices(&mut self, indices: &[usize]) {
         let mut ready: Vec<usize> = Vec::with_capacity(indices.len());
         for &i in indices {
@@ -2801,15 +2824,19 @@ impl Owner {
         let seq = self.seq;
         let _ = self.observe_sync_output();
         let suppress_sync_active = self.cells_sync_released;
-        let uses_sync = self.cells_uses_sync;
-        let encode_res: Result<(crate::cells::EncodedCells, crate::cells::CellsBaseline), String> = (|| {
+        let cur_sync_epoch = self.cells_sync_epoch;
+        let need_plain = ready.iter().any(|&i| self.subs[i].cells_sync_epoch == cur_sync_epoch);
+        let need_sync = ready.iter().any(|&i| self.subs[i].cells_sync_epoch != cur_sync_epoch);
+        type FullPair = (Option<crate::cells::EncodedCells>, Option<crate::cells::EncodedCells>);
+        let encode_res: Result<(FullPair, crate::cells::CellsBaseline), String> = (|| {
             let tracker = self.cells.as_mut().expect("initialized above");
-            let mut synced = tracker.sync(&self.term, suppress_sync_active, uses_sync)?;
-            let enc = synced.encode_full(seq)?;
+            let mut synced = tracker.sync(&self.term, suppress_sync_active, cur_sync_epoch)?;
+            let enc_plain = need_plain.then(|| synced.encode_full(seq, false)).transpose()?;
+            let enc_sync = need_sync.then(|| synced.encode_full(seq, true)).transpose()?;
             let cur_baseline = synced.to_baseline();
-            Ok((enc, cur_baseline))
+            Ok(((enc_plain, enc_sync), cur_baseline))
         })();
-        let (encoded, cur_baseline) = match encode_res {
+        let ((enc_plain, enc_sync), cur_baseline) = match encode_res {
             Ok(v) => {
                 self.cells_dirty = false;
                 v
@@ -2820,22 +2847,26 @@ impl Owner {
                 return;
             }
         };
-        if !Self::cells_payload_fits(encoded.body.len()) {
-            let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
-            for i in ready {
+        for i in ready {
+            let sub_uses_sync = self.subs[i].cells_sync_epoch != cur_sync_epoch;
+            let encoded = if sub_uses_sync {
+                enc_sync.as_ref().expect("encoded when needed")
+            } else {
+                enc_plain.as_ref().expect("encoded when needed")
+            };
+            if !Self::cells_payload_fits(encoded.body.len()) {
+                let payload_len = g3d_wire::CELLS_PREFIX_LEN.saturating_add(encoded.body.len());
                 self.subs[i].cells_frame_id = 0;
                 self.subs[i].cells_baseline.reset();
+                self.log_cells_error_once(format!(
+                    "terminal {}: CELLS FULL ({payload_len} B) exceeds max_frame ({} B); dropping frame",
+                    self.tref.id,
+                    frame::DEFAULT_MAX_FRAME
+                ));
+                continue;
             }
-            self.log_cells_error_once(format!(
-                "terminal {}: CELLS FULL ({payload_len} B) exceeds max_frame ({} B); dropping frame",
-                self.tref.id,
-                frame::DEFAULT_MAX_FRAME
-            ));
-            return;
-        }
-        self.cells_error_logged = false;
-        for i in ready {
-            self.send_live_cells_frame(i, &encoded, &cur_baseline);
+            self.cells_error_logged = false;
+            self.send_live_cells_frame(i, encoded, &cur_baseline, cur_sync_epoch);
         }
     }
 
@@ -2845,7 +2876,7 @@ impl Owner {
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return;
         }
-        let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top, self.cells_uses_sync) {
+        let encoded = match crate::cells::encode_view_cells(&self.term, self.seq, top) {
             Ok(enc) => enc,
             Err(e) => {
                 self.log_cells_error_once(format!("terminal {}: cells view encode: {e}", self.tref.id));
@@ -3470,6 +3501,7 @@ impl Owner {
                     cells_baseline: crate::cells::CellsBaseline::default(),
                     cells_credit: s.mode == Mode::Cells,
                     cells_credit_grant: credit,
+                    cells_sync_epoch: 0,
                 });
                 let i = old_len;
                 // Publish `TermInfo.owner` and counts before queuing events so a subscriber that

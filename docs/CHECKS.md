@@ -201,15 +201,19 @@ temporary directory.
   and on forced exit), final screen flush before `exit`/`closed` at credit 0 and under open
   `DECSET 2026` (asserting `SYNC_ACTIVE == 0` and `USES_SYNC == 1`), daemon-side `DECSET 2026` hold
   until `?2026l` (with timeout disabled under `test-hooks` to eliminate wall-clock races) plus
-  safety timeout bound clearing `SYNC_ACTIVE` to `0` and staying sticky until `?2026l`, sticky
-  `USES_SYNC` (`0x80`) latched on single-chunk `?2026h...?2026l` (not spoofable via OSC strings)
-  and carried on all subsequent deltas, repaints, `VIEW`s, and late subscribers, explicit
+  safety timeout bound clearing `SYNC_ACTIVE` to `0` and staying sticky until `?2026l`, per-episode
+  `USES_SYNC` (`0x80`) set only on a subscriber's live frame after a `DECSET 2026` open (including
+  single-chunk `?2026h...?2026l`, scanner unit tests covering split chunks/multi-param/24-param
+  cap/non-private/OSC/DCS, `0` on subsequent plain deltas/repaints/`VIEW`s so client clear backoff
+  is never re-latched, `1` again on the next `?2026h` episode, and per-subscriber independence for
+  fast vs slow viewers), explicit
   `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber overflowing >400 KiB
   of state events past `--block-high` dropping lossily without pausing PTY reads, pre-1.14
   `mode: "cells"` refused `unsupported` while `raw`/`none` remain allowed, malformed `CREDIT`
   payload `ERROR bad_frame` and valid `CREDIT` on non-cells/unknown handles ignored, FIFO-barrier
-  proofs that `Owner::run` flushes a mid-burst `CREDIT` between PTY reads and never swallows a
-  grant absorbed ahead of an excluded command (`Subscribe`), and flood convergence);
+  proofs that `Owner::run` flushes a mid-burst `CREDIT` between PTY reads, never swallows a grant
+  absorbed ahead of an excluded command (`Subscribe`, R1), and consumes a prior grant on a resizing
+  excluded command (`Subscribe` with size, N1), and flood convergence);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

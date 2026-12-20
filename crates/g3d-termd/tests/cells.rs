@@ -1658,7 +1658,8 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         assert!(s.all_text().contains("STUCK_ONE"));
 
         // T4: Further output while still stuck MUST flow immediately on that read (ahead of an
-        // immediate Op::Sync barrier, without re-entering a 250 ms hold) and still clear SYNC_ACTIVE.
+        // immediate Op::Sync barrier, without re-entering a 250 ms hold), keep SYNC_ACTIVE == 0,
+        // and clear USES_SYNC (per-episode: no new ?2026h opened since `f1`).
         c.credit(h, 1).unwrap();
         let (q_before_2, _) = sync_and_drain(&mut c, &mut q, h);
         assert!(q_before_2.is_empty());
@@ -1672,23 +1673,26 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
                 !f2.header.is_sync_active(),
                 "subsequent frames during released stuck sync must have SYNC_ACTIVE == 0"
             );
-            assert!(f2.header.uses_sync());
+            assert!(
+                !f2.header.uses_sync(),
+                "subsequent frames in the same released stuck episode must have USES_SYNC == 0"
+            );
             s.apply(f2);
         }
         assert!(s.all_text().contains("STUCK_TWO"));
 
-        // Forced repaint while still in the released stuck episode also clears SYNC_ACTIVE and keeps USES_SYNC.
+        // Forced repaint while still in the released stuck episode clears both SYNC_ACTIVE and USES_SYNC.
         let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
         let (rep_stuck, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active() && rep_stuck.header.uses_sync());
+        assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active() && !rep_stuck.header.uses_sync());
         s.apply(&rep_stuck);
 
-        // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0 and sticky USES_SYNC == 1.
+        // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0 and USES_SYNC == 0.
         c.credit(h, 1).unwrap();
         writeln!(gate_fd, "3").unwrap();
         gate_fd.flush().unwrap();
         let (f3, _) = next_cells_no_credit(&mut c, &mut q, h);
-        assert!(!f3.header.is_sync_active() && f3.header.uses_sync());
+        assert!(!f3.header.is_sync_active() && !f3.header.uses_sync());
         s.apply(&f3);
         assert!(s.all_text().contains("UNSTUCK"));
     }
@@ -2327,60 +2331,100 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     assert_eq!(st.all_text(), want_exit, "twin screen diverged from fast in single-flush exit");
 }
 
-/// (1.14, R1) A `CREDIT` grant arriving while `Owner` is handling an earlier command and before an
-/// excluded command (`Subscribe`, `Take`, `Resize`, `Suspend`, `Unsubscribe`, etc.) in the same
-/// command batch MUST NOT be swallowed: `Owner` flushes the credited viewer once the batch ends so
-/// an idle shown terminal never keeps a stale screen.
+/// Deterministic FIFO harness for `Owner::run` command-batch tests (R1 / N1): holds `Owner`
+/// inside an in-flight command (`G3D_TERMD_TEST_PRE_PUBLISH_*`) and confirms a concurrent
+/// `Op::Subscribe` has been enqueued into `Owner.rx` (`G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE`)
+/// before disarming the hold.
+#[cfg(feature = "test-hooks")]
+struct BatchHoldHarness {
+    entered: std::fs::File,
+    hold_path: std::path::PathBuf,
+    hold: Option<std::fs::File>,
+    sub_queued_path: std::path::PathBuf,
+    sub_queued: Option<std::fs::File>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl BatchHoldHarness {
+    fn prepare(dir: &std::path::Path, prefix: &str) -> Self {
+        let entered_path = dir.join(format!("{prefix}-entered.fifo"));
+        let hold_path = dir.join(format!("{prefix}-hold.fifo"));
+        let sub_queued_path = dir.join(format!("{prefix}-sub-queued.fifo"));
+        assert!(std::process::Command::new("mkfifo").arg(&entered_path).status().unwrap().success());
+        let entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
+        Self { entered, hold_path, hold: None, sub_queued_path, sub_queued: None }
+    }
+
+    fn arm_hold(&mut self) {
+        assert!(self.hold.is_none());
+        assert!(std::process::Command::new("mkfifo").arg(&self.hold_path).status().unwrap().success());
+        let hold = std::fs::OpenOptions::new().read(true).write(true).open(&self.hold_path).unwrap();
+        self.hold = Some(hold);
+    }
+
+    fn wait_entered(&mut self, secs: u64) {
+        use std::io::Read;
+        let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
+        assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for pre-publish hold");
+        let mut mark = [0u8; 2];
+        self.entered.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"h\n");
+    }
+
+    fn disarm_hold(&mut self) {
+        let _ = std::fs::remove_file(&self.hold_path);
+        self.hold = None;
+    }
+
+    fn arm_sub_queued(&mut self) {
+        assert!(self.sub_queued.is_none());
+        assert!(std::process::Command::new("mkfifo").arg(&self.sub_queued_path).status().unwrap().success());
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&self.sub_queued_path).unwrap();
+        self.sub_queued = Some(f);
+    }
+
+    fn wait_sub_queued(&mut self, secs: u64) {
+        use std::io::Read;
+        let f = self.sub_queued.as_mut().expect("arm_sub_queued first");
+        let mut pfds = [rustix::event::PollFd::new(&*f, rustix::event::PollFlags::IN)];
+        let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
+        assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for Subscribe enqueue");
+        let mut mark = [0u8; 2];
+        f.read_exact(&mut mark).unwrap();
+        assert_eq!(&mark, b"s\n");
+    }
+
+    fn disarm_sub_queued(&mut self) {
+        let _ = std::fs::remove_file(&self.sub_queued_path);
+        self.sub_queued = None;
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for BatchHoldHarness {
+    fn drop(&mut self) {
+        self.disarm_hold();
+        self.disarm_sub_queued();
+    }
+}
+
+/// (1.14, R1, T-a) Deterministic proof that a `CREDIT` grant arriving while `Owner` is handling
+/// an earlier command and before an excluded command (`Subscribe` without resize) in the same
+/// command batch is NOT swallowed: `Owner` flushes the credited viewer once the batch ends so an
+/// idle shown terminal never keeps a stale screen.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
-    struct HoldGate {
-        entered: std::fs::File,
-        hold_path: std::path::PathBuf,
-        hold: Option<std::fs::File>,
-    }
-    impl HoldGate {
-        fn prepare(dir: &std::path::Path) -> Self {
-            let entered_path = dir.join("r1-entered.fifo");
-            let hold_path = dir.join("r1-hold.fifo");
-            assert!(std::process::Command::new("mkfifo").arg(&entered_path).status().unwrap().success());
-            let entered = std::fs::OpenOptions::new().read(true).write(true).open(&entered_path).unwrap();
-            Self { entered, hold_path, hold: None }
-        }
-        fn arm(&mut self) {
-            assert!(self.hold.is_none());
-            assert!(std::process::Command::new("mkfifo").arg(&self.hold_path).status().unwrap().success());
-            let hold = std::fs::OpenOptions::new().read(true).write(true).open(&self.hold_path).unwrap();
-            self.hold = Some(hold);
-        }
-        fn wait_entered(&mut self, secs: u64) {
-            use std::io::Read;
-            let mut pfds = [rustix::event::PollFd::new(&self.entered, rustix::event::PollFlags::IN)];
-            let ts = rustix::event::Timespec { tv_sec: secs as _, tv_nsec: 0 };
-            assert_eq!(rustix::event::poll(&mut pfds, Some(&ts)).unwrap(), 1, "timed out waiting for pre-publish hold");
-            let mut mark = [0u8; 2];
-            self.entered.read_exact(&mut mark).unwrap();
-            assert_eq!(&mark, b"h\n");
-        }
-        fn disarm(&mut self) {
-            let _ = std::fs::remove_file(&self.hold_path);
-            self.hold = None;
-        }
-    }
-    impl Drop for HoldGate {
-        fn drop(&mut self) {
-            self.disarm();
-        }
-    }
-
     let d = Daemon::start_env(
         &["--idle-exit", "0"],
         &[
             ("G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE", "r1-entered.fifo"),
             ("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE", "r1-hold.fifo"),
+            ("G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE", "r1-sub-queued.fifo"),
         ],
     );
-    let mut hold = HoldGate::prepare(&d.dir);
+    let mut harness = BatchHoldHarness::prepare(&d.dir, "r1");
 
     let mut viewer_a = Client::connect(&d.socket, "r1-viewer-a").unwrap();
     let mut viewer_b = Client::connect(&d.socket, "r1-viewer-b").unwrap();
@@ -2388,7 +2432,6 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     for cli in [&mut viewer_a, &mut viewer_b, &mut ctrl] {
         cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     }
-    // Warm up `viewer_b`'s connection task.
     let _: Empty = viewer_b.request(Op::Ping).unwrap();
 
     let gate = d.dir.join("r1-prog.fifo");
@@ -2417,28 +2460,32 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     let (held_a, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
     assert!(held_a.is_empty());
 
-    // 1. Hold Owner inside ctrl's Capture (in Owner::handle right before publish_subs).
-    hold.arm();
+    // 1. Park Owner inside ctrl's Capture (in Owner::handle right before publish_subs).
+    harness.arm_hold();
     let cap_thread = std::thread::spawn(move || {
         let _: CaptureReply = ctrl
             .request(Op::Capture(Capture { id: "r1".into(), format: None, history_rows: None, unwrap: None }))
             .unwrap();
         ctrl
     });
-    hold.wait_entered(10);
+    harness.wait_entered(10);
 
-    // 2. While Owner is parked inside Capture: queue viewer B's Subscribe (an excluded command!)
-    //    AND grant viewer A's CREDIT (barriering via viewer A's off-owner Op::List so both the
-    //    socket reader's grant flag and viewer B's Subscribe command are queued ahead of release).
+    // 2. While Owner is parked: deterministically enqueue viewer B's excluded Subscribe into
+    //    Owner.rx (confirmed via G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE) AND set viewer A's CREDIT
+    //    grant flag (confirmed via viewer A's off-owner Op::List barrier).
+    harness.arm_sub_queued();
     let sub_thread = std::thread::spawn(move || {
         let _: SubscribeReply = viewer_b.request(Op::Subscribe(sub_cells("r1", Role::Watch, None, None))).unwrap();
         viewer_b
     });
+    harness.wait_sub_queued(10);
+    harness.disarm_sub_queued();
     viewer_a.credit(h, 1).unwrap();
     let _: ListReply = viewer_a.request(Op::List).unwrap();
 
-    // 3. Disarm the hold: Owner finishes Capture, processes Subscribe(B), and MUST still flush A!
-    hold.disarm();
+    // 3. Disarm the hold: Owner pops Subscribe(B), drains A's grant, skips pre-flush, handles
+    //    Subscribe(B), and flushes A at the end of the command batch.
+    harness.disarm_hold();
     let _ctrl = cap_thread.join().unwrap();
     let _viewer_b = sub_thread.join().unwrap();
 
@@ -2451,20 +2498,130 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     assert!(sa.all_text().contains("HELD_LAST"), "viewer A missed HELD_LAST: {:?}", sa.all_text());
 }
 
-/// (1.14) Sticky `cells_flags::USES_SYNC`:
-/// - `false` before the terminal's program opens `DECSET 2026` (and OSC title strings containing
-///   literal `\x1b[?2026h` do not spoof it).
-/// - Latches `true` on a single-chunk `\x1b[?2026h...\x1b[?2026l` redraw (even though `SYNC_ACTIVE`
-///   is `0` on the delivered paced frame).
-/// - Stays `true` on every subsequent delta, `Op::Repaint`, `Op::View` (`FULL | VIEW`), and for
-///   a late subscriber that attaches after `?2026l` closed.
+/// (1.14, N1) Deterministic proof that a `CREDIT` grant arriving before a resizing excluded
+/// command (`Subscribe` with `Role::Own` and new cols/rows) is drained *before* that command so
+/// its forced `FULL` consumes the grant instead of leaving `cells_credit == true` for a second
+/// unpaced frame.
+#[cfg(feature = "test-hooks")]
 #[test]
-fn cells_uses_sync_flag_is_sticky_across_frames_view_and_late_subscribers() {
+fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
+    let d = Daemon::start_env(
+        &["--idle-exit", "0"],
+        &[
+            ("G3D_TERMD_TEST_PRE_PUBLISH_ENTERED_FILE", "n1-entered.fifo"),
+            ("G3D_TERMD_TEST_PRE_PUBLISH_HOLD_FILE", "n1-hold.fifo"),
+            ("G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE", "n1-sub-queued.fifo"),
+        ],
+    );
+    let mut harness = BatchHoldHarness::prepare(&d.dir, "n1");
+
+    let mut viewer_a = Client::connect(&d.socket, "n1-viewer-a").unwrap();
+    let mut viewer_b = Client::connect(&d.socket, "n1-viewer-b").unwrap();
+    let mut ctrl = Client::connect(&d.socket, "n1-ctrl").unwrap();
+    for cli in [&mut viewer_a, &mut viewer_b, &mut ctrl] {
+        cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    }
+    let _: Empty = viewer_b.request(Op::Ping).unwrap();
+
+    let gate = d.dir.join("n1-prog.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+
+    let script = format!(
+        "stty raw -echo; printf 'INIT_N1\\r\\n'; read -r _ < '{g}'; printf 'AFTER_RESIZE_N1\\r\\n'; exec sleep 100",
+        g = gate.display(),
+    );
+    let cr = create(&mut ctrl, "n1", &["sh", "-c", &script], 40, 6);
+    let h = cr.handle;
+    wait_capture_contains(&mut ctrl, "n1", "INIT_N1");
+
+    // Viewer A subscribes as Watch at 40x6; its initial FULL leaves credit == 0.
+    let _: SubscribeReply = viewer_a.request(Op::Subscribe(sub_cells("n1", Role::Watch, None, None))).unwrap();
+    let mut qa = FrameQueue::new();
+    let mut sa = MiniScreen::new();
+    let (init_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    assert_eq!((init_f.header.cols, init_f.header.rows), (40, 6));
+    sa.apply(&init_f);
+    assert!(sa.all_text().contains("INIT_N1"));
+
+    // 1. Park Owner inside ctrl's Capture.
+    harness.arm_hold();
+    let cap_thread = std::thread::spawn(move || {
+        let _: CaptureReply = ctrl
+            .request(Op::Capture(Capture { id: "n1".into(), format: None, history_rows: None, unwrap: None }))
+            .unwrap();
+        ctrl
+    });
+    harness.wait_entered(10);
+
+    // 2. While Owner is parked: deterministically enqueue viewer B's owner Subscribe(50x10)
+    //    (an excluded command that resizes and sends a forced FULL to viewer A) AND set viewer A's
+    //    CREDIT grant flag.
+    harness.arm_sub_queued();
+    let sub_thread = std::thread::spawn(move || {
+        let mut sub = sub_cells("n1", Role::Own, None, None);
+        sub.cols = Some(50);
+        sub.rows = Some(10);
+        let _: SubscribeReply = viewer_b.request(Op::Subscribe(sub)).unwrap();
+        viewer_b
+    });
+    harness.wait_sub_queued(10);
+    harness.disarm_sub_queued();
+    viewer_a.credit(h, 1).unwrap();
+    let _: ListReply = viewer_a.request(Op::List).unwrap();
+
+    // 3. Disarm the hold: Owner drains A's grant BEFORE running Subscribe(B, 50x10), so the forced
+    //    50x10 FULL consumes A's grant (leaving credit == 0, NOT 1).
+    harness.disarm_hold();
+    let mut ctrl = cap_thread.join().unwrap();
+    let _viewer_b = sub_thread.join().unwrap();
+
+    let (resized_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    assert!(resized_f.header.is_full(), "resizing Subscribe(B) must deliver a forced FULL to A");
+    assert_eq!((resized_f.header.cols, resized_f.header.rows), (50, 10));
+    sa.apply(&resized_f);
+
+    // 4. Program now prints AFTER_RESIZE_N1. Because viewer A has NOT granted credit since the
+    //    50x10 forced FULL, viewer A MUST NOT receive an unpaced frame!
+    writeln!(gate_fd, "go").unwrap();
+    gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "n1", "AFTER_RESIZE_N1");
+    let (leaked, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
+    assert!(
+        leaked.is_empty(),
+        "N1: CREDIT arriving before resizing Subscribe(B) must be consumed by the forced FULL, not leak a second frame ({} leaked)",
+        leaked.len()
+    );
+
+    // 5. Granting credit now delivers AFTER_RESIZE_N1.
+    viewer_a.credit(h, 1).unwrap();
+    let (after_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    sa.apply(&after_f);
+    assert!(sa.all_text().contains("AFTER_RESIZE_N1"));
+}
+
+/// (1.14) Per-episode, per-subscriber `cells_flags::USES_SYNC`:
+/// - `false` before the terminal's program opens `DECSET 2026` (and C1 `?2026h` inside an OSC
+///   title does not spoof it).
+/// - Set (`true`) on a subscriber's live frame after a `DECSET 2026` open (including a complete
+///   single-chunk `?2026h...?2026l`, where `SYNC_ACTIVE == 0`).
+/// - Clears (`false`) on subsequent plain deltas, `Op::Repaint` `FULL`, `Op::View` (`FULL | VIEW`),
+///   and `Op::View { live: true }` `FULL` with no new `?2026h` (so a client clear-hold timeout
+///   backoff is never re-latched).
+/// - Tracked per subscriber: a slow viewer that missed an episode still receives `USES_SYNC == 1`
+///   when it catches up (both via `flush_cells` and via a shared forced `Resize` `FULL` alongside
+///   a fast viewer that already received `USES_SYNC == 0`).
+/// - Re-sets (`true`) on a subsequent `?2026h` episode and clears (`false`) again afterward.
+/// - A late subscriber joining after at least one `?2026h` gets `USES_SYNC == 1` on its initial
+///   `FULL` and `USES_SYNC == 0` on its next plain frame.
+#[test]
+fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     let d = Daemon::start();
-    let mut c = Client::connect(&d.socket, "uses-sync-a").unwrap();
+    let mut fast = Client::connect(&d.socket, "uses-sync-fast").unwrap();
+    let mut slow = Client::connect(&d.socket, "uses-sync-slow").unwrap();
     let mut late = Client::connect(&d.socket, "uses-sync-late").unwrap();
     let mut ctrl = Client::connect(&d.socket, "uses-sync-ctrl").unwrap();
-    for cli in [&mut c, &mut late, &mut ctrl] {
+    for cli in [&mut fast, &mut slow, &mut late, &mut ctrl] {
         cli.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     }
 
@@ -2479,9 +2636,17 @@ fn cells_uses_sync_flag_is_sticky_across_frames_view_and_late_subscribers() {
          read -r _ < '{g}'; \
          printf '\\033]2;fake_\\233?2026h_title\\007PLAIN_OSC\\r\\n'; \
          read -r _ < '{g}'; \
-         printf '\\033[?2026hSINGLE_CHUNK_SYNC\\033[?2026l\\r\\n'; \
+         printf '\\033[?2026hSYNC_EP1\\033[?2026l\\r\\n'; \
          read -r _ < '{g}'; \
-         printf 'PLAIN_AFTER_SYNC\\r\\n'; \
+         printf 'PLAIN_AFTER_EP1\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf 'PLAIN_FOR_SLOW\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf '\\033[?2026hSYNC_EP2\\033[?2026l\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf 'PLAIN_AFTER_EP2\\r\\n'; \
+         read -r _ < '{g}'; \
+         printf 'PLAIN_FOR_LATE\\r\\n'; \
          exec sleep 100",
         g = gate.display(),
     );
@@ -2489,60 +2654,144 @@ fn cells_uses_sync_flag_is_sticky_across_frames_view_and_late_subscribers() {
     let h = cr.handle;
     wait_capture_contains(&mut ctrl, "usync", "PLAIN_INIT");
 
-    let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("usync", Role::Own, None, None))).unwrap();
-    let mut q = FrameQueue::new();
-    let mut s = MiniScreen::new();
+    let _: SubscribeReply = fast.request(Op::Subscribe(sub_cells("usync", Role::Own, None, None))).unwrap();
+    let _: SubscribeReply = slow.request(Op::Subscribe(sub_cells("usync", Role::Watch, None, None))).unwrap();
+    let mut qf = FrameQueue::new();
+    let mut qs = FrameQueue::new();
+    let mut sf = MiniScreen::new();
+    let mut ss = MiniScreen::new();
 
-    // 1. Before any DECSET 2026: initial FULL has USES_SYNC == 0.
-    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(init_f.header.is_full());
-    assert!(!init_f.header.uses_sync(), "initial plain terminal must have USES_SYNC == 0");
-    s.apply(&init_f);
+    // 1. Before any DECSET 2026: both initial FULLs have USES_SYNC == 0.
+    let (init_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (init_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    assert!(init_f.header.is_full() && !init_f.header.uses_sync());
+    assert!(init_s.header.is_full() && !init_s.header.uses_sync());
+    sf.apply(&init_f);
+    ss.apply(&init_s);
 
-    // 2. Literal `\x1b[?2026h` inside an OSC title must NOT spoof USES_SYNC.
-    c.credit(h, 1).unwrap();
+    // 2. C1 CSI `?2026h` inside an OSC title must NOT spoof USES_SYNC.
+    fast.credit(h, 1).unwrap();
     writeln!(gate_fd, "1").unwrap();
     gate_fd.flush().unwrap();
-    let (osc_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(!osc_f.header.uses_sync(), "OSC string containing ?2026h must not set USES_SYNC");
-    s.apply(&osc_f);
-    assert!(s.all_text().contains("PLAIN_OSC"));
+    let (osc_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(!osc_f.header.uses_sync(), "OSC string containing C1 ?2026h must not set USES_SYNC");
+    sf.apply(&osc_f);
+    assert!(sf.all_text().contains("PLAIN_OSC"));
 
-    // 3. Complete single-chunk `?2026h ... ?2026l`: SYNC_ACTIVE == 0, USES_SYNC == 1!
-    c.credit(h, 1).unwrap();
+    // 3. Episode 1 (`?2026h SYNC_EP1 ?2026l`): fast sees SYNC_ACTIVE == 0, USES_SYNC == 1.
+    //    (slow stays at credit == 0, keeping its sync epoch behind.)
+    fast.credit(h, 1).unwrap();
     writeln!(gate_fd, "2").unwrap();
     gate_fd.flush().unwrap();
-    let (sync_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(!sync_f.header.is_sync_active(), "closed single-chunk update must have SYNC_ACTIVE == 0");
-    assert!(sync_f.header.uses_sync(), "single-chunk ?2026h...?2026l must latch USES_SYNC == 1");
-    s.apply(&sync_f);
-    assert!(s.all_text().contains("SINGLE_CHUNK_SYNC"));
+    let (ep1_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(!ep1_f.header.is_sync_active(), "closed single-chunk update must have SYNC_ACTIVE == 0");
+    assert!(ep1_f.header.uses_sync(), "Episode 1 must set USES_SYNC == 1 on fast's frame");
+    sf.apply(&ep1_f);
+    assert!(sf.all_text().contains("SYNC_EP1"));
 
-    // 4. Plain output outside any update still carries sticky USES_SYNC == 1.
-    c.credit(h, 1).unwrap();
+    // 4. Subsequent plain output, Repaint, scrollback View, and return-to-live View on fast MUST
+    //    all carry USES_SYNC == 0 (never re-latch a backed-off client).
+    fast.credit(h, 1).unwrap();
     writeln!(gate_fd, "3").unwrap();
     gate_fd.flush().unwrap();
-    let (plain_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(!plain_f.header.is_sync_active());
-    assert!(plain_f.header.uses_sync(), "USES_SYNC must remain sticky on subsequent plain deltas");
-    s.apply(&plain_f);
-    assert!(s.all_text().contains("PLAIN_AFTER_SYNC"));
+    let (plain1_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(!plain1_f.header.is_sync_active());
+    assert!(!plain1_f.header.uses_sync(), "plain delta after Episode 1 must have USES_SYNC == 0");
+    sf.apply(&plain1_f);
+    assert!(sf.all_text().contains("PLAIN_AFTER_EP1"));
 
-    // 5. Forced Op::Repaint and scrollback Op::View (FULL | VIEW) both carry USES_SYNC == 1.
-    let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
-    let (rep_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(rep_f.header.is_full() && rep_f.header.uses_sync());
-    s.apply(&rep_f);
+    let _: Empty = fast.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
+    let (rep_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(
+        rep_f.header.is_full() && !rep_f.header.uses_sync(),
+        "Repaint with no new episode must have USES_SYNC == 0"
+    );
+    sf.apply(&rep_f);
 
-    let vr: ViewReply = c.request(Op::View(View { handle: h, delta: Some(4), live: None })).unwrap();
+    let vr: ViewReply = fast.request(Op::View(View { handle: h, delta: Some(4), live: None })).unwrap();
     assert!(vr.offset > 0);
-    let (view_f, _) = next_cells_no_credit(&mut c, &mut q, h);
-    assert!(view_f.header.is_full() && view_f.header.is_view() && view_f.header.uses_sync());
+    let (view_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(
+        view_f.header.is_full() && view_f.header.is_view() && !view_f.header.uses_sync(),
+        "scrollback FULL|VIEW must always have USES_SYNC == 0"
+    );
 
-    // 6. A late subscriber joining AFTER ?2026l closed also receives USES_SYNC == 1 on its initial FULL.
+    let vr_live: ViewReply = fast.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
+    assert_eq!(vr_live.offset, 0);
+    let (live_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(
+        live_f.header.is_full() && !live_f.header.is_view() && !live_f.header.uses_sync(),
+        "return-to-live FULL with no new episode must have USES_SYNC == 0"
+    );
+    sf.apply(&live_f);
+
+    // 5. Now slow catches up across Episode 1: slow STILL gets USES_SYNC == 1 because Episode 1
+    //    opened since slow's last frame (per-subscriber independence!).
+    slow.credit(h, 1).unwrap();
+    let (catchup_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    assert!(catchup_s.header.uses_sync(), "slow viewer catching up past Episode 1 must still receive USES_SYNC == 1");
+    ss.apply(&catchup_s);
+    assert!(ss.all_text().contains("PLAIN_AFTER_EP1"));
+
+    // Next plain frame delivered to both fast and slow carries USES_SYNC == 0 for both.
+    fast.credit(h, 1).unwrap();
+    slow.credit(h, 1).unwrap();
+    writeln!(gate_fd, "4").unwrap();
+    gate_fd.flush().unwrap();
+    let (p4_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (p4_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    assert!(!p4_f.header.uses_sync() && !p4_s.header.uses_sync());
+    sf.apply(&p4_f);
+    ss.apply(&p4_s);
+    assert!(ss.all_text().contains("PLAIN_FOR_SLOW"));
+
+    // 6. Episode 2 (`?2026h SYNC_EP2 ?2026l`): fast gets USES_SYNC == 1 again while slow stays at
+    //    credit 0. Then fast resizes the terminal so push_live_cells_full_indices serves BOTH in
+    //    one call: fast gets USES_SYNC == 0 (already saw Episode 2), slow gets USES_SYNC == 1!
+    fast.credit(h, 1).unwrap();
+    writeln!(gate_fd, "5").unwrap();
+    gate_fd.flush().unwrap();
+    let (ep2_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(!ep2_f.header.is_sync_active());
+    assert!(ep2_f.header.uses_sync(), "Episode 2 must re-set USES_SYNC == 1 on fast");
+    sf.apply(&ep2_f);
+    assert!(sf.all_text().contains("SYNC_EP2"));
+
+    let _: Empty = fast.request(Op::Resize(Resize { handle: h, cols: 44, rows: 6 })).unwrap();
+    let (rsz_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (rsz_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    assert!(
+        rsz_f.header.is_full() && !rsz_f.header.uses_sync(),
+        "fast already saw Episode 2 -> Resize FULL USES_SYNC == 0"
+    );
+    assert!(rsz_s.header.is_full() && rsz_s.header.uses_sync(), "slow missed Episode 2 -> Resize FULL USES_SYNC == 1");
+    sf.apply(&rsz_f);
+    ss.apply(&rsz_s);
+
+    // Subsequent plain output after Episode 2 clears USES_SYNC back to 0.
+    fast.credit(h, 1).unwrap();
+    writeln!(gate_fd, "6").unwrap();
+    gate_fd.flush().unwrap();
+    let (plain2_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    assert!(!plain2_f.header.uses_sync(), "plain delta after Episode 2 must have USES_SYNC == 0");
+    sf.apply(&plain2_f);
+    assert!(sf.all_text().contains("PLAIN_AFTER_EP2"));
+
+    // 7. A late subscriber joining after Episode 2 gets USES_SYNC == 1 on its initial FULL (so a
+    //    new viewer knows the running program uses sync), and USES_SYNC == 0 on its next plain frame.
     let _: SubscribeReply = late.request(Op::Subscribe(sub_cells("usync", Role::Watch, None, None))).unwrap();
     let mut ql = FrameQueue::new();
-    let (late_f, _) = next_cells_no_credit(&mut late, &mut ql, h);
-    assert!(late_f.header.is_full());
-    assert!(late_f.header.uses_sync(), "late subscriber must receive sticky USES_SYNC == 1 on initial FULL");
+    let mut sl = MiniScreen::new();
+    let (late_init, _) = next_cells_no_credit(&mut late, &mut ql, h);
+    assert!(late_init.header.is_full());
+    assert!(late_init.header.uses_sync(), "late subscriber must receive USES_SYNC == 1 on initial FULL");
+    sl.apply(&late_init);
+
+    late.credit(h, 1).unwrap();
+    writeln!(gate_fd, "7").unwrap();
+    gate_fd.flush().unwrap();
+    let (late_plain, _) = next_cells_no_credit(&mut late, &mut ql, h);
+    assert!(!late_plain.header.uses_sync(), "late subscriber's subsequent plain frame must have USES_SYNC == 0");
+    sl.apply(&late_plain);
+    assert!(sl.all_text().contains("PLAIN_FOR_LATE"));
 }

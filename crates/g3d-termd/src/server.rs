@@ -1262,6 +1262,19 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                         None => reply_err(&c.out, req, code::NO_TERMINAL, msg),
                     }
                 } else {
+                    #[cfg(feature = "test-hooks")]
+                    if srv.reg.cfg.test_hooks
+                        && let Ok(p) = std::env::var("G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE")
+                        && std::path::Path::new(&p).exists()
+                    {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) =
+                            std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&p)
+                        {
+                            let _ = f.write_all(b"s\n");
+                        }
+                    }
                     match rx.await {
                         Ok(true) => {
                             c.subs.insert(t.handle, SubEntry { term: t, credit });

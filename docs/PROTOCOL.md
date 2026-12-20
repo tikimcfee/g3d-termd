@@ -1562,11 +1562,13 @@ offset  size  type  field
 - `0x0000_0010` (`HAS_HYPERLINKS`): optional `HyperlinkSection` follows the cluster table.
 - `0x0000_0020` (`HAS_SCROLL`): optional 8-byte `ScrollShift` follows the header (delta frames only, never paired with `FULL`).
 - `0x0000_0040` (`REVERSE_VIDEO`): `DECSCNM` (`Mode::REVERSE_COLORS`, `?5h`) is active at `seq`.
-- `0x0000_0080` (`USES_SYNC`): (1.14) the terminal's program has opened a synchronized update
-  (`DECSET 2026`) at least once (the daemon saw one open); set on every frame from then on. A
-  viewer may keep back a screen that such a program has just emptied until the redraw arrives.
-  The daemon holds an open update itself (see below), so `SYNC_ACTIVE` no longer tells a viewer
-  that a program works this way.
+- `0x0000_0080` (`USES_SYNC`): (1.14) per-episode signal set on a subscriber's live `CELLS` frame
+  when at least one synchronized update (`DECSET 2026`) opened on the terminal since the last live
+  `CELLS` frame sent to that subscriber (or before its initial `FULL`). Subsequent frames without a
+  new `DECSET 2026` open — and scrollback `VIEW` slices — carry `0`, so a viewer that backs off its
+  clear hold for plain programs is not re-latched until a program opens another update. The daemon
+  holds an open update itself (see below), so `SYNC_ACTIVE` no longer tells a viewer that a program
+  works this way.
 
 Sections following the 32-byte header, in order:
 
@@ -2135,8 +2137,9 @@ writes, and send keystrokes as `INPUT`.
   replies do not wait for credit). Single per-terminal per-row generation tracker with independent
   per-subscriber baselines so fast and slow viewers never clear each other's dirty rows;
   daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold bounded to 1 s for paced frames (clearing
-  `SYNC_ACTIVE` to `0` once released or on the final exit screen), plus sticky `USES_SYNC`
-  (`0x0000_0080`) on every `CELLS` frame once the daemon has seen a `DECSET 2026` update open;
+  `SYNC_ACTIVE` to `0` once released or on the final exit screen), plus per-episode `USES_SYNC`
+  (`0x0000_0080`) on a subscriber's live `CELLS` frame whenever a `DECSET 2026` update opened since
+  the last live frame sent to that subscriber;
   `mode: "cells"` is always latest-wins (`flow: "lossy"`, never pauses the PTY, explicit
   `flow: "block"` refused `bad_request`, and `EVENT lagged.dropped` counts dropped `CELLS` wire
   bytes only); `Owner::run` polls per-subscription `CREDIT` grant flags between PTY reads; and

@@ -43,11 +43,11 @@ pub mod cells_flags {
     pub const HAS_SCROLL: u32 = 1 << 5;
     /// `DECSCNM` (`Mode::REVERSE_COLORS`, `?5h`) is active at `seq`.
     pub const REVERSE_VIDEO: u32 = 1 << 6;
-    /// (1.14) The terminal's program has opened a synchronized update (`DECSET 2026`) at least
-    /// once: the daemon saw one open. A viewer may keep back a screen that such a program has
-    /// just emptied until the redraw arrives (a clear in one write, the redraw inside an update
-    /// in the next). The daemon holds an open update itself, so `SYNC_ACTIVE` no longer tells a
-    /// viewer that a program works this way.
+    /// (1.14) Set on a subscriber's live `CELLS` frame when at least one synchronized update
+    /// (`DECSET 2026`) opened on the terminal since the last live `CELLS` frame sent to that
+    /// subscriber (or before its initial `FULL`). Per-episode rather than permanent: subsequent
+    /// frames without a new `DECSET 2026` open carry `0`, so a viewer that backs off its clear
+    /// hold for plain programs is not re-latched until a program opens another update.
     pub const USES_SYNC: u32 = 1 << 7;
     /// All flags defined by format version 1.
     pub const KNOWN_MASK: u32 =

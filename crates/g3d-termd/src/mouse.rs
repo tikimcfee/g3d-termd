@@ -853,6 +853,67 @@ mod tests {
         assert!(sc.feed(&at_cap), "scanner must hit at exact 24-param cap");
     }
 
+    /// (1.14, T-c) `MouseResetScanner::take_sync_opened` detects `DECSET 2026` (`CSI ? ... 2026 ... h`)
+    /// across split chunks, multi-parameter lists, and the exact 24-parameter cap, while ignoring
+    /// non-private CSI, `DECRST`/`XTRESTORE`, intermediates/subparams, over-cap lists, and OSC/DCS
+    /// strings.
+    #[test]
+    fn sync_open_scanner_matches_decset_2026_and_ignores_non_private_malformed_and_strings() {
+        // Basic DECSET 2026 and take-clears-flag semantics.
+        let mut sc = MouseResetScanner::new();
+        assert!(!sc.take_sync_opened());
+        sc.feed(b"\x1b[?2026h");
+        assert!(sc.take_sync_opened(), "plain ?2026h must latch sync_opened");
+        assert!(!sc.take_sync_opened(), "take_sync_opened must clear the flag");
+
+        // Split across two feeds.
+        let mut sc = MouseResetScanner::new();
+        sc.feed(b"prefix\x1b[?20");
+        assert!(!sc.take_sync_opened());
+        sc.feed(b"26hsuffix");
+        assert!(sc.take_sync_opened(), "split ?2026h across chunks must latch");
+
+        // Multi-parameter lists with mouse tracking modes (both orders) + exact 24-param cap.
+        let at_cap = format!("\x1b[?{}2026h", "0;".repeat(23)).into_bytes();
+        let hits: &[&[u8]] = &[b"\x1b[?1000;2026h", b"\x1b[?2026;1000h", b"\x1b[?2026h\x1b[?2026l", &at_cap];
+        for seq in hits {
+            let mut sc = MouseResetScanner::new();
+            sc.feed(seq);
+            assert!(sc.take_sync_opened(), "expected sync_opened for {seq:?}");
+        }
+        // Verify ?1000;2026h still records mouse tracking active so a subsequent ?1000l hits.
+        let mut sc = MouseResetScanner::new();
+        sc.feed(b"\x1b[?1000;2026h");
+        assert!(sc.take_sync_opened());
+        assert!(sc.feed(b"\x1b[?1000l"), "mouse tracking bit must still be tracked alongside 2026");
+
+        // Non-hits: non-private CSI, DECRST/XTRESTORE, intermediates/subparams, >24 params, OSC/DCS.
+        let over_cap_end = format!("\x1b[?{}2026h", "0;".repeat(24)).into_bytes();
+        let over_cap_start = format!("\x1b[?2026{}h", ";0".repeat(24)).into_bytes();
+        let non_hits: &[&[u8]] = &[
+            b"\x1b[2026h",
+            b"\x1b[?2026l",
+            b"\x1b[?2026r",
+            b"\x1b[?2026$p",
+            b"\x1b[?2026:1h",
+            b"\x9b?2026h",
+            b"\x1b]2;x\x9b?2026h\x07",
+            b"\x1bPq\x9b?2026h\x1b\\",
+            &over_cap_end,
+            &over_cap_start,
+        ];
+        for seq in non_hits {
+            let mut sc = MouseResetScanner::new();
+            sc.feed(seq);
+            assert!(!sc.take_sync_opened(), "unexpected sync_opened for {seq:?}");
+        }
+
+        // Scanner recovers cleanly to Ground after OSC/DCS and catches a following real ?2026h.
+        let mut sc = MouseResetScanner::new();
+        sc.feed(b"\x1b]2;x\x9b?2026h\x07\x1b[?2026h");
+        assert!(sc.take_sync_opened(), "real ?2026h after OSC must still latch");
+    }
+
     /// Deterministic differential fuzz (fixed seed, 50,000 cases) comparing `MouseResetScanner`
     /// against `libghostty_vt::Terminal::is_mouse_tracking()`: whenever Ghostty turns mouse
     /// tracking from on to off at any byte inside a chunk (even if turned right back on later in

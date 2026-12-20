@@ -1794,13 +1794,18 @@ the terminal's **owner thread**, and it does everything that touches the termina
   `RenderState::update` work while all viewers have `credit == 0`. Paced flushes hold while
   `DECSET 2026` (`SYNC_OUTPUT`) is active (observed at PTY read boundaries, bounded to 1 s; frames
   released past the bound and the final exit screen clear `SYNC_ACTIVE` to `0` so clients do not
-  hold them a second time). `Owner` also latches a sticky `cells_uses_sync` flag (via both
-  `MouseResetScanner` seeing `CSI ? ... 2026 ... h` inside any read chunk and `observe_sync_output`)
-  and sets `cells_flags::USES_SYNC` (`0x80`) on every `CELLS` frame from then on (`FULL`, delta, and
-  `VIEW`). `Owner::run` checks the atomic grant flags between PTY reads inside its 8-read burst and
-  flushes any grant absorbed before an excluded command once the command batch finishes, without
-  adding a second command-dispatch site. Pre-1.14 clients asking for `mode: "cells"` are refused
-  `unsupported` (no compatibility mode).
+  hold them a second time). `Owner` also maintains a monotonic `cells_sync_epoch` (bumped on each
+  observed `DECSET 2026` open via `MouseResetScanner` or a `false -> true` edge in
+  `observe_sync_output`) alongside per-subscriber `Sub::cells_sync_epoch`: a live `CELLS` frame
+  carries `cells_flags::USES_SYNC` (`0x80`) only when `sub.cells_sync_epoch != owner.cells_sync_epoch`
+  (cache key `(baseline_key, uses_sync)` keeps shared bodies exact, and `VIEW` slices carry `0`
+  without advancing `sub.cells_sync_epoch`), so a client that backs off its clear hold for plain
+  programs is not re-latched until a program opens another update. `Owner::run` checks the atomic
+  grant flags between PTY reads inside its 8-read burst, drains grants ahead of every queued
+  command (so forced `FULL`s consume prior grants), pre-flushes before non-excluded commands, and
+  flushes any remaining pending grants once the command batch finishes, without adding a second
+  command-dispatch site. Pre-1.14 clients asking for `mode: "cells"` are refused `unsupported` (no
+  compatibility mode).
 - The brain forks nothing: programs are started by the holder, which is single-threaded
   ([Spawning a terminal](#spawning-a-terminal)). An owner thread adopts the master fd the
   holder returns. The Pdeathsig trap in the plan (tokio's blocking pool retires the forking

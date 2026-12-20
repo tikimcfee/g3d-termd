@@ -1559,6 +1559,11 @@ offset  size  type  field
 - `0x0000_0010` (`HAS_HYPERLINKS`): optional `HyperlinkSection` follows the cluster table.
 - `0x0000_0020` (`HAS_SCROLL`): optional 8-byte `ScrollShift` follows the header (delta frames only, never paired with `FULL`).
 - `0x0000_0040` (`REVERSE_VIDEO`): `DECSCNM` (`Mode::REVERSE_COLORS`, `?5h`) is active at `seq`.
+- `0x0000_0080` (`USES_SYNC`): (1.14) the terminal's program has opened a synchronized update
+  (`DECSET 2026`) at least once (the daemon saw one open); set on every frame from then on. A
+  viewer may keep back a screen that such a program has just emptied until the redraw arrives.
+  The daemon holds an open update itself (see below), so `SYNC_ACTIVE` no longer tells a viewer
+  that a program works this way.
 
 Sections following the 32-byte header, in order:
 

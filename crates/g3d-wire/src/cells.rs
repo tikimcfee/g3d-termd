@@ -43,8 +43,15 @@ pub mod cells_flags {
     pub const HAS_SCROLL: u32 = 1 << 5;
     /// `DECSCNM` (`Mode::REVERSE_COLORS`, `?5h`) is active at `seq`.
     pub const REVERSE_VIDEO: u32 = 1 << 6;
+    /// (1.14) The terminal's program has opened a synchronized update (`DECSET 2026`) at least
+    /// once: the daemon saw one open. A viewer may keep back a screen that such a program has
+    /// just emptied until the redraw arrives (a clear in one write, the redraw inside an update
+    /// in the next). The daemon holds an open update itself, so `SYNC_ACTIVE` no longer tells a
+    /// viewer that a program works this way.
+    pub const USES_SYNC: u32 = 1 << 7;
     /// All flags defined by format version 1.
-    pub const KNOWN_MASK: u32 = FULL | VIEW | SYNC_ACTIVE | HAS_COLORS | HAS_HYPERLINKS | HAS_SCROLL | REVERSE_VIDEO;
+    pub const KNOWN_MASK: u32 =
+        FULL | VIEW | SYNC_ACTIVE | HAS_COLORS | HAS_HYPERLINKS | HAS_SCROLL | REVERSE_VIDEO | USES_SYNC;
 }
 
 /// `CellsHeader::cursor_flags` bitmask constants.
@@ -189,6 +196,11 @@ impl CellsHeader {
 
     pub const fn is_sync_active(&self) -> bool {
         self.flags & cells_flags::SYNC_ACTIVE != 0
+    }
+
+    /// (1.14) [`cells_flags::USES_SYNC`].
+    pub const fn uses_sync(&self) -> bool {
+        self.flags & cells_flags::USES_SYNC != 0
     }
 
     pub const fn is_reverse_video(&self) -> bool {

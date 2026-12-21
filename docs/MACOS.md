@@ -8,13 +8,12 @@ this file has the why and the measurements behind them.
 
 ## Building
 
-- `make` fills `vendor/` itself (`tools/vendor.sh`): the macOS Zig
+- `make` fills `vendor/` itself (`crates/xtask`): the macOS Zig
   (`zig-aarch64-macos-0.17.0`) and the same libghostty tarballs, downloaded once per user into
   `$HOME/Library/Caches/termd/vendor/` (`$XDG_CACHE_HOME/termd/vendor/` when that is
   set). Every file is checked on every unpack against a pinned SHA-256 (Zig's are pinned per
   host, from ziglang.org's `index.json`) **and** its minisign signature, by the workspace's own
-  `crates/g3d-vendor`: nothing to install from Homebrew. The script uses `sha256sum`, else
-  `shasum -a 256`, whichever is on `PATH`.
+  `crates/xtask`: nothing to install from Homebrew.
 - `make` builds `g3d-termd` and `g3d` natively. A cold build takes about
   2 minutes, mostly libghostty's Zig build. `g3d-termd` links only libSystem and libiconv.
 - **darwin-amd64 is not built.** `make` on an Intel Mac would build it natively (untried).

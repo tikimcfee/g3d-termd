@@ -302,6 +302,6 @@ temporary directory.
   every core for about two minutes, so run it on a quiet machine:
   `cargo test --features g3d-termd/test-hooks -p g3d-termd --test shared_socket -- --ignored --nocapture`.
   ```
-  tools/vendor.sh               # make runs it: libghostty-vt + Zig, verified, into vendor/
+  make vendor                   # make does it first: libghostty-vt + Zig, verified, into vendor/
   cargo test --workspace --features g3d-termd/test-hooks
   ```

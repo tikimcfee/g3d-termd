@@ -409,11 +409,11 @@ binary was checked to hold none of the hooks' strings.
 
 **`make`** builds `g3d-termd` and `g3d` (release, no test hooks) and installs them into
 `G3D_BIN_DIR`, copy then rename, so a running daemon keeps its inode. It fills `vendor/` first
-(`tools/vendor.sh`, from the per-user download cache; [Build and
+(`crates/xtask`, from the per-user download cache; [Build and
 vendoring](#build-and-vendoring)). A bare `cargo build` before any `make` (no `vendor/` yet)
 fails inside libghostty-vt-sys's build script ("GHOSTTY_SOURCE_DIR does not contain
 build.zig"), whose message we don't control; `.cargo/config.toml` says to run `make` (or
-`tools/vendor.sh`) once.
+`make vendor`) once.
 
 **Gates** (all on private sockets and a scratch `--config`, `--env-source daemon` unless the test is
 about the source): `src/env.rs`'s unit tests (the composition: each layer winning over the one
@@ -2553,11 +2553,11 @@ ours.
   points `GHOSTTY_SOURCE_DIR`, `GHOSTTY_ZIG_SYSTEM_DIR` and `ZIG` at `vendor/` with
   `relative = true`, so no tracked file holds an absolute path (a `ZIG` in the environment
   wins).
-- **`git clone && make` needs no setup step.** `make` runs `tools/vendor.sh`
-  before every build:
+- **`git clone && make` needs no setup step.** `make` fills `vendor/`
+  before every build (`crates/xtask/src/vendor.rs`; `make vendor` does only that):
   - `vendor/` (gitignored) is the checkout's own: real directories `ghostty/`,
     `ghostty-deps/`, `zig/`, and `.pins` (the pinned versions and SHA-256s it was unpacked
-    from, written last). When `.pins` matches the script's pins the script returns at once,
+    from, written last). When `.pins` matches the code's pins it returns at once,
     needing no network; a changed pin unpacks `vendor/` anew. A `vendor/` that is a symlink
     (the old `termd-vendor.sh DIR` layout) stops it, saying to remove the link.
   - The downloads live once per user, in `$XDG_CACHE_HOME/termd/vendor/` (unset:
@@ -2569,7 +2569,7 @@ ours.
     and Zig's published keys), whose trusted comment must name the file. A failure unpacks
     nothing, removes the bad cached copy, and names the URL, the expected hash and how to
     retry (run `make` again).
-  - **The verifier is ours, built with the workspace**: `crates/g3d-vendor`, on the
+  - **The verifier is ours, built with the workspace**: `crates/xtask`, on the
     `minisign-verify` crate (no dependencies; pinned in `Cargo.lock`). Rust is what termd
     builds with, so the signature check needs nothing installed and runs the same on every
     host. The other options were worse: requiring `minisign`/`rsign2` is a setup step on every
@@ -2577,7 +2577,7 @@ ours.
     minisign is found makes the check depend on what happens to be installed. The pin is the
     strong check for a known file (it is what the signature was checked against when it was
     pinned); the signature makes a wrong pin, or a pin bump, fail on the publisher's key.
-  - Bumping a pin: set the version and SHA-256s in `tools/vendor.sh` (Zig's from
+  - Bumping a pin: set the version and SHA-256s in `crates/xtask/src/vendor.rs` (Zig's from
     `index.json`; the signatures are then checked on the first fetch). libghostty-vt-sys's
     build script reruns on its env (the `vendor/` paths), not on the files under them, so a
     libghostty-vt bump comes with libghostty-rs's rev (`Cargo.toml`), which rebuilds it.
@@ -2608,8 +2608,8 @@ A build could need only Rust, no Zig and no libghostty source, by linking a pinn
   the options the build script passes today (`ReleaseFast`, the `kitty-graphics` feature, the
   baseline CPU: a native-CPU archive would not run on another machine). Built on each
   platform (an Apple Silicon Mac for macOS) or cross-built with Zig, and published as release assets.
-- **Trust.** Their SHA-256s pinned in `tools/vendor.sh` beside today's, and a
-  signature from a key of ours (minisign; `crates/g3d-vendor` checks it). Zig builds are
+- **Trust.** Their SHA-256s pinned in `crates/xtask/src/vendor.rs` beside today's, and a
+  signature from a key of ours (minisign; `crates/xtask` checks it). Zig builds are
   close to reproducible, so anyone could rebuild one from the tarballs and compare.
 - **Linking it.** libghostty-vt-sys builds from source whenever `GHOSTTY_SOURCE_DIR` is set,
   and otherwise, with its `pkg-config` feature, links an installed library found by
@@ -2629,7 +2629,6 @@ A build could need only Rust, no Zig and no libghostty source, by linking a pinn
 ```
 Cargo.toml              workspace: members crates/*, shared versions, libghostty pin
 Makefile                `make`: build g3d-termd + g3d, install into G3D_BIN_DIR
-tools/vendor.sh         libghostty-vt + Zig, verified, into vendor/
 docs/                   PROTOCOL.md, DESIGN.md, MACOS.md, CHECKS.md
 crates/
   g3d-wire/             the protocol: frame codec, op/event types, the query filter.
@@ -2640,8 +2639,8 @@ crates/
                         threads, libghostty, the socket server, status)
   g3d/                  the client library and binary: attach, watch, ls, new, send, key,
                         paste, mouse, capture, kill, status, upgrade, stop
-  g3d-vendor/           the minisign check tools/vendor.sh runs on each download, and the
-                        third-party notices `make notices` writes from vendor/
+  xtask/                what `make` runs: vendor/ (libghostty-vt + Zig, verified), the release
+                        build and install, the third-party notices
 ```
 
 Clients in other repositories depend on `g3d` and `g3d-wire` by git rev. A packed-cells encoder

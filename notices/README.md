@@ -1,7 +1,7 @@
 # notices/
 
 Licence texts that a project linked into `g3d-termd` owes and that its vendored package leaves
-out. `make notices` (`crates/g3d-vendor`) adds the files of `notices/<project>/` to that project's
+out. `make notices` (`crates/xtask`) adds the files of `notices/<project>/` to that project's
 entry, where `<project>` is its name in Ghostty's third-party report
 (`vendor/ghostty/deps/libghostty-vt-third-party.json`). It refuses a linked project with fewer
 licence files than its licence expression has `AND` terms, which is how a gap shows up here.

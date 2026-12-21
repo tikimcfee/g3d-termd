@@ -1,0 +1,199 @@
+//! The release build of g3d-termd and g3d, and its install.
+//!
+//! The binaries name no path into the machine that built them: they are bundled into releases
+//! that leave it. The panic locations of registry dependencies are absolute paths under the home
+//! directory (141 strings in one g3d-termd, measured 2026-12-21), so the build remaps the home,
+//! cargo's home, the target directory and this checkout with `--remap-path-prefix`, and the
+//! toolchain's own sources to the name its prebuilt standard library already gives them
+//! (`/rustc/<commit hash>`; the release, for a toolchain built without one). The flags go in as a
+//! `--config`: cargo joins `target.*.rustflags` with a host's own (a `build.rustflags` beside one
+//! is dropped whole), while RUSTFLAGS in the environment would replace them, so it is unset for
+//! this build. Then both binaries are read back, and neither is installed when one still names
+//! the home directory, cargo's home, the target directory or the checkout.
+
+use crate::notices::NOTICES_FILE;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::{fs, io};
+
+const BINS: [&str; 2] = ["g3d-termd", "g3d"];
+
+/// The places on this machine a source file can sit.
+struct Machine {
+    home: PathBuf,
+    cargo_home: PathBuf,
+    target: PathBuf,
+    checkout: PathBuf,
+    /// The toolchain's own sources, when they are installed.
+    rust_src: Option<PathBuf>,
+    /// rustc's commit hash, or its release.
+    rust_id: String,
+}
+
+/// What `rustc -vV` calls this toolchain.
+fn rust_id(version: &str) -> Option<&str> {
+    ["commit-hash: ", "release: "]
+        .iter()
+        .filter_map(|key| version.lines().find_map(|line| line.strip_prefix(key)))
+        .map(str::trim)
+        .find(|id| !id.is_empty() && *id != "unknown")
+}
+
+/// Whether `bytes` holds `text` anywhere.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let text = text.as_bytes();
+    let Some(&first) = text.first() else { return false };
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|&b| b == first) {
+        if rest[at..].starts_with(text) {
+            return true;
+        }
+        rest = &rest[at + 1..];
+    }
+    false
+}
+
+impl Machine {
+    fn discover(root: &Path) -> Result<Self, String> {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        let home = var("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.parent().is_some())
+            .ok_or("HOME is unset or /, so there is no home directory to keep out of the binaries")?;
+        let rustc = |args: &[&str]| {
+            let out = Command::new("rustc").args(args).current_dir(root).output();
+            let out = out.map_err(|e| format!("cannot run rustc: {e}"))?;
+            Ok::<_, String>(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let rust_src = PathBuf::from(rustc(&["--print", "sysroot"])?).join("lib/rustlib/src/rust");
+        Ok(Self {
+            cargo_home: var("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from),
+            target: root.join(var("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into())),
+            checkout: root.to_path_buf(),
+            rust_src: rust_src.is_dir().then_some(rust_src),
+            rust_id: rust_id(&rustc(&["-vV"])?).ok_or("rustc -vV names no version")?.to_owned(),
+            home,
+        })
+    }
+
+    /// `--config` for the remapped build. rustc applies the last prefix that matches, so the
+    /// widest path comes first.
+    fn remap_config(&self) -> String {
+        let toolchain = self.rust_src.iter().map(|src| (src, format!("/rustc/{}", self.rust_id)));
+        let flags: Vec<String> = [(&self.home, "~".to_owned()), (&self.cargo_home, "~/.cargo".to_owned())]
+            .into_iter()
+            .chain(toolchain)
+            .chain([(&self.target, "target".to_owned()), (&self.checkout, ".".to_owned())])
+            .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
+            .map(|flag| format!("\"{}\"", flag.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect();
+        format!("target.\"cfg(all())\".rustflags=[{}]", flags.join(", "))
+    }
+
+    /// `Err` when `bin` cannot be read or names a place on this machine.
+    fn read_back(&self, bin: &Path) -> Result<(), String> {
+        let bytes = fs::read(bin).map_err(|e| format!("cannot read {} to check it: {e}", bin.display()))?;
+        let places = [&self.home, &self.cargo_home, &self.target, &self.checkout];
+        match places.iter().find(|place| holds(&bytes, &place.display().to_string())) {
+            Some(place) => Err(format!("{} names {}: not installed", bin.display(), place.display())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Copies `src` beside `dst` and renames it over. A running daemon holds g3d-termd ("text file
+/// busy" for a copy onto it); a rename leaves its inode running, and the next start (or
+/// `g3d upgrade`) gets the new one.
+fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut name = dst.file_name().unwrap_or_default().to_owned();
+    name.push(".new");
+    let new = dst.with_file_name(name);
+    fs::copy(src, &new).and_then(|_| fs::rename(&new, dst)).map_err(|e| {
+        let _ = fs::remove_file(&new);
+        format!("cannot copy {} to {}: {e}", src.display(), dst.display())
+    })
+}
+
+/// Builds both programs, reads them back, and only then installs them into `bindir`.
+pub fn install(root: &Path, bindir: &Path) -> Result<(), String> {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err("g3d-termd is built on Linux and macOS only (no PTYs elsewhere; docs/DESIGN.md)".to_owned());
+    }
+    let machine = Machine::discover(root)?;
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["build", "--release", "--locked"])
+        .args(BINS.iter().flat_map(|bin| ["-p", bin]))
+        .args(["--config", &machine.remap_config()])
+        .status()
+        .map_err(|e| format!("cannot run cargo: {e}"))?;
+    if !status.success() {
+        return Err(format!("the release build failed ({status})"));
+    }
+    let built = BINS.map(|bin| machine.target.join("release").join(bin));
+    built.iter().try_for_each(|bin| machine.read_back(bin))?;
+
+    fs::create_dir_all(bindir).map_err(|e| format!("cannot create {}: {e}", bindir.display()))?;
+    // The notices describe the build they were written after.
+    let notices = bindir.join(NOTICES_FILE);
+    match fs::remove_file(&notices) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {e}", notices.display()));
+        }
+        _ => {}
+    }
+    for (src, bin) in built.iter().zip(BINS) {
+        replace_file(src, &bindir.join(bin))?;
+        println!("installed {}", bindir.join(bin).display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine() -> Machine {
+        Machine {
+            home: "/srv/me".into(),
+            cargo_home: "/opt/cargo".into(),
+            target: "/var/tmp/target".into(),
+            checkout: "/work/termd".into(),
+            rust_src: Some("/opt/rust/src".into()),
+            rust_id: "abc123".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_binary_that_names_this_machine_is_refused() {
+        let file = std::env::temp_dir().join(format!("xtask-read-back-{}", std::process::id()));
+        let put = |text: &str| fs::write(&file, [b"\xff\0", text.as_bytes(), b"\0\xfe"].concat()).unwrap();
+        put("~/.cargo/registry/x.rs ./crates/a.rs target/x.rs /rustc/abc123/library/a.rs /srv/m");
+        machine().read_back(&file).unwrap();
+        for place in ["/srv/me/x.rs", "/opt/cargo/registry/x.rs", "/var/tmp/target/x.rs", "//work/termd/x.rs"] {
+            put(place);
+            assert!(machine().read_back(&file).unwrap_err().contains("not installed"), "{place}");
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(machine().read_back(&file).unwrap_err().contains("cannot read"));
+    }
+
+    #[test]
+    fn the_widest_path_is_remapped_first() {
+        assert_eq!(
+            machine().remap_config(),
+            "target.\"cfg(all())\".rustflags=[\"--remap-path-prefix=/srv/me=~\", \
+             \"--remap-path-prefix=/opt/cargo=~/.cargo\", \"--remap-path-prefix=/opt/rust/src=/rustc/abc123\", \
+             \"--remap-path-prefix=/var/tmp/target=target\", \"--remap-path-prefix=/work/termd=.\"]"
+        );
+    }
+
+    #[test]
+    fn a_toolchain_is_named_by_its_commit_or_its_release() {
+        assert_eq!(rust_id("commit-hash: 88d9e12ae\nrelease: 1.98.0"), Some("88d9e12ae"));
+        assert_eq!(rust_id("commit-hash: unknown\nrelease: 1.98.0"), Some("1.98.0"));
+        assert_eq!(rust_id(""), None);
+    }
+}

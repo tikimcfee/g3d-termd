@@ -1,4 +1,4 @@
-# Third-party notices (`make notices`, crates/g3d-vendor): the licences a crate linked into
+# Third-party notices (`make notices`, crates/xtask): the licences a crate linked into
 # g3d-termd or g3d may be used under, in the order cargo-about picks one from an `OR`.
 accepted = [
     "MIT",

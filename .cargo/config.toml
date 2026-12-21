@@ -1,5 +1,5 @@
-# libghostty-vt builds from the verified release tarballs and Zig that tools/vendor.sh
-# unpacks into vendor/ (gitignored; `make` runs it, or run it once before a bare
+# libghostty-vt builds from the verified release tarballs and Zig that `make vendor`
+# unpacks into vendor/ (gitignored; `make` does it, or run it once before a bare
 # `cargo build`): no build-time git fetch, no absolute paths here.
 [env]
 GHOSTTY_SOURCE_DIR = { value = "vendor/ghostty", relative = true }

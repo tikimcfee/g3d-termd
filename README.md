@@ -17,10 +17,10 @@ Linux and macOS. One daemon per *namespace*; its socket is `termd-<ns>.sock` in
 
 ## Build and install
 
-Needs Rust 1.96 or newer, `curl`, and `sha256sum` or `shasum`. Nothing else: the first build
+Needs Rust 1.96 or newer, `make`, `curl` and `tar` (with xz). Nothing else: the first build
 fetches libghostty-vt's release tarballs and a pinned Zig into a per-user cache, checks each
-against a pinned SHA-256 and its minisign signature (`crates/g3d-vendor`), and unpacks them into
-`vendor/` (`tools/vendor.sh`). Later builds and new checkouts fill from the cache.
+against a pinned SHA-256 and its minisign signature and unpacks them into
+`vendor/` (`crates/xtask`). Later builds and new checkouts fill from the cache.
 
 ```
 make                            # build g3d-termd + g3d, install into $G3D_BIN_DIR ($HOME/.local/bin)
@@ -81,8 +81,8 @@ crates/
   g3d-hold/     the holder: PTY fds, spawning, reaping, the screen store, brain supervision
   g3d-termd/    the daemon binary: the holder's entry and the brain
   g3d/          the client binary and library
-  g3d-vendor/   the minisign check tools/vendor.sh runs on each download
-tools/vendor.sh fills vendor/ with libghostty-vt + Zig, verified
+  xtask/        what `make` runs: fills vendor/ with libghostty-vt + Zig, verified; the
+                release build and install; the third-party notices
 ```
 
 ## Licence

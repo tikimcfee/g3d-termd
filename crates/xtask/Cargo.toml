@@ -1,0 +1,16 @@
+# What the Makefile's targets run, in Rust so that nothing is installed for them: it builds before
+# vendor/ exists, so it depends on nothing that needs libghostty.
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "This repository's own vendoring, release build and notices (the Makefile's targets)"
+
+[dependencies]
+clap.workspace = true
+minisign-verify = "0.3.0"
+serde_json.workspace = true
+sha2 = "0.10.9"

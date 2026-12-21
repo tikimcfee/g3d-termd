@@ -1,64 +1,23 @@
-//! g3d-vendor: what the build needs done with vendor/, in Rust so that nothing is installed
-//! for it.
-//!
-//!   g3d-vendor verify <public key (base64)> <file> <file.minisig>
-//!   g3d-vendor notices <cargo-about program> <out file>
-//!
-//! `verify` checks a download against its minisign signature, for tools/vendor.sh. It exits 0
-//! when the signature is good: made by that key, over the file's bytes (a prehashed signature:
-//! both Ghostty and Zig sign so), with a trusted comment naming the file (`file:<name>`, so a
-//! signature over another release's file doesn't pass). Anything else exits 1 saying why. The
-//! script also checks each file against its pinned SHA-256.
-//!
-//! `notices` writes the third-party notices that travel with g3d-termd and g3d when they leave
-//! this machine (`make notices`), from the checkout's root. Two sources, neither kept by hand:
-//! cargo-about lists the crates of the locked graph for this host with the text of the licence
-//! each is used under (about.toml, about.hbs), and libghostty-vt's own report
-//! (vendor/ghostty/deps/libghostty-vt-third-party.json) says which native projects are linked
-//! into the library, whose licence files are then read out of vendor/, with the texts a package
-//! leaves out from notices/ (notices/README.md). A crate with a licence about.toml does not
-//! accept, a linked project with fewer licence files than its licence has `AND` terms, a project
-//! the report marks neither `linked` nor `build`, and a result that lists nothing are errors:
-//! no notices file is written.
+//! The third-party notices that travel with g3d-termd and g3d when they leave this machine
+//! (`make notices`). Two sources, neither kept by hand: cargo-about lists the crates of the locked
+//! graph for this host with the text of the licence each is used under (about.toml, about.hbs),
+//! and libghostty-vt's own report (vendor/ghostty/deps/libghostty-vt-third-party.json) says which
+//! native projects are linked into the library, whose licence files are then read out of vendor/,
+//! with the texts a package leaves out from notices/ (notices/README.md). A crate with a licence
+//! about.toml does not accept, a linked project with fewer licence files than its licence has
+//! `AND` terms, a project the report marks neither `linked` nor `build`, and a result that lists
+//! nothing are errors: no notices file is written.
 
-use minisign_verify::{PublicKey, Signature};
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::Command;
 
-const USAGE: &str = "usage: g3d-vendor verify <public key> <file> <file.minisig>\n       g3d-vendor notices <cargo-about program> <out file>";
+/// The notices' name beside the binaries. glyph3d-rs's bundles look for it under this name.
+pub const NOTICES_FILE: &str = "g3d-termd-THIRD-PARTY-NOTICES.txt";
 
 /// How about.hbs starts the line of each crate, which is how they are counted.
 const CRATE_LINE: &str = "  - ";
 const RULE: &str = "================================================================================";
 const THIN_RULE: &str = "--------------------------------------------------------------------------------";
-
-fn verify(key: &str, file: &Path, sig: &Path) -> Result<(), String> {
-    let key = PublicKey::from_base64(key).map_err(|e| format!("public key {key}: {e}"))?;
-    let text = std::fs::read_to_string(sig).map_err(|e| format!("{}: {e}", sig.display()))?;
-    let sig_parsed = Signature::decode(&text).map_err(|e| format!("{}: {e}", sig.display()))?;
-    let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{}: no file name", file.display()))?;
-    let names_file = sig_parsed.trusted_comment().split('\t').any(|field| field == format!("file:{name}"));
-    if !names_file {
-        return Err(format!(
-            "{}: its trusted comment ({}) does not name {name}",
-            sig.display(),
-            sig_parsed.trusted_comment()
-        ));
-    }
-    let mut stream = key.verify_stream(&sig_parsed).map_err(|e| format!("{}: {e}", sig.display()))?;
-    let mut f = File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", file.display()))?;
-        if n == 0 {
-            break;
-        }
-        stream.update(&buf[..n]);
-    }
-    stream.finalize().map_err(|e| format!("{}: {e}", file.display()))
-}
 
 /// The licence files at the top of `dir`, by name.
 fn licence_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -154,8 +113,9 @@ fn crates_listed(notices: &str) -> usize {
 
 /// The crates' part: runs cargo-about into `file` and returns its text and how many crates it
 /// lists.
-fn crates_notices(about: &str, host: &str, file: &Path) -> Result<(String, usize), String> {
+fn crates_notices(root: &Path, about: &str, host: &str, file: &Path) -> Result<(String, usize), String> {
     let status = Command::new(about)
+        .current_dir(root)
         .args(["generate", "about.hbs", "--config", "about.toml", "--workspace"])
         .args(["--target", host, "--frozen", "--fail", "--output-file"])
         .arg(file)
@@ -174,25 +134,24 @@ fn crates_notices(about: &str, host: &str, file: &Path) -> Result<(String, usize
     }
 }
 
-/// Writes the notices of this checkout's g3d-termd and g3d to `out`; returns how many crates and
-/// how many native projects they list. Runs from the checkout's root.
-fn notices(about: &str, out: &Path) -> Result<(usize, usize), String> {
+/// Writes the notices of `root`'s g3d-termd and g3d to `out`, and says how many crates and native
+/// projects they list.
+pub fn write(root: &Path, about: &str, out: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    if !Path::new("about.toml").is_file() || !Path::new("vendor").is_dir() {
-        return Err("no about.toml and vendor/ here: run from the checkout's root, after tools/vendor.sh".to_owned());
-    }
+    // cargo-about runs in `root`, wherever this does.
+    let out = &std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let rustc = Command::new("rustc").arg("-vV").output().map_err(|e| format!("rustc -vV: {e}"))?;
     let rustc = String::from_utf8_lossy(&rustc.stdout).into_owned();
     let host = rustc
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .ok_or("rustc -vV names no host to list dependencies for")?;
-    let (native, linked) = native_notices(Path::new("vendor"), Path::new("notices"))?;
+    let (native, linked) = native_notices(&root.join("vendor"), &root.join("notices"))?;
 
     // cargo-about writes beside `out`, and the whole text is written under a second name and
     // renamed over `out`: a failure leaves no half of a notices file, and neither of the two.
     let crates_file = PathBuf::from(format!("{}.crates", out.display()));
-    let crates = crates_notices(about, host, &crates_file);
+    let crates = crates_notices(root, about, host, &crates_file);
     let _ = std::fs::remove_file(&crates_file);
     let (crates_text, crates) = crates?;
     let whole = PathBuf::from(format!("{}.new", out.display()));
@@ -204,98 +163,19 @@ fn notices(about: &str, out: &Path) -> Result<(usize, usize), String> {
             let _ = std::fs::remove_file(&whole);
             format!("{}: {e}", out.display())
         })?;
-    Ok((crates, linked))
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
-        ["verify", key, file, sig] => match verify(key, Path::new(file), Path::new(sig)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("g3d-vendor: signature check failed: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        ["notices", about, out] => match notices(about, Path::new(out)) {
-            Ok((crates, linked)) => {
-                println!("g3d-vendor: {crates} crates and {linked} native projects listed in {out}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("g3d-vendor: no notices written: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
-    }
+    println!("notices: {crates} crates and {linked} native projects listed in {}", out.display());
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CRATE_LINE, crates_listed, native_notices, verify};
+    use super::{CRATE_LINE, crates_listed, native_notices};
     use std::path::{Path, PathBuf};
 
-    // minisign-verify's own prehashed vector: key E7620F1842B4E81F signing "test" as file:test.
-    const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-    const SIG: &str = "untrusted comment: signature from minisign secret key
-RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=
-trusted comment: timestamp:1556193335\tfile:test
-y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==
-";
-
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("g3d-vendor-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("xtask-notices-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    fn write(d: &std::path::Path, name: &str, bytes: &[u8]) -> (PathBuf, PathBuf) {
-        let file = d.join(name);
-        let sig = d.join(format!("{name}.minisig"));
-        std::fs::write(&file, bytes).unwrap();
-        std::fs::write(&sig, SIG).unwrap();
-        (file, sig)
-    }
-
-    #[test]
-    fn good_signature_passes() {
-        let d = dir("good");
-        let (file, sig) = write(&d, "test", b"test");
-        assert_eq!(verify(KEY, &file, &sig), Ok(()));
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn changed_bytes_fail() {
-        let d = dir("bytes");
-        let (file, sig) = write(&d, "test", b"Test");
-        let err = verify(KEY, &file, &sig).unwrap_err();
-        assert!(err.contains("signature verification failed"), "{err}");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn another_files_signature_fails() {
-        let d = dir("name");
-        let (file, sig) = write(&d, "other", b"test");
-        let err = verify(KEY, &file, &sig).unwrap_err();
-        assert!(err.contains("does not name other"), "{err}");
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn another_key_fails() {
-        let d = dir("key");
-        let (file, sig) = write(&d, "test", b"test");
-        // Zig's key: a real key, not the one that made this signature.
-        let err = verify("RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U", &file, &sig).unwrap_err();
-        assert!(err.contains("key"), "{err}");
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A vendor/ with Ghostty, Zig and the third-party `report`; `licensed` names the package

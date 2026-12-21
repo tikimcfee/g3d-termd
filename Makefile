@@ -11,17 +11,48 @@
 # the first fetches and verifies libghostty-vt's release tarballs and Zig into the per-user cache,
 # the rest return at once. Release builds have no test hooks (the `test-hooks` feature is the
 # tests' alone). Linux and macOS only (no PTYs elsewhere; docs/DESIGN.md).
+#
+# The binaries name no path into the machine that built them: they are bundled into releases that
+# leave it. The panic locations of registry dependencies are absolute paths under the home
+# directory (141 strings in one g3d-termd, measured 2026-12-21), so the build remaps the home,
+# cargo's home and this checkout with --remap-path-prefix (and the toolchain's sources, below,
+# which name no person). The flags go in as a --config: cargo
+# joins `target.*.rustflags` with a host's own (a `build.rustflags` beside one is dropped whole),
+# while RUSTFLAGS in the environment would replace them, so it is unset for this build. Then both
+# binaries are read back, and `make` stops before installing one that still names the home
+# directory, cargo's home or the checkout.
 
 G3D_BIN_DIR ?= $(HOME)/.local/bin
 BIN_DIR     := $(abspath $(G3D_BIN_DIR))
 CARGO_OUT   := $(or $(CARGO_TARGET_DIR),target)
 HOST_OS     := $(shell uname -s)
+CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
+# The toolchain's own sources, under the name its prebuilt standard library already gives them
+# (/rustc/<commit hash>; the release, for a toolchain built without a hash). No private path, but
+# a panic in standard-library code instantiated here otherwise reads as wherever this host
+# unpacked rust-src. Empty without rust-src: nothing to remap then.
+RUST_SRC    := $(wildcard $(shell rustc --print sysroot 2>/dev/null)/lib/rustlib/src/rust)
+RUST_ID     := $(shell rustc -vV 2>/dev/null | sed -n -e 's/^commit-hash: //p' -e 's/^release: //p' | grep -v '^unknown$$' | head -1)
+comma       := ,
+# rustc applies the last prefix that matches, so the widest path comes first.
+REMAP_FLAGS := "--remap-path-prefix=$(HOME)=~", "--remap-path-prefix=$(CARGO_HOME_DIR)=~/.cargo", $(if $(and $(RUST_SRC),$(RUST_ID)),"--remap-path-prefix=$(RUST_SRC)=/rustc/$(RUST_ID)"$(comma) )"--remap-path-prefix=$(CURDIR)=."
 
 .PHONY: install vendor check clean
 
 install: vendor
 ifneq ($(filter Linux Darwin,$(HOST_OS)),)
-	CARGO_BUILD_JOBS=$${CARGO_BUILD_JOBS:-8} cargo build --release --locked -p g3d-termd -p g3d
+ifeq ($(filter-out /,$(HOME)),)
+	@echo "g3d-termd: HOME is unset or /, so there is no home directory to keep out of the binaries" >&2; exit 1
+endif
+	env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_JOBS=$${CARGO_BUILD_JOBS:-8} \
+	    cargo build --release --locked -p g3d-termd -p g3d \
+	    --config 'target."cfg(all())".rustflags=[$(REMAP_FLAGS)]'
+	@for bin in g3d-termd g3d; do \
+	    [ -r $(CARGO_OUT)/release/$$bin ] || { echo "g3d-termd: cannot read $(CARGO_OUT)/release/$$bin to check it" >&2; exit 1; }; \
+	    if LC_ALL=C grep -a -q -F -e '$(HOME)' -e '$(CARGO_HOME_DIR)' -e '$(CURDIR)' $(CARGO_OUT)/release/$$bin; then \
+	        echo "g3d-termd: $(CARGO_OUT)/release/$$bin names $(HOME), $(CARGO_HOME_DIR) or $(CURDIR): not installed" >&2; exit 1; \
+	    fi; \
+	done
 	# Copy, then rename over: a running daemon holds g3d-termd ("text file busy" for a cp onto it),
 	# and a rename leaves its inode running while the next start (or `g3d upgrade`) gets the new.
 	@mkdir -p $(BIN_DIR)

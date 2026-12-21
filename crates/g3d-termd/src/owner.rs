@@ -1842,7 +1842,7 @@ impl Owner {
     }
 
     fn cells_sub_has_pending(&self, s: &Sub) -> bool {
-        if s.cells_drop_hold && !self.cells_dirty {
+        if s.cells_drop_hold {
             return false;
         }
         self.cells_dirty
@@ -2397,6 +2397,9 @@ impl Owner {
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
         self.compress_pending = true;
         self.cells_dirty = true;
+        for s in &mut self.subs {
+            s.cells_drop_hold = false;
+        }
         let _ = self.observe_sync_output();
         // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
         // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
@@ -5835,5 +5838,142 @@ mod tests {
         assert!(!add_credit_grant(&flood, u16::MAX));
         assert_eq!(flood.swap(0, AcqRel), u32::MAX);
         assert_eq!(apply_credit_window(0, u32::MAX), CELLS_WINDOW_MAX);
+    }
+
+    #[test]
+    fn cells_drop_hold_cleared_by_pty_output_survives_other_sub_flush() {
+        use super::*;
+
+        let reg = Registry::for_test(8);
+        let (tref, rx) = TermRef::for_test_with_rx("drop-hold-test", 1);
+        let wake = Arc::new(Wake::new().expect("wake fd"));
+        let fx = Rc::new(Fx::default());
+        let meta = Meta {
+            argv: vec!["/bin/sh".into()],
+            login: false,
+            cwd: "/".into(),
+            env: Vec::new(),
+            scrollback: 1024,
+            colors: Colors::default(),
+            cell_px: [8, 16],
+            term: "xterm-256color".into(),
+            created_at: 1,
+            label: String::new(),
+        };
+        let mut term = Terminal::new(80, 24).unwrap();
+        configure(&mut term, &fx, &meta, 80, 24, true).unwrap();
+
+        let now = Instant::now();
+        let make_cells_sub = |conn: ConnId, window: u16, drop_hold: bool| Sub {
+            conn,
+            client: format!("c{conn}"),
+            out: ConnOut::new(),
+            shared: Arc::new(SubShared::new(wake.clone())),
+            role: Role::Attach,
+            mode: Mode::Cells,
+            flow: Flow::Lossy,
+            want_flow: None,
+            viewport: None,
+            view: None,
+            sent_end: 0,
+            lag: None,
+            mouse: None,
+            state_events: true,
+            handle_suspended: false,
+            conn_suspended: false,
+            pending_history_rows: 0,
+            cells_frame_id: 0,
+            cells_baseline: crate::cells::CellsBaseline::default(),
+            cells_window: window,
+            cells_credit_grant: Some(Arc::new(AtomicU32::new(0))),
+            cells_pace: PaceBucket::new(DEFAULT_PACE_HZ, now),
+            cells_drop_hold: drop_hold,
+            cells_sync_epoch: 0,
+        };
+
+        let mut owner = Owner {
+            reg,
+            tref,
+            wake: wake.clone(),
+            rx,
+            term,
+            keyboard: None,
+            fx,
+            master: None,
+            slot: 0,
+            exit: None,
+            seq: 0,
+            subs: vec![
+                // Sub A: previously dropped an oversized frame and is currently window-gated.
+                make_cells_sub(1, 0, true),
+                // Sub B: open window and ready to flush immediately.
+                make_cells_sub(2, CELLS_WINDOW_MAX, false),
+            ],
+            input: Vec::new(),
+            modes: Modes::default(),
+            title: String::new(),
+            pwd: String::new(),
+            eof: false,
+            last_output: now,
+            compress_pending: false,
+            snap_seq: 0,
+            last_snap: now,
+            kept_seq: 0,
+            unconfirmed: VecDeque::new(),
+            cut: false,
+            killing: None,
+            leaving_kill: false,
+            kill_replies: Vec::new(),
+            pending_done: Vec::new(),
+            done: false,
+            flow_shown: "live",
+            sampled: None,
+            snap_sizes: [0, 0],
+            pasting: None,
+            paste_over: Vec::new(),
+            lease: None,
+            last_lease: None,
+            last_writer: None,
+            mouse_grab: None,
+            cut_released: Vec::new(),
+            mouse_reset: mouse::MouseResetScanner::new(),
+            owner_seq: 1,
+            created_at: 1,
+            state_ver: 1,
+            cells: None,
+            cells_dirty: false,
+            cells_error_logged: false,
+            cells_sync_since: None,
+            cells_sync_released: false,
+            cells_sync_epoch: 0,
+            cells_sync_was_on: false,
+        };
+
+        // While held with no new PTY output, Sub A must not report pending (prevents spin).
+        assert!(!owner.cells_sub_has_pending(&owner.subs[0]));
+
+        // New PTY output arrives: Owner::process() clears A.cells_drop_hold and marks dirty.
+        owner.process(Arc::from(b"new output\r\n".as_slice()));
+        assert!(!owner.subs[0].cells_drop_hold, "Owner::process() must clear cells_drop_hold on every sub");
+        assert!(owner.cells_dirty);
+        assert!(owner.cells_sub_has_pending(&owner.subs[0]));
+
+        // Sub B flushes immediately and clears global `self.cells_dirty` while A stays window-gated.
+        owner.flush_cells(false);
+        assert!(!owner.cells_dirty, "Sub B flush clears global cells_dirty");
+        assert_eq!(owner.subs[1].cells_frame_id, 1, "Sub B must receive its CELLS frame");
+        assert_eq!(owner.subs[0].cells_frame_id, 0, "Sub A is still window-gated");
+
+        // Regression check: Sub A must still have pending cells after global cells_dirty cleared.
+        assert!(
+            owner.cells_sub_has_pending(&owner.subs[0]),
+            "Sub A must remain pending after Sub B clears global cells_dirty"
+        );
+
+        // Once Sub A receives CREDIT (window opens), flushing delivers its frame.
+        owner.subs[0].cells_window = 1;
+        owner.flush_cells(false);
+        assert_eq!(owner.subs[0].cells_frame_id, 1, "Sub A must recover once CREDIT opens its window");
+        assert!(!owner.cells_sub_has_pending(&owner.subs[0]));
     }
 }

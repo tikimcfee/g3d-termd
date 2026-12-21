@@ -85,4 +85,19 @@ crates/
 tools/vendor.sh fills vendor/ with libghostty-vt + Zig, verified
 ```
 
-MIT licensed.
+## Licence
+
+Copyright (C) 2024-2026 tikimcfee.
+
+This program is free software: you can redistribute it and modify it under the terms of the GNU
+Affero General Public License as published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version. It comes with no warranty. `LICENSE` is the
+full text. Everything up to and including commit `fb687f5` was published under the MIT licence, and
+stays so.
+
+In plain words (a summary; the licence text is what binds): make what you want from it, and what
+you make from it stays open. Pass a build on, or run a changed version for other people over a
+network, and they are owed your source under these same terms. No closed binaries.
+
+Code from other projects keeps its own licence: `make notices` writes the list, with each licence
+text, for the crates and the native code linked into `g3d-termd` and `g3d`.

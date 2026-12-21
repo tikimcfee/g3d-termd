@@ -1,0 +1,30 @@
+# What the locked dependency graph is held to (`make audit`, cargo-deny). It fetches the advisory
+# database, so its answer changes without a commit here: run it before a release.
+
+[graph]
+# The platforms the binaries are built for.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+# An entry here is a decision: the advisory's id, and why it does not stop a release.
+ignore = []
+
+[licenses]
+# Licences whose code may be linked into g3d-termd and g3d (about.toml's list; not every one
+# is in use at a given lock).
+unused-allowed-license = "allow"
+allow = ["MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]
+
+[licenses.private]
+# This workspace's own crates are `publish = false`.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# libghostty-vt's Rust binding, pinned by rev in Cargo.toml.
+allow-git = ["https://github.com/Uzaaft/libghostty-rs"]

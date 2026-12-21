@@ -189,6 +189,7 @@ name = "g3d-vendor"
 version = "0.1.0"
 dependencies = [
  "minisign-verify",
+ "serde_json",
 ]
 
 [[package]]

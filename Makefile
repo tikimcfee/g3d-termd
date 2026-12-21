@@ -2,6 +2,8 @@
 #
 #   make            Build g3d-termd and g3d (release) and install them into $(G3D_BIN_DIR)
 #   make check      cargo fmt --check, clippy (with and without the test hooks), cargo test
+#   make notices    make, then write the third-party notices beside the binaries (needs cargo-about)
+#   make audit      hold the locked dependency graph to deny.toml (needs cargo-deny and the network)
 #   make clean      cargo clean (not vendor/, not the installed binaries)
 #
 # G3D_BIN_DIR is the ONE place the binaries live (default $(HOME)/.local/bin). A checkout that must
@@ -21,6 +23,12 @@
 # while RUSTFLAGS in the environment would replace them, so it is unset for this build. Then both
 # binaries are read back, and `make` stops before installing one that still names the home
 # directory, cargo's home or the checkout.
+#
+# A release that bundles the binaries also carries their third-party notices: `make notices`
+# writes $(NOTICES) beside them (crates/g3d-vendor says from what), and a plain `make` removes
+# that file, since it describes the build it was written after. CARGO_ABOUT and CARGO_DENY name
+# the two tools when they are not on PATH (cargo install --locked cargo-about --features cli;
+# cargo install --locked cargo-deny).
 
 G3D_BIN_DIR ?= $(HOME)/.local/bin
 BIN_DIR     := $(abspath $(G3D_BIN_DIR))
@@ -34,10 +42,13 @@ CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
 RUST_SRC    := $(wildcard $(shell rustc --print sysroot 2>/dev/null)/lib/rustlib/src/rust)
 RUST_ID     := $(shell rustc -vV 2>/dev/null | sed -n -e 's/^commit-hash: //p' -e 's/^release: //p' | grep -v '^unknown$$' | head -1)
 comma       := ,
+NOTICES     := $(BIN_DIR)/g3d-termd-THIRD-PARTY-NOTICES.txt
+CARGO_ABOUT ?= cargo-about
+CARGO_DENY  ?= cargo-deny
 # rustc applies the last prefix that matches, so the widest path comes first.
 REMAP_FLAGS := "--remap-path-prefix=$(HOME)=~", "--remap-path-prefix=$(CARGO_HOME_DIR)=~/.cargo", $(if $(and $(RUST_SRC),$(RUST_ID)),"--remap-path-prefix=$(RUST_SRC)=/rustc/$(RUST_ID)"$(comma) )"--remap-path-prefix=$(CURDIR)=."
 
-.PHONY: install vendor check clean
+.PHONY: install vendor check notices audit clean
 
 install: vendor
 ifneq ($(filter Linux Darwin,$(HOST_OS)),)
@@ -56,6 +67,7 @@ endif
 	# Copy, then rename over: a running daemon holds g3d-termd ("text file busy" for a cp onto it),
 	# and a rename leaves its inode running while the next start (or `g3d upgrade`) gets the new.
 	@mkdir -p $(BIN_DIR)
+	@rm -f $(NOTICES)
 	cp $(CARGO_OUT)/release/g3d-termd $(BIN_DIR)/g3d-termd.new && mv -f $(BIN_DIR)/g3d-termd.new $(BIN_DIR)/g3d-termd
 	cp $(CARGO_OUT)/release/g3d $(BIN_DIR)/g3d.new && mv -f $(BIN_DIR)/g3d.new $(BIN_DIR)/g3d
 	@echo "Installed $(BIN_DIR)/g3d-termd $(BIN_DIR)/g3d"
@@ -71,6 +83,12 @@ check: vendor
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --features g3d-termd/test-hooks -- -D warnings
 	cargo test --workspace --features g3d-termd/test-hooks
+
+notices: install
+	cargo run -q --release --locked -p g3d-vendor -- notices $(CARGO_ABOUT) $(NOTICES)
+
+audit:
+	$(CARGO_DENY) check advisories licenses sources
 
 clean:
 	cargo clean

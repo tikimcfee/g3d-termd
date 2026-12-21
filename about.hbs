@@ -1,0 +1,22 @@
+Third-party notices: g3d-termd and g3d
+======================================
+
+g3d-termd and g3d are built from the open-source crates listed here, and
+g3d-termd from the native code listed after them. Each is used under the
+licence it is listed with; the text of every licence follows.
+
+{{#each overview}}
+  {{{name}}} ({{count}})
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+
+{{/each}}

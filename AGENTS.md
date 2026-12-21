@@ -43,6 +43,9 @@ cargo test --workspace --features g3d-termd/test-hooks
 
 - The daemon's tests need `--features g3d-termd/test-hooks`; without it they fail loud saying so.
   Release builds (`make`) never have the hooks.
+- `make` is how a binary that leaves this machine is built: it remaps the home directory, cargo's
+  home and the checkout out of every path rustc writes, and stops before installing a binary that
+  still names one (the Makefile's header says why). A bare `cargo build --release` leaves them in.
 - A bare `cargo build` before `vendor/` exists fails inside libghostty-vt-sys's build script
   ("GHOSTTY_SOURCE_DIR does not contain build.zig"): run `tools/vendor.sh` (or `make`) once.
 - Builds are heavy (libghostty's Zig build): keep `CARGO_BUILD_JOBS` at 8 or below.

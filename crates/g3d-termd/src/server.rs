@@ -14,7 +14,7 @@ use rustix::process::Signal;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
@@ -814,9 +814,10 @@ fn no_descriptors(srv: &Server) -> Vec<u8> {
 
 struct SubEntry {
     term: Arc<TermRef>,
-    /// (1.14) Shared saturating credit-grant flag for `Mode::Cells` subscriptions (`None` for
-    /// `raw`/`none`). Socket sets `true` and wakes `term` only on a `false -> true` edge.
-    credit: Option<Arc<AtomicBool>>,
+    /// (1.15) Shared accumulating credit-grant counter for `Mode::Cells` subscriptions (`None`
+    /// for `raw`/`none`). Socket adds `add as u32` (saturating) and wakes `term` only when the
+    /// previous count was `0`.
+    credit: Option<Arc<AtomicU32>>,
 }
 
 struct Conn {
@@ -1014,16 +1015,16 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             Flow::Continue
         }
         ty::CREDIT => {
-            if g3d_wire::parse_credit(&f.payload).is_none() {
+            let Some(add) = g3d_wire::parse_credit(&f.payload) else {
                 return fatal(
                     &c.out,
                     code::BAD_FRAME,
                     format!("CREDIT payload must be a non-zero u16 (got {} byte(s))", f.payload.len()),
                 );
-            }
+            };
             if let Some(entry) = c.subs.get(&f.stream)
                 && let Some(credit) = &entry.credit
-                && !credit.swap(true, SeqCst)
+                && owner::add_credit_grant(credit, add)
             {
                 entry.term.wake();
             }
@@ -1241,7 +1242,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if c.subs.contains_key(&t.handle) {
                 reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
             } else {
-                let credit = (mode == Mode::Cells).then(|| Arc::new(AtomicBool::new(false)));
+                let credit = (mode == Mode::Cells).then(|| Arc::new(AtomicU32::new(0)));
                 let (tx, rx) = oneshot::channel();
                 let cmd = Cmd {
                     conn: c.id,
@@ -1364,6 +1365,52 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 reply_err(&c.out, req, code::BAD_REQUEST, "suspend requires exactly one of handle or all: true");
             }
         },
+        Op::SetPace(sp) => {
+            if let Err(msg) = owner::validate_pace_hz(sp.hz) {
+                reply_err(&c.out, req, code::BAD_REQUEST, msg);
+                return Flow::Continue;
+            }
+            match (sp.handle, sp.all) {
+                (Some(h), None | Some(false)) => {
+                    if let Some(t) = subscribed(srv, c, req, h).cloned() {
+                        to_owner(c, &t, req, TermOp::SetPace { hz: sp.hz }).await;
+                    }
+                }
+                (None, Some(true)) => {
+                    let mut handles: Vec<(u32, Arc<TermRef>)> =
+                        c.subs.iter().map(|(&h, e)| (h, e.term.clone())).collect();
+                    handles.sort_by_key(|(h, _)| *h);
+                    let mut waits = Vec::with_capacity(handles.len());
+                    let mut stale = Vec::new();
+                    for (h, t) in handles {
+                        let (tx, rx) = oneshot::channel();
+                        let cmd = Cmd {
+                            conn: c.id,
+                            out: c.out.clone(),
+                            req: 0,
+                            op: TermOp::SetPaceConn { hz: sp.hz },
+                            done: Some(tx),
+                        };
+                        if t.send(cmd).is_ok() {
+                            waits.push(rx);
+                        } else {
+                            stale.push(h);
+                        }
+                    }
+                    for h in stale {
+                        c.subs.remove(&h);
+                        c.pasting.remove(&h);
+                    }
+                    for rx in waits {
+                        let _ = rx.await;
+                    }
+                    reply_ok(&c.out, req, &Empty {});
+                }
+                _ => {
+                    reply_err(&c.out, req, code::BAD_REQUEST, "set_pace requires exactly one of handle or all: true");
+                }
+            }
+        }
         Op::Resize(rz) => {
             if let Some(t) = subscribed(srv, c, req, rz.handle).cloned() {
                 to_owner(c, &t, req, TermOp::Resize { cols: rz.cols, rows: rz.rows }).await;

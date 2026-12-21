@@ -26,6 +26,7 @@ fn sub_1_10(id: &str, mode: Mode, role: Role, size: Option<(u16, u16)>) -> Subsc
         state_events: Some(true),
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     }
 }
 
@@ -1632,6 +1633,7 @@ fn subscribe_reply_reports_created_at_even_without_state_events() {
             state_events: None,
             suspended: None,
             last_created_at: Some(created_1),
+            pace_hz: None,
         }))
         .unwrap();
     assert_eq!(s2.created_at, Some(created_2));

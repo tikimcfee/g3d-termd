@@ -6,15 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 14];
+pub const PROTO: [u32; 2] = [1, 15];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
 /// and `paste` (1.2), `option_as_alt` (1.3), `mouse` (1.4), `paste_stream` (1.5), `capture_grid`
 /// (1.7), `terminals_follow` (1.8), `take_if_vacant`, `release`, `transient_take`,
 /// `lease_recall`, `viewport`, `sync`, `owner_meta`, `writer_meta` and `mouse_grab` (1.9),
-/// `state_table` and `suspend` (1.10), `cells` (1.11), `clipboard` (1.12), and `label` (1.13).
-pub const DAEMON_FEATURES: [&str; 27] = [
+/// `state_table` and `suspend` (1.10), `cells` (1.11), `clipboard` (1.12), `label` (1.13), and
+/// `pace` (1.15).
+pub const DAEMON_FEATURES: [&str; 28] = [
     "raw",
     "view",
     "capture",
@@ -42,7 +43,20 @@ pub const DAEMON_FEATURES: [&str; 27] = [
     "cells",
     "clipboard",
     "label",
+    "pace",
 ];
+
+/// (1.15, feature `pace`) Default leading-edge frame-rate cap in Hz for `mode: "cells"` when
+/// `Subscribe.pace_hz` is omitted.
+pub const DEFAULT_PACE_HZ: u16 = 60;
+/// (1.15, feature `pace`) Minimum valid `pace_hz` (`0` is refused `bad_request`; use `suspend`
+/// for `0 Hz`).
+pub const MIN_PACE_HZ: u16 = 1;
+/// (1.15, feature `pace`) Maximum valid `pace_hz`.
+pub const MAX_PACE_HZ: u16 = 1000;
+/// (1.15) Maximum in-flight live `CELLS` frames (`W = 3`) per subscription in the IO sliding
+/// window.
+pub const CELLS_WINDOW_MAX: u16 = 3;
 
 /// (1.12, feature `clipboard`) Maximum decoded UTF-8 byte length of a single clipboard write
 /// delivered via [`Event::Clipboard`] (1 MiB). Larger payloads are safely ignored.
@@ -285,10 +299,13 @@ pub enum Op {
     Suspend(Suspend),
     /// (1.13, feature `label`) Set or clear a terminal's label, its display name.
     SetLabel(SetLabel),
+    /// (1.15, feature `pace`) Update the leading-edge frame-rate cap (`pace_hz`) for one handle
+    /// or all handles on this connection (`all: true`).
+    SetPace(SetPace),
 }
 
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
-pub const KNOWN_OPS: [&str; 27] = [
+pub const KNOWN_OPS: [&str; 28] = [
     "create",
     "list",
     "kill",
@@ -316,6 +333,7 @@ pub const KNOWN_OPS: [&str; 27] = [
     "sync",
     "suspend",
     "set_label",
+    "set_pace",
 ];
 
 /// (1.2) `key`: one key event, with W3C `KeyboardEvent` semantics (PROTOCOL.md, "`key`").
@@ -1072,6 +1090,11 @@ pub struct Subscribe {
     /// an entry in the bounded recent-close ring.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_created_at: Option<u64>,
+    /// (1.15, feature `pace`) Leading-edge frame-rate cap in Hz for `mode: "cells"` (`1..=1000`,
+    /// default `60` when omitted; `0` or `> 1000` is refused `bad_request` — use `suspend` for
+    /// `0 Hz`). Ignored for `mode: "raw"` and `mode: "none"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_hz: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1128,6 +1151,18 @@ pub struct Suspend {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all: Option<bool>,
     pub suspended: bool,
+}
+
+/// (1.15, feature `pace`) Update the leading-edge frame-rate cap (`1..=1000` Hz) for one handle
+/// or all handles on this connection (`all: true`). Exactly one of `handle` or `all: true` must
+/// be set; `0` or `> 1000` is refused `bad_request` (use `suspend` for `0 Hz`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+    pub hz: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

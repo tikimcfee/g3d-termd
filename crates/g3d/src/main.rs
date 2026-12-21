@@ -679,6 +679,7 @@ fn writer(src: &Source, id: &str, feature: Option<&str>) -> (Client, u32) {
             state_events: None,
             suspended: None,
             last_created_at: None,
+            pace_hz: None,
         }))
         .unwrap_or_else(|e| req_err(src, e));
     (c, sub.handle)
@@ -1006,6 +1007,7 @@ fn subscribe(
         state_events: None,
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     }))
 }
 

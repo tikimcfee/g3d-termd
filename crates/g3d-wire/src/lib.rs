@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn protocol_md_examples_round_trip() {
         let v = spec_vectors();
-        assert_eq!(v.len(), 13, "PROTOCOL.md has thirteen hex examples");
+        assert_eq!(v.len(), 14, "PROTOCOL.md has fourteen hex examples");
 
         // HELLO
         let f = one_frame(&v[0]);
@@ -258,11 +258,19 @@ mod tests {
         assert_eq!(ev, Event::Clipboard { selection: "c".into(), text: "hi".into() });
         assert_eq!(encode_json(ty::EVENT, 7, &ev), v[11]);
 
-        // CREDIT (1.14)
+        // CREDIT (1.14/1.15)
         let f = one_frame(&v[12]);
         assert_eq!((f.ty, f.stream), (ty::CREDIT, 7));
         assert_eq!(parse_credit(&f.payload), Some(1));
         assert_eq!(encode_credit(7, 1), v[12]);
+
+        // REQUEST set_pace (1.15)
+        let f = one_frame(&v[13]);
+        assert_eq!((f.ty, f.stream), (ty::REQUEST, 0));
+        let sp: Request = serde_json::from_slice(&f.payload).unwrap();
+        let want_sp = Request { req: 31, op: Op::SetPace(SetPace { handle: Some(7), all: None, hz: 120 }) };
+        assert_eq!(sp, want_sp);
+        assert_eq!(encode_json(ty::REQUEST, 0, &want_sp), v[13]);
     }
 
     #[test]
@@ -287,6 +295,7 @@ mod tests {
                 state_events: Some(true),
                 suspended: Some(true),
                 last_created_at: Some(1_794_480_000_123),
+                pace_hz: Some(120),
             }),
             Op::Unsubscribe(HandleOnly { handle: 3 }),
             Op::Take(Take { handle: 3, ..Default::default() }),
@@ -307,6 +316,8 @@ mod tests {
             Op::Suspend(Suspend { handle: None, all: Some(true), suspended: false }),
             Op::SetLabel(SetLabel { id: "t".into(), label: "builder".into() }),
             Op::SetLabel(SetLabel { id: "t".into(), label: String::new() }),
+            Op::SetPace(SetPace { handle: Some(3), all: None, hz: 120 }),
+            Op::SetPace(SetPace { handle: None, all: Some(true), hz: 60 }),
             Op::Resize(Resize { handle: 3, cols: 1, rows: 4096 }),
             Op::Repaint(RepaintOp { handle: 3, history_rows: None }),
             Op::View(View { handle: 3, delta: Some(-5), live: None }),
@@ -608,7 +619,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 14]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 15]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -863,13 +874,63 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("label"));
     }
 
-    /// (1.14) Protocol version is `[1, 14]` (announced by `PROTO`, no extra feature token), and
-    /// `CREDIT` is `0x04`.
+    /// (1.14) Protocol version is at least `[1, 14]` and `CREDIT` is `0x04`.
     #[test]
     fn protocol_md_1_14_version_and_credit() {
-        assert_eq!(PROTO, [1, 14]);
+        assert!(PROTO >= [1, 14]);
         assert_eq!(ty::CREDIT, 0x04);
         assert!(DAEMON_FEATURES.contains(&"cells"));
+    }
+
+    /// (1.15) Protocol version is `[1, 15]`, `"pace"` is announced, `"set_pace"` is in
+    /// `KNOWN_OPS`, PROTOCOL.md's `set_pace` examples round-trip field for field, `Subscribe.pace_hz`
+    /// is omitted when `None`, and multi-frame `CREDIT(add)` encodes/decodes cleanly.
+    #[test]
+    fn protocol_md_1_15_examples_are_wire_types() {
+        assert_eq!(PROTO, [1, 15]);
+        assert!(DAEMON_FEATURES.contains(&"pace"));
+        assert!(KNOWN_OPS.contains(&"set_pace"));
+        assert_eq!((MIN_PACE_HZ, DEFAULT_PACE_HZ, MAX_PACE_HZ, CELLS_WINDOW_MAX), (1, 60, 1000, 3));
+
+        let spec = include_str!("../../../docs/PROTOCOL.md");
+        let block = |head: &str| {
+            let start = spec.find(&format!("```json\n{head}")).unwrap_or_else(|| panic!("no example {head}")) + 8;
+            &spec[start..start + spec[start..].find("\n```").unwrap()]
+        };
+
+        for (head, want) in [
+            (
+                r#"{"req": 31, "op": "set_pace""#,
+                Request { req: 31, op: Op::SetPace(SetPace { handle: Some(7), all: None, hz: 120 }) },
+            ),
+            (
+                r#"{"req": 32, "op": "set_pace""#,
+                Request { req: 32, op: Op::SetPace(SetPace { handle: None, all: Some(true), hz: 60 }) },
+            ),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(block(head)).unwrap();
+            let r: Request = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(r, want, "{head}");
+            assert_eq!(serde_json::to_value(&r).unwrap(), v, "{head}");
+        }
+
+        // `Subscribe.pace_hz` is optional and omitted when `None` (1.14 clients unaffected).
+        let old_sub: Subscribe = serde_json::from_str(r#"{"id":"t1","mode":"cells","role":"watch"}"#).unwrap();
+        assert_eq!(old_sub.pace_hz, None);
+        assert!(!serde_json::to_string(&old_sub).unwrap().contains("pace_hz"));
+
+        let paced_sub: Subscribe =
+            serde_json::from_str(r#"{"id":"t1","mode":"cells","role":"watch","pace_hz":120}"#).unwrap();
+        assert_eq!(paced_sub.pace_hz, Some(120));
+        assert!(serde_json::to_string(&paced_sub).unwrap().contains(r#""pace_hz":120"#));
+
+        // Windowed CREDIT counts 1..=3 round-trip through frame codec.
+        for add in [1u16, 2, 3] {
+            let bytes = encode_credit(7, add);
+            let f = one_frame(&bytes);
+            assert_eq!((f.ty, f.stream), (ty::CREDIT, 7));
+            assert_eq!(parse_credit(&f.payload), Some(add));
+        }
     }
 
     /// (1.7) PROTOCOL.md's grid capture reply is a `CaptureGridReply`, field for field.

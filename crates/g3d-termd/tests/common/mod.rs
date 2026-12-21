@@ -265,6 +265,7 @@ pub fn subscribe(c: &mut Client, id: &str, role: Role, flow: Option<Flow>) -> Su
         state_events: None,
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     }))
     .unwrap()
 }
@@ -385,6 +386,7 @@ pub fn sub_req(id: &str, mode: Mode, role: Role, flow: Option<Flow>, size: Optio
         state_events: None,
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     })
 }
 

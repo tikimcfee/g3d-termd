@@ -1,4 +1,4 @@
-//! Protocol 1.11/1.14 `CELLS` (`0x86`) snapshot and delta encoder for `Owner`.
+//! Protocol 1.11/1.14/1.15 `CELLS` (`0x86`) snapshot and delta encoder for `Owner`.
 //!
 //! Reads visible cells from `libghostty-vt`'s `RenderState` (for live screens) and
 //! `GridRef` (for scrollback `Op::View`), maintaining a single per-terminal change record

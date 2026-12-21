@@ -20,10 +20,15 @@ crates/
                       the socket server, status, env, keys, paste, mouse)
     tests/            integration tests, each against a private daemon (tests/common/)
   g3d/                client library (client, start, paths) + the `g3d` binary
-  g3d-vendor/         the minisign check tools/vendor.sh runs on each download
+  g3d-vendor/         the minisign check tools/vendor.sh runs on each download, and the
+                      third-party notices `make notices` writes from vendor/
 tools/vendor.sh       fill vendor/ (gitignored) with libghostty-vt + Zig, verified
+notices/              licence texts a linked project's package leaves out (README.md there)
+about.toml, about.hbs the licences `make notices` accepts, and the notices' template
+deny.toml             what `make audit` holds the locked graph to
 docs/                 PROTOCOL.md (public), DESIGN.md, MACOS.md, CHECKS.md
-Makefile              `make` = release build + install into G3D_BIN_DIR; `make check`
+Makefile              `make` = release build + install into G3D_BIN_DIR; `make check`;
+                      `make notices`; `make audit`
 ```
 
 Known clients outside this repository: rmuxai's `agent-termd` (its terminal backend, on the
@@ -46,6 +51,12 @@ cargo test --workspace --features g3d-termd/test-hooks
 - `make` is how a binary that leaves this machine is built: it remaps the home directory, cargo's
   home and the checkout out of every path rustc writes, and stops before installing a binary that
   still names one (the Makefile's header says why). A bare `cargo build --release` leaves them in.
+- `make notices` then writes `g3d-termd-THIRD-PARTY-NOTICES.txt` beside the binaries, which is what
+  a release that bundles them carries: the crates of the locked graph (cargo-about, `about.toml`)
+  and the native code libghostty-vt links, read from Ghostty's own report in `vendor/`
+  (`crates/g3d-vendor`). `make audit` holds the locked graph to `deny.toml` (cargo-deny: advisories,
+  yanked versions, licences, sources); it fetches the advisory database, so it is not part of
+  `make check`.
 - A bare `cargo build` before `vendor/` exists fails inside libghostty-vt-sys's build script
   ("GHOSTTY_SOURCE_DIR does not contain build.zig"): run `tools/vendor.sh` (or `make`) once.
 - Builds are heavy (libghostty's Zig build): keep `CARGO_BUILD_JOBS` at 8 or below.

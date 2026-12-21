@@ -2640,7 +2640,8 @@ crates/
                         threads, libghostty, the socket server, status)
   g3d/                  the client library and binary: attach, watch, ls, new, send, key,
                         paste, mouse, capture, kill, status, upgrade, stop
-  g3d-vendor/           the minisign check tools/vendor.sh runs on each download
+  g3d-vendor/           the minisign check tools/vendor.sh runs on each download, and the
+                        third-party notices `make notices` writes from vendor/
 ```
 
 Clients in other repositories depend on `g3d` and `g3d-wire` by git rev. A packed-cells encoder

@@ -93,8 +93,14 @@ impl Machine {
     /// `Err` when `bin` cannot be read or names a place on this machine.
     fn read_back(&self, bin: &Path) -> Result<(), String> {
         let bytes = fs::read(bin).map_err(|e| format!("cannot read {} to check it: {e}", bin.display()))?;
-        let places = [&self.home, &self.cargo_home, &self.target, &self.checkout];
-        match places.iter().find(|place| holds(&bytes, &place.display().to_string())) {
+        let places = [
+            Some(self.home.as_path()),
+            Some(self.cargo_home.as_path()),
+            self.rust_src.as_deref(),
+            Some(self.target.as_path()),
+            Some(self.checkout.as_path()),
+        ];
+        match places.into_iter().flatten().find(|place| holds(&bytes, &place.display().to_string())) {
             Some(place) => Err(format!("{} names {}: not installed", bin.display(), place.display())),
             None => Ok(()),
         }
@@ -172,7 +178,13 @@ mod tests {
         let put = |text: &str| fs::write(&file, [b"\xff\0", text.as_bytes(), b"\0\xfe"].concat()).unwrap();
         put("~/.cargo/registry/x.rs ./crates/a.rs target/x.rs /rustc/abc123/library/a.rs /srv/m");
         machine().read_back(&file).unwrap();
-        for place in ["/srv/me/x.rs", "/opt/cargo/registry/x.rs", "/var/tmp/target/x.rs", "//work/termd/x.rs"] {
+        for place in [
+            "/srv/me/x.rs",
+            "/opt/cargo/registry/x.rs",
+            "/opt/rust/src/library/a.rs",
+            "/var/tmp/target/x.rs",
+            "//work/termd/x.rs",
+        ] {
             put(place);
             assert!(machine().read_back(&file).unwrap_err().contains("not installed"), "{place}");
         }

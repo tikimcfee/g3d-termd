@@ -1806,20 +1806,20 @@ impl Owner {
         Some(CELLS_SYNC_HOLD_MAX)
     }
 
-    /// Current clock for `PaceBucket` pacing (`Instant::now()`, optionally offset by
-    /// `G3D_TERMD_TEST_PACE_OFFSET_FILE` under `test-hooks` so integration tests advance virtual
-    /// time deterministically with zero wall-clock sleeps).
+    /// Current clock for `PaceBucket` pacing: `Instant::now()`, or under `test-hooks` with
+    /// `G3D_TERMD_TEST_PACE_OFFSET_FILE` a fixed instant plus the file's milliseconds. That one
+    /// moves only when a test moves it, so a busy machine can't pay out tokens in between.
     fn pace_now(&self) -> Instant {
-        let base = Instant::now();
         #[cfg(feature = "test-hooks")]
         if self.reg.cfg.test_hooks
             && let Ok(p) = std::env::var("G3D_TERMD_TEST_PACE_OFFSET_FILE")
             && let Ok(s) = std::fs::read_to_string(&p)
             && let Ok(ms) = s.trim().parse::<u64>()
         {
-            return base + Duration::from_millis(ms);
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            return *START.get_or_init(Instant::now) + Duration::from_millis(ms);
         }
-        base
+        Instant::now()
     }
 
     /// Absorbs pending socket-accumulated `CREDIT` grant counts into per-subscriber `cells_window`

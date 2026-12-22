@@ -618,7 +618,7 @@ fn cells_resize_repaint_view_input_snap_and_suspend() {
 #[test]
 fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     let (d, mut clock) = PaceClock::start_daemon(
-        &["--idle-exit", "0", "--lossy-queue", "2048", "--status-min-interval-ms", "10", "--status-interval-ms", "10"],
+        &["--idle-exit", "0", "--lossy-queue", "16384", "--status-min-interval-ms", "10", "--status-interval-ms", "10"],
         &[],
     );
     let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
@@ -659,8 +659,8 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
            printf 'P2_ROW_%02d_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\\r\\n' $j; \
            j=$((j+1)); \
          done; \
-         printf 'PHASE2_FILLED'; \
-         read -r _ < '{g}'; printf '\\r\\nAFTER_P2_1\\r\\n'; \
+         printf 'PHASE2_FILLED\\r\\n'; \
+         read -r _ < '{g}'; printf 'AFTER_P2_1\\r\\n'; \
          read -r _ < '{g}'; printf 'AFTER_P2_2\\r\\n'; \
          read -r _ < '{g}'; printf 'AFTER_P2_3\\r\\n'; \
          exec sleep 100",
@@ -825,8 +825,10 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
 
     // Phase 2 (R3 + J4): fill the 80x24 screen, then stop reading on `slow` while `ctrl` alternates
     // resizes (79x24 <-> 80x24) with ZERO new PTY bytes written. Each resize queues a forced ~12 KiB
-    // CELLS (FULL) (`Kind::Data`), overflowing `slow`'s socket + 2048 B lossy queue and genuinely
-    // dropping queued CELLS frames (`LagState::Cells(n > 0)`).
+    // CELLS (FULL) (`Kind::Data`), overflowing `slow`'s socket + lossy queue and genuinely dropping
+    // CELLS frames (`LagState::Cells(n > 0)`). The queue's 16 KiB hold one FULL and its ~0.4 KiB
+    // `EVENT state`, so it is always the next FULL that overflows it, never an event, whatever the
+    // system's socket buffer holds (8 KiB on macOS).
     gate_fd.write_all(b"fill\n").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "lag", "PHASE2_FILLED");
@@ -1166,7 +1168,12 @@ fn osc52_clipboard_cells_write_only_and_bounded() {
     let mut raw_bytes = Vec::new();
     let mut raw_clip_count = 0usize;
     let until = Instant::now() + Duration::from_secs(10);
-    while !raw_bytes.windows(b"STDIN=[5a]".len()).any(|w| w == b"STDIN=[5a]") {
+    let marker = b"STDIN=[5a]";
+    // Where the marker could still begin: the output is over 1 MiB, in 1 KiB frames on macOS, so
+    // each frame must not search all of it again.
+    let mut from = 0;
+    while !raw_bytes[from..].windows(marker.len()).any(|w| w == marker) {
+        from = raw_bytes.len().saturating_sub(marker.len() - 1);
         assert!(Instant::now() < until, "raw never saw STDIN=[5a]");
         let f = rq.next_for(&mut raw, h);
         match f.ty {
@@ -2714,7 +2721,10 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
 
     // Drain to completion.
     c.credit(h, 1).unwrap();
-    let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| s.all_text().contains("MID_BURST_DONE"));
+    let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| {
+        clock.advance_ms(500); // a pace token for each frame
+        s.all_text().contains("MID_BURST_DONE")
+    });
 }
 
 /// (1.14) Under a continuous flood, `Owner::run` polls per-subscription `CREDIT` grant flags
@@ -3376,6 +3386,7 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     assert!(ss.all_text().contains("PLAIN_AFTER_EP1"));
 
     // Next plain frame delivered to both fast and slow carries USES_SYNC == 0 for both.
+    clock.advance_ms(500);
     fast.credit(h, 1).unwrap();
     slow.credit(h, 1).unwrap();
     writeln!(gate_fd, "4").unwrap();
@@ -3411,6 +3422,7 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     ss.apply(&rsz_s);
 
     // Subsequent plain output after Episode 2 clears USES_SYNC back to 0.
+    clock.advance_ms(500);
     fast.credit(h, 1).unwrap();
     writeln!(gate_fd, "6").unwrap();
     gate_fd.flush().unwrap();

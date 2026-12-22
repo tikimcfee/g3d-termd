@@ -106,6 +106,12 @@ fn flood_terminal(c: &mut Client, id: &str) -> CreateReply {
     .unwrap()
 }
 
+/// The flood's last line has arrived, in a repaint or as output: on a busy machine the program
+/// finishes before the test is back on the new brain, and nothing more is written after that.
+fn flood_done(s: &Seen) -> bool {
+    tail_contains(&s.bytes, b"FLOOD-2-DONE")
+}
+
 /// The flood's lines as the terminal holds them (history and screen): the longest run counting
 /// up from 1, and the longest run counting up to 300000. Between them is what termd never read
 /// into its emulator (at most one partial line besides).
@@ -185,7 +191,7 @@ fn brain_crash_under_a_flood_keeps_every_shell_and_restores_screens() {
     let s2 = c.request::<SubscribeReply>(sub_req("flood", Mode::Raw, Role::Own, Some(Flow::Block), None)).unwrap();
     assert!(s2.seq >= end_before, "seq repeated: resubscribed at {} after {end_before}", s2.seq);
     let mut after = Seen::default();
-    read_until(&mut c, &mut after, 60, |s| tail_contains(&s.output, b"FLOOD-2-DONE"));
+    read_until(&mut c, &mut after, 60, flood_done);
     assert!(after.gaps.is_empty(), "gaps after the restart: {:?}", after.gaps);
 
     // The terminal's own record: every line up to the last snapshot, every line after the high-
@@ -336,7 +342,7 @@ fn upgrade_under_a_flood_loses_no_byte() {
     let s2 = c.request::<SubscribeReply>(sub_req("flood", Mode::Raw, Role::Own, Some(Flow::Block), None)).unwrap();
     assert!(s2.seq >= cut);
     let mut after = Seen::default();
-    read_until(&mut c, &mut after, 60, |s| tail_contains(&s.output, b"FLOOD-2-DONE"));
+    read_until(&mut c, &mut after, 60, flood_done);
     assert!(after.gaps.is_empty(), "no byte skipped after the upgrade: {:?}", after.gaps);
     // The terminal's own record holds every line, across the handoff.
     let (head, tail) = flood_history(&mut c, "flood");

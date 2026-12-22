@@ -26,10 +26,18 @@ fn shape(v: &Value) -> Value {
     }
 }
 
+/// Sets `c`'s read timeout. macOS refuses that (`EINVAL`) once the daemon has closed its end, as it
+/// does right after its last status; what it sent is then there to read, up to the end.
+fn read_timeout(c: &Client, t: Duration) {
+    if let Err(e) = c.set_read_timeout(Some(t)) {
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    }
+}
+
 /// The next status event on `c`, with the time it arrived (within 20 s: its own read timeout, not
 /// the sliver a previous [`statuses_for`] left on the socket).
 fn next_status(c: &mut Client) -> (Instant, Status) {
-    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    read_timeout(c, Duration::from_secs(20));
     loop {
         let f = c.next_frame().unwrap();
         if f.ty == ty::EVENT
@@ -50,7 +58,7 @@ fn statuses_for(c: &mut Client, secs: f64) -> Vec<(Instant, Status)> {
         if left.is_zero() {
             return out;
         }
-        c.set_read_timeout(Some(left)).unwrap();
+        read_timeout(c, left);
         match c.next_frame() {
             Ok(f) if f.ty == ty::EVENT && f.stream == 0 => {
                 if let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload) {

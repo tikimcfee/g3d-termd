@@ -426,6 +426,8 @@ impl Client {
         }
     }
 
+    /// Says hello on a connected `sock` and reads the answer. `sock` must be blocking: the client
+    /// waits on it for as long as its read timeout, or for good without one.
     pub fn handshake(mut sock: UnixStream, name: &str) -> Result<Self, ClientError> {
         let hello = Hello { proto: g3d_wire::PROTO, client: name.to_owned() };
         // The daemon may answer before reading HELLO (ERROR brain_failed, PROTOCOL.md

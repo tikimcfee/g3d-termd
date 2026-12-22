@@ -2285,14 +2285,15 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
     let mut done_fd = std::fs::OpenOptions::new().read(true).write(true).open(&done).unwrap();
 
-    // Emit distinct title events on every line so `stalled` genuinely queues > 400 KiB of
-    // EVENT state frames (well past `--block-high 65536` and `--lossy-queue 131072`) even at
-    // credit == 0: under `Flow::Block` this pauses the PTY and stalls the program; under
-    // `Flow::Lossy` it drops lossily and the program finishes immediately.
+    // Emit a distinct title on every line so `stalled` genuinely queues EVENT state frames well
+    // past `--block-high 65536` even at credit == 0. The daemon sends one for each read of the
+    // PTY, and on a busy machine a read takes all it can (4 KiB on Linux, 78 lines), so 20000
+    // lines are at least 250 events of about 0.4 KiB: under `Flow::Block` this pauses the PTY and
+    // stalls the program; under `Flow::Lossy` it drops lossily and the program finishes immediately.
     let script = format!(
         "stty raw -echo; printf 'READY\\r\\n'; \
          read -r _ < '{g}'; \
-         i=1; while [ $i -le 4000 ]; do \
+         i=1; while [ $i -le 20000 ]; do \
            printf '\\033]2;noblock_title_%05d_0123456789abcdef\\007L%05d\\r\\n' $i $i; \
            i=$((i+1)); \
          done; \
@@ -2333,7 +2334,7 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let (init_f, _) = next_cells_no_credit(&mut stalled, &mut sq, h);
     assert!(init_f.header.is_full());
 
-    // Flood > 400 KiB of state events + lines (> 6x --block-high) while `stalled` reads nothing:
+    // Flood state events + lines past --block-high while `stalled` reads nothing:
     // program MUST complete without blocking (poll with 10 s timeout so a reverted Flow::Block
     // fails cleanly instead of hanging forever) and `stalled` must have genuinely hit lossy drop!
     writeln!(gate_fd, "go").unwrap();
@@ -2350,6 +2351,8 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let n = done_fd.read(&mut buf).unwrap();
     assert!(n > 0);
 
+    // The daemon may still be reading what the program left in the PTY.
+    wait_capture_contains(&mut ctrl, "nb", "FLOOD_FINISHED");
     let st2: StatusReply = ctrl.request(Op::Status).unwrap();
     let nb2 = st2.status.terminals.iter().find(|t| t.id == "nb").unwrap();
     assert_eq!(nb2.flow, "live", "stalled cells owner must never block PTY");

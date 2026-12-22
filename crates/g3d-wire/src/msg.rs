@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 15];
+pub const PROTO: [u32; 2] = [1, 16];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
@@ -54,9 +54,9 @@ pub const DEFAULT_PACE_HZ: u16 = 60;
 pub const MIN_PACE_HZ: u16 = 1;
 /// (1.15, feature `pace`) Maximum valid `pace_hz`.
 pub const MAX_PACE_HZ: u16 = 1000;
-/// (1.15) Maximum in-flight live `CELLS` frames (`W = 3`) per subscription in the IO sliding
-/// window.
-pub const CELLS_WINDOW_MAX: u16 = 3;
+/// (1.15; renamed from `CELLS_WINDOW_MAX` in 1.16) Maximum in-flight live `CELLS` frames (`W = 3`)
+/// per subscription in the IO sliding window.
+pub const CELLS_INFLIGHT_WINDOW: u16 = 3;
 
 /// (1.12, feature `clipboard`) Maximum decoded UTF-8 byte length of a single clipboard write
 /// delivered via [`Event::Clipboard`] (1 MiB). Larger payloads are safely ignored.

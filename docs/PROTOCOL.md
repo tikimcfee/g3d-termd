@@ -1,4 +1,4 @@
-# The termd wire, version 1.15
+# The termd wire, version 1.16
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -47,23 +47,28 @@ feature `clipboard`), plus cross-OS suppression of legacy `Meta`/`Super`+`<char>
 What is marked **(1.13)** is new in 1.13: a terminal's label, the display name people and agents
 give it apart from its fixed `id` and its program's `title` (`set_label`, `create`'s `label`, `label`
 in `list`, the status document and `terminals_follow`, the `labeled` change, feature `label`).
-What is marked **(1.14)** is new in 1.14: client-driven frame credit pacing for `mode: "cells"`
-(`CREDIT` frame `0x04`, 0/1 credit per cells subscription, latest-wins flow refusing `flow: "block"`,
+What is marked **(1.14)** is new in 1.14: client-driven frame-ack pacing for `mode: "cells"`
+(`FRAME_ACK` frame `0x04`, named `CREDIT` in 1.14–1.15, 0/1 slot per cells subscription,
+latest-wins flow refusing `flow: "block"`,
 per-subscriber delta baselines from one change record, daemon-side `DECSET 2026` hold bounded to
 1 s, and `unsupported` refusal for pre-1.14 `mode: "cells"` subscribes).
-What is marked **(1.15)** is new in 1.15: IO-level sliding-window `CREDIT` (`W = 3`, up to three
+What is marked **(1.15)** is new in 1.15: IO-level sliding-window `FRAME_ACK` (`W = 3`, up to three
 unacknowledged live `CELLS` frames in flight), leading-edge per-subscription `pace_hz` token-bucket
 pacing (`subscribe.pace_hz` `1..=1000`, default `60`, burst `3.0`, zero idle wakeups), and
 dynamic rate updates (`set_pace`, feature `pace`), keeping the `[1, 14]` minimum handshake gate for
 zero-downtime daemon-first rollout.
-The daemon speaks all of 1.15 and announces `proto` `[1, 15]`.
+What is marked **(1.16)** is new in 1.16: renames frame `0x04` from `CREDIT` to `FRAME_ACK`
+(`u16 count >= 1`, bit-identical on the wire) and aligns sliding-window naming on
+`CELLS_INFLIGHT_WINDOW` (`W = 3`) across the fleet protocol specs and Rust crates, keeping the
+`[1, 14]` minimum handshake gate for zero-downtime compatibility with 1.15 peers.
+The daemon speaks all of 1.16 and announces `proto` `[1, 16]`.
 
 ## At a glance
 
 - A Unix stream socket. Every message is a **frame**: a 12-byte little-endian header,
   then a payload.
 - **Control** frames (handshake, requests, replies, events) carry one UTF-8 JSON
-  object. **Data** frames (input, credit, output, repaint, cells) carry raw bytes behind a small fixed
+  object. **Data** frames (input, frame_ack, output, repaint, cells) carry raw bytes behind a small fixed
   binary prefix. Bytes are never base64'd or JSON-escaped.
 - A connection says `HELLO`, gets `WELCOME`, then sends `REQUEST`s. Each request gets
   exactly one `REPLY`, matched by `req`.
@@ -158,7 +163,7 @@ numbers below belong to this socket only.
 | `0x01` | `HELLO` | client → daemon | 0 | JSON |
 | `0x02` | `REQUEST` | client → daemon | 0 | JSON |
 | `0x03` | `INPUT` | client → daemon | handle | raw bytes for the PTY |
-| `0x04` | `CREDIT` | client → daemon | handle | (1.14) `u16 add`: room for that many more screen frames on this cells subscription |
+| `0x04` | `FRAME_ACK` | client → daemon | handle | (1.14; renamed from `CREDIT` in 1.16) `u16 count`: acknowledge that many live `CELLS` frames on this cells subscription, freeing in-flight window slots |
 | `0x81` | `WELCOME` | daemon → client | 0 | JSON |
 | `0x82` | `REPLY` | daemon → client | 0 | JSON |
 | `0x83` | `OUTPUT` | daemon → client | handle | `u64 seq` + raw PTY bytes |
@@ -225,7 +230,7 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 15], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 16], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
  "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard", "label", "pace"], "max_frame": 16777216}
@@ -259,7 +264,7 @@ is waiting even when its `HELLO` write fails (`EPIPE`, `ECONNRESET`): the `ERROR
 says why. A client in a language that dies of `SIGPIPE` by default (C) ignores it, or writes with
 `MSG_NOSIGNAL`. Minors never cause a refusal at `HELLO`: a newer minor only adds fields, events and features, and
 an older peer ignores them (exception: **(1.14)** `subscribe` with `mode: "cells"` requires a client
-announcing `[1, 14]` or newer and is refused `unsupported` otherwise, because credit pacing changes
+announcing `[1, 14]` or newer and is refused `unsupported` otherwise, because frame-ack pacing changes
 the cells stream contract; `mode: "raw"` and `mode: "none"` continue unchanged for older clients).
 Until `WELCOME`, the only frame a client may send is `HELLO`.
 
@@ -521,7 +526,7 @@ says what each step reached.
 
 | field | default | meaning |
 |---|---|---|
-| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"` (1.11, feature `cells`; **(1.14)** requires client `HELLO.proto >= [1, 14]`, otherwise refused `unsupported`): binary `CELLS` snapshots and row deltas paced by [`CREDIT`](#credit-client--daemon-114) (never sends `REPAINT` or `OUTPUT`) |
+| `mode` | required | `"raw"`: a repaint, then PTY bytes. `"none"`: no output at all (input-only, or events only). `"cells"` (1.11, feature `cells`; **(1.14)** requires client `HELLO.proto >= [1, 14]`, otherwise refused `unsupported`): binary `CELLS` snapshots and row deltas paced by [`FRAME_ACK`](#frame_ack-client--daemon-114-116) (never sends `REPAINT` or `OUTPUT`) |
 | `role` | required | `"watch"`, `"attach"` or `"own"` (below) |
 | `history_rows` | `0` | scrollback rows to include before the screen in the first repaint (ignored in `mode: "cells"`; view scrollback on demand with [`view`](#view)) |
 | `flow` | `"block"` for `own` in `"raw"`/`"none"`, `"lossy"` otherwise | see [Flow control](#flow-control). Only `own` may ask for `"block"`. **(1.14)** `mode: "cells"` is always latest-wins (`"lossy"`) for every role; an explicit `flow: "block"` with `mode: "cells"` is refused `bad_request` |
@@ -533,7 +538,7 @@ says what each step reached.
 | `state_events` | `false` | (1.10, feature `state_table`) opt into atomic `EVENT state` snapshots on this handle; replaces `owner`, `role`, `size`, `writer`, `modes`, `title`, and `pwd` events |
 | `suspended` | `false` | (1.10, feature `suspend`) start this subscription suspended (see [`suspend`](#suspend-110)). With `state_events: true`, one initial `EVENT state` (`you.suspended: true`) still follows `REPLY` with no `REPAINT`; otherwise nothing follows `REPLY` until unsuspended |
 | `last_created_at` | none | (1.10) terminal identity (`created_at`) last observed by this client for `id`. If `id` is live, `subscribe` succeeds normally and returns the live terminal's `created_at` in `REPLY` (so even a client not opting into `state_events` can tell that `id` now names a newer terminal). If `subscribe` fails with `no_terminal`, `error.ended` (`{"at_ms", "exit"?}`) is populated only when the bounded close ring has an entry matching `(id, last_created_at)` (reused ids never report an earlier terminal's end; omitting `last_created_at`, e.g. for a viewer that never observed `created_at`, yields a plain `no_terminal` without `ended`). A terminal restored from a pre-1.10 record lacking `created_at` is assigned one at restore (persisted in the holder record) |
-| `pace_hz` | `60` | (1.15, feature `pace`) leading-edge frame-rate cap in Hz for `mode: "cells"` (`1` to `1000`, default `60`; `0` or `> 1000` is refused `bad_request`, directing callers to [`suspend`](#suspend-110) for `0 Hz`). Ignored for `mode: "raw"` and `mode: "none"` (still validated if given). See [`set_pace`](#set_pace-115) and [`CREDIT`](#credit-client--daemon-114) |
+| `pace_hz` | `60` | (1.15, feature `pace`) leading-edge frame-rate cap in Hz for `mode: "cells"` (`1` to `1000`, default `60`; `0` or `> 1000` is refused `bad_request`, directing callers to [`suspend`](#suspend-110) for `0 Hz`). Ignored for `mode: "raw"` and `mode: "none"` (still validated if given). See [`set_pace`](#set_pace-115) and [`FRAME_ACK`](#frame_ack-client--daemon-114-116) |
 
 Roles:
 
@@ -772,7 +777,7 @@ While effectively suspended:
   largest pending count, applied to the live `REPAINT` sent on unsuspend, and cleared afterward.
 - **On unsuspend (effective `true → false`):** termd restores `flow` to the subscriber's requested
   flow if `role` is `"own"` (always `"lossy"` for `mode: "cells"`, 1.14), discards any stale
-  pre-suspend `CREDIT` grants and resets `mode: "cells"` sliding window to `3` and token bucket to
+  pre-suspend `FRAME_ACK` counts and resets `mode: "cells"` in-flight sliding window to `3` and token bucket to
   `3.0` (1.15; the forced `FULL` consumes 1 slot and 1.0 token on send), increments `state_ver`,
   and immediately queues one `EVENT state`
   (marked keep so it is never dropped and does not count against the lossy check) at the current
@@ -1269,7 +1274,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 15],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 16],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1585,7 +1590,7 @@ offset  size  type  field
 - `0x0000_0004` (`SYNC_ACTIVE`): `DECSET 2026` (`Mode::SYNC_OUTPUT`) is active at `seq` and the
   daemon has not released the frame past its 1 s hold bound (1.14: frames released at the bound,
   subsequent frames in that released episode, and the terminal's final exit screen carry `0`
-  because the daemon has decided to show them; see [`CREDIT`](#credit-client--daemon-114)).
+  because the daemon has decided to show them; see [`FRAME_ACK`](#frame_ack-client--daemon-114-116)).
 - `0x0000_0008` (`HAS_COLORS`): optional `ColorOverrides` section follows.
 - `0x0000_0010` (`HAS_HYPERLINKS`): optional `HyperlinkSection` follows the cluster table.
 - `0x0000_0020` (`HAS_SCROLL`): optional 8-byte `ScrollShift` follows the header (delta frames only, never paired with `FULL`).
@@ -1641,33 +1646,34 @@ Lifecycle: `EVENT state` is always queued strictly ahead of any `CELLS` frame at
 and `Flow::Lossy` lag recovery (after `EVENT lagged` and `EVENT state`). On a `frame_id` gap, a
 viewer requests `Op::Repaint` to resynchronize.
 
-### `CREDIT` (client → daemon) (1.14)
+### `FRAME_ACK` (client → daemon) (1.14, 1.16)
 
-Fire-and-forget binary frame (`ty = 0x04`, `stream` = handle) telling the daemon that a
-`mode: "cells"` subscriber has room for its next screen frame:
+Fire-and-forget binary frame (`ty = 0x04`, `stream` = handle; named `CREDIT` in 1.14–1.15,
+bit-identical on the wire) acknowledging live `CELLS` frames on a `mode: "cells"` subscription
+so the daemon can advance its in-flight sliding window:
 
 ```
 offset  size  type  field
-0       2     u16   add    number of frames of room (>= 1, little-endian)
+0       2     u16   count  number of live CELLS frames acknowledged (>= 1, little-endian)
 ```
 
-No reply is sent. A payload whose length is not 2 bytes or whose `add` is `0` is a protocol error
-(`ERROR` `bad_frame`, connection closed). A valid `CREDIT` for a handle that is not subscribed in
+No reply is sent. A payload whose length is not 2 bytes or whose `count` is `0` is a protocol error
+(`ERROR` `bad_frame`, connection closed). A valid `FRAME_ACK` for a handle that is not subscribed in
 `mode: "cells"` on this connection (unknown, unsubscribed, `raw`, or `none`) is silently ignored.
 
 Pacing rule (1.14; extended in 1.15 with IO sliding window `W = 3` and leading-edge `pace_hz`
-token bucket, feature `pace`):
+token bucket, feature `pace`; renamed in 1.16 to `FRAME_ACK` / `CELLS_INFLIGHT_WINDOW`):
 
-- **IO sliding window (`W = 3`, 1.15):** each `(terminal, cells subscriber)` tracks a window counter
-  `cells_window` (`0..=3`, `CELLS_WINDOW_MAX = 3`), starting at `3` at `subscribe`, and reset to
-  `3` (after discarding any stale queued `CREDIT` grants) on unsuspend and ahead of a lag-resync
-  `FULL`. Incoming `CREDIT(add)` adds `add` into `cells_window` capped at `3`
-  (`cells_window.saturating_add(add).min(3)`). Every live non-`VIEW` `CELLS` frame sent — paced
-  deltas/FULLs and forced FULLs alike (`subscribe`, `repaint`, `view` back to live, `resize`, lag
-  resync, `unsuspend`, and the final screen before `exit`/`closed`) — decrements `cells_window`
-  via `saturating_sub(1)`. Forced frames do not *wait* for window room or tokens, but they still
-  consume both; `VIEW` (`FULL | VIEW`) replies leave both `cells_window` and the token bucket
-  untouched.
+- **IO sliding window (`W = 3`, 1.15/1.16):** each `(terminal, cells subscriber)` tracks its open
+  in-flight window slots `cells_inflight_window` (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`), starting
+  at `3` at `subscribe`, and reset to `3` (after discarding any stale queued `FRAME_ACK` counts) on
+  unsuspend and ahead of a lag-resync `FULL`. Incoming `FRAME_ACK(count)` adds `count` into
+  `cells_inflight_window` capped at `3` (`cells_inflight_window.saturating_add(count).min(3)`).
+  Every live non-`VIEW` `CELLS` frame sent — paced deltas/FULLs and forced FULLs alike (`subscribe`,
+  `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, and the final screen before
+  `exit`/`closed`) — decrements `cells_inflight_window` via `saturating_sub(1)`. Forced frames do
+  not *wait* for window room or tokens, but they still consume both; `VIEW` (`FULL | VIEW`) replies
+  leave both `cells_inflight_window` and the token bucket untouched.
 - **Leading-edge token bucket (`pace_hz`, 1.15):** each `mode: "cells"` subscription holds a
   continuous token bucket with burst capacity `3.0` (starting full at `3.0`, reset to `3.0` on
   unsuspend and lag resync), refilling continuously at `pace_hz` tokens/sec (`1..=1000`, default
@@ -1676,12 +1682,12 @@ token bucket, feature `pace`):
   three updates flush immediately at `0 ms` with zero extra round trip; sustained output floods are
   capped cleanly at `pace_hz`, coalescing intermediate VT mutations inside `libghostty-vt`.
 - **Flush eligibility and zero idle wakeups:** a paced live `CELLS` frame flushes when
-  `!suspended && has_pending && cells_window > 0 && pace_tokens >= 1.0 && !sync_holding`. When
-  `cells_window == 0` or `pace_tokens < 1.0`, changes accumulate in the terminal's per-row
-  generations without running `RenderState::update`. The terminal's poll timeout folds the earliest
-  token-bucket deadline only while an unsuspended live cells subscriber has
-  `has_pending && cells_window > 0 && pace_tokens < 1.0 && !sync_holding`, producing zero idle
-  wakeups when the screen is quiet or window-stalled.
+  `!suspended && has_pending && cells_inflight_window > 0 && pace_tokens >= 1.0 && !sync_holding`.
+  When `cells_inflight_window == 0` or `pace_tokens < 1.0`, changes accumulate in the terminal's
+  per-row generations without running `RenderState::update`. The terminal's poll timeout folds the
+  earliest token-bucket deadline only while an unsuspended live cells subscriber has
+  `has_pending && cells_inflight_window > 0 && pace_tokens < 1.0 && !sync_holding`, producing zero
+  idle wakeups when the screen is quiet or window-stalled.
 - **Synchronized output (`DECSET 2026`):** while `Mode::SYNC_OUTPUT` is active (observed at PTY
   read boundaries), the daemon holds paced `CELLS` frames up to a 1 s safety bound so half-drawn
   frames spend neither window slots nor tokens. If the 1 s bound expires while `SYNC_OUTPUT` is
@@ -1692,8 +1698,9 @@ token bucket, feature `pace`):
   all `EVENT` frames are never held.
 - **Rollout gate:** a `subscribe` with `mode: "cells"` on a connection whose `HELLO.proto` was
   below `[1, 14]` is refused with `unsupported` and a message naming `1.14` to prompt a client
-  upgrade. Keeping the `[1, 14]` floor in 1.15 lets 1.15 daemons roll out first with zero downtime
-  ahead of clients upgrading to 1.15. `mode: "raw"` and `mode: "none"` subscriptions are unaffected.
+  upgrade. Keeping the `[1, 14]` floor in 1.15 and 1.16 (with bit-identical `0x04` wire framing)
+  lets daemons and clients roll out in either order with zero downtime. `mode: "raw"` and
+  `mode: "none"` subscriptions are unaffected.
 
 ## Events
 
@@ -1807,7 +1814,7 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
      is the number of `OUTPUT` bytes you did not get: `seq` minus the end of the last
      `OUTPUT` you got (0 for `mode: "none"` and for a subscriber scrolled back with `view`,
      which get no output; for `mode: "cells"` (1.14), the wire bytes of dropped `CELLS`
-     frames — `0` when only events overflowed the queue, since uncredited output is held
+     frames — `0` when only events overflowed the queue, since window-held output is held
      rather than dropped);
   2. (1.10) for `state_events: true` handles: one `EVENT state` (marked keep) at the current `ver`
      (no `ver` increment), strictly ahead of a `REPAINT` (for `mode: "raw"`) or a `CELLS` (`FULL`,
@@ -1829,8 +1836,8 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
   subscribers keep their own lossy queues. An owner that stops reading holds the program
   back until it reads again, unsubscribes, or someone `take`s the terminal (which makes
   it lossy).
-- **`mode: "cells"` (1.14/1.15)** is always latest-wins and paced by an IO sliding window (`W = 3`,
-  [`CREDIT`](#credit-client--daemon-114)) plus a leading-edge `pace_hz` token bucket
+- **`mode: "cells"` (1.14/1.15/1.16)** is always latest-wins and paced by an IO sliding window (`W = 3`,
+  [`FRAME_ACK`](#frame_ack-client--daemon-114-116)) plus a leading-edge `pace_hz` token bucket
   ([`set_pace`](#set_pace-115)) regardless of role (`watch`, `attach`, or `own`): a cells
   subscriber never pauses reading the PTY, defaults to `"lossy"`, and refuses an explicit
   `flow: "block"` with `bad_request`. The 4 MiB lossy queue limit remains as a safety backstop for
@@ -1926,7 +1933,7 @@ the connection:
 
 | code | when |
 |---|---|
-| `bad_frame` | `len` under 8; an unknown frame type; a control payload that isn't one JSON object; a `REQUEST` without an integer `req`; any frame but `HELLO` before `WELCOME`; a second `HELLO`; (1.14) a `CREDIT` payload that is not 2 bytes or has `add` 0 |
+| `bad_frame` | `len` under 8; an unknown frame type; a control payload that isn't one JSON object; a `REQUEST` without an integer `req`; any frame but `HELLO` before `WELCOME`; a second `HELLO`; (1.14/1.16) a `FRAME_ACK` payload that is not 2 bytes or has `count` 0 |
 | `too_large` | `len` over `max_frame` |
 | `version` | `HELLO` with a different major |
 | `auth` | the peer is another user |
@@ -2086,8 +2093,9 @@ subscriber receives an `EVENT` `clipboard` on stream 7:
 0030  65 78 74 22 3a 22 68 69 22 7d                     ext":"hi"}
 ```
 
-(1.14/1.15) After reading a `CELLS` frame on stream 7, the client replenishes its sliding window
-with a `CREDIT` frame (`add` = 1; batched IO acks may send `add` > 1, capped at `W = 3`):
+(1.14/1.15/1.16) After reading a `CELLS` frame on stream 7, the client acknowledges it to replenish
+its in-flight sliding window with a `FRAME_ACK` frame (`count` = 1; batched IO acks may send
+`count` > 1, capped at `W = 3`):
 
 ```
 0000  0a 00 00 00 04 00 00 00 07 00 00 00 01 00         ..............
@@ -2179,30 +2187,35 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
-- **1.15**: IO-level sliding-window `CREDIT` (`W = 3`) and leading-edge `pace_hz` token-bucket
+- **1.16**: renames frame `0x04` from `CREDIT` to `FRAME_ACK` (`u16 count >= 1`, bit-identical on
+  the wire) and renames the sliding-window constant/state to `CELLS_INFLIGHT_WINDOW` (`W = 3`) /
+  `cells_inflight_window` to match fleet-wide sliding-window ack terminology. Keeps the `[1, 14]`
+  minimum handshake gate for `mode: "cells"` so 1.15 and 1.16 peers interoperate with zero
+  downtime during rollout.
+- **1.15**: IO-level sliding-window `FRAME_ACK` (named `CREDIT` in 1.14–1.15, `W = 3`) and leading-edge `pace_hz` token-bucket
   pacing for `mode: "cells"` (feature `pace`, `set_pace` op, `subscribe.pace_hz` optional `1..=1000`
   default `60`; `0` or `> 1000` refused `bad_request` directing callers to `suspend` for `0 Hz`).
-  Upgrades per-subscription credit from 0/1 to a `0..=3` sliding window (`CELLS_WINDOW_MAX = 3`)
-  accumulated atomically on `CREDIT(add)` and decremented on every live non-`VIEW` `CELLS` frame
-  (forced `FULL`s included; `VIEW` untouched; reset to `3` after discarding stale queued grants on
+  Upgrades per-subscription ack pacing from 0/1 to a `0..=3` sliding window (`CELLS_INFLIGHT_WINDOW = 3`)
+  accumulated atomically on `FRAME_ACK(count)` and decremented on every live non-`VIEW` `CELLS` frame
+  (forced `FULL`s included; `VIEW` untouched; reset to `3` after discarding stale queued acks on
   unsuspend and lag resync), paired with a continuous token bucket (`CELLS_BURST = 3.0`) refilling
   at `pace_hz` so idle keystrokes and 3-frame bursts send at `0 ms` while sustained floods coalesce
   at `pace_hz` with zero idle wakeups. Keeps the `[1, 14]` minimum handshake check for `mode: "cells"`
   for zero-downtime daemon-first rollout.
-- **1.14**: client-driven frame-credit pacing for `mode: "cells"` (`CREDIT` frame `0x04`, announced
-  by `proto: [1, 14]`, no new `features` token): 0/1 credit per `(terminal, cells subscriber)`
-  starting at `1` on subscribe, unsuspend, and ahead of a lag-resync `FULL`, set to `1` by
-  `CREDIT` (`u16 add >= 1`; bad length or `0` is `ERROR bad_frame`; non-cells/unknown handles
-  ignored), and cleared to `0` by every live `CELLS` frame sent (forced `FULL`s included; `VIEW`
-  replies do not wait for credit). Single per-terminal per-row generation tracker with independent
-  per-subscriber baselines so fast and slow viewers never clear each other's dirty rows;
-  daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold bounded to 1 s for paced frames (clearing
-  `SYNC_ACTIVE` to `0` once released or on the final exit screen), plus per-episode `USES_SYNC`
-  (`0x0000_0080`) on a subscriber's live `CELLS` frame whenever a `DECSET 2026` update opened since
-  the last live frame sent to that subscriber;
+- **1.14**: client-driven frame-ack pacing for `mode: "cells"` (frame `0x04`, named `CREDIT` in
+  1.14–1.15 and `FRAME_ACK` from 1.16, announced by `proto: [1, 14]`, no new `features` token):
+  0/1 window slot per `(terminal, cells subscriber)` starting at `1` on subscribe, unsuspend, and
+  ahead of a lag-resync `FULL`, set to `1` by `FRAME_ACK` (`u16 count >= 1`; bad length or `0` is
+  `ERROR bad_frame`; non-cells/unknown handles ignored), and cleared to `0` by every live `CELLS`
+  frame sent (forced `FULL`s included; `VIEW` replies do not wait for window room). Single
+  per-terminal per-row generation tracker with independent per-subscriber baselines so fast and
+  slow viewers never clear each other's dirty rows; daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold
+  bounded to 1 s for paced frames (clearing `SYNC_ACTIVE` to `0` once released or on the final exit
+  screen), plus per-episode `USES_SYNC` (`0x0000_0080`) on a subscriber's live `CELLS` frame
+  whenever a `DECSET 2026` update opened since the last live frame sent to that subscriber;
   `mode: "cells"` is always latest-wins (`flow: "lossy"`, never pauses the PTY, explicit
   `flow: "block"` refused `bad_request`, and `EVENT lagged.dropped` counts dropped `CELLS` wire
-  bytes only); `Owner::run` polls per-subscription `CREDIT` grant flags between PTY reads; and
+  bytes only); `Owner::run` polls per-subscription `FRAME_ACK` counters between PTY reads; and
   `subscribe` with `mode: "cells"` from a client announcing below `[1, 14]` is refused
   `unsupported` (raw and none modes stay compatible).
 

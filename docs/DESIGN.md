@@ -1775,21 +1775,21 @@ the terminal's **owner thread**, and it does everything that touches the termina
 - Blocking flow (`own` with `flow: "block"` in `mode: "raw"` or `"none"`): the owner thread stops
   polling the PTY for reads while the owner's queue is over its high mark, and the socket side wakes
   it when the queue drains below the low mark.
-- **Cells sliding-window credit & `pace_hz` token-bucket pacing (protocol 1.14/1.15).**
+- **Cells sliding-window `FRAME_ACK` & `pace_hz` token-bucket pacing (protocol 1.14/1.15/1.16).**
   `mode: "cells"` is latest-wins for every role (always `flow: "lossy"`, never pauses PTY reads;
   explicit `flow: "block"` is refused `bad_request`), paced by two independent layers:
-  1. **IO sliding window (`CREDIT` `0x04`, `W = 3`, 1.15):** each cells subscription shares one
-     `AtomicU32` grant counter between the connection reader and `Owner`: `ty::CREDIT` performs a
-     saturating atomic add of `add as u32` and wakes the owner thread only on a `0 -> >0` edge
+  1. **IO sliding window (`FRAME_ACK` `0x04`, `W = 3`, 1.15/1.16):** each cells subscription shares
+     one `AtomicU32` ack counter between the connection reader and `Owner`: `ty::FRAME_ACK` performs
+     a saturating atomic add of `count as u32` and wakes the owner thread only on a `0 -> >0` edge
      (zero command allocation, zero channel traffic, and zero `publish_subs()` work even under a
-     `CREDIT` flood). Each `(terminal, cells subscriber)` tracks `cells_window` (`0..=3`,
-     `CELLS_WINDOW_MAX = 3`; initialized to `3` at subscribe, and reset to `3` after draining
-     `AtomicU32` on unsuspend and ahead of a lag-resync `FULL`). Incoming `CREDIT(add)` is drained
-     via `swap(0, AcqRel)` before `flush_cells` and before `poll()` and adds into `cells_window`
-     capped at `3`. Every live non-`VIEW` `CELLS` frame sent — paced or forced (`subscribe`,
-     `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, final screen before
-     `exit`/`closed`) — decrements `cells_window` via `saturating_sub(1)`, while `VIEW` replies
-     leave it unchanged.
+     `FRAME_ACK` flood). Each `(terminal, cells subscriber)` tracks `cells_inflight_window`
+     (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`; initialized to `3` at subscribe, and reset to `3` after
+     draining `AtomicU32` on unsuspend and ahead of a lag-resync `FULL`). Incoming `FRAME_ACK(count)`
+     is drained via `swap(0, AcqRel)` before `flush_cells` and before `poll()` and adds into
+     `cells_inflight_window` capped at `3`. Every live non-`VIEW` `CELLS` frame sent — paced or
+     forced (`subscribe`, `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, final
+     screen before `exit`/`closed`) — decrements `cells_inflight_window` via `saturating_sub(1)`,
+     while `VIEW` replies leave it unchanged.
   2. **Leading-edge token bucket (`pace_hz`, feature `pace`, 1.15):** each `mode: "cells"`
      subscription holds a continuous token bucket (`CELLS_BURST = 3.0`, starts full at `3.0`,
      reset to `3.0` on unsuspend and lag resync), refilling continuously at `pace_hz` (`1..=1000`,
@@ -1800,15 +1800,15 @@ the terminal's **owner thread**, and it does everything that touches the termina
      untouched). Idle keystrokes and rapid 3-frame bursts send at `0 ms`, while sustained floods
      coalesce in `libghostty-vt` at `pace_hz`. `Owner::run` folds the earliest `cells_pace_due`
      into `poll()` ONLY when an unsuspended live non-lagging cells subscriber has
-     `has_pending && cells_window > 0 && pace_tokens < 1.0 && !observe_sync_output()`, yielding
-     zero idle wakeups.
+     `has_pending && cells_inflight_window > 0 && pace_tokens < 1.0 && !observe_sync_output()`,
+     yielding zero idle wakeups.
   On lossy lag, `mode: "cells"` reports only wire bytes of dropped `CELLS` frames (`0` when only
-  events overflowed, never counting held uncredited output). Each `Owner` maintains a single lazy
+  events overflowed, never counting window-held output). Each `Owner` maintains a single lazy
   `CellsTracker` (`RenderState` + monotonic `epoch`, `rev`, and per-row `cur_row_gen` preserved
   across clean scroll shifts) drained once per sync (`RenderState::update` + `Snapshot::clean`), and
   each cells subscriber carries a small `CellsBaseline` (~400 B) so fast and slow viewers compute
   exact independent deltas without clearing each other's dirty rows and without any
-  `RenderState::update` work while all viewers are gated by `cells_window == 0` or
+  `RenderState::update` work while all viewers are gated by `cells_inflight_window == 0` or
   `pace_tokens < 1.0`. Paced flushes hold while `DECSET 2026` (`SYNC_OUTPUT`) is active (observed
   at PTY read boundaries, bounded to 1 s; frames released past the bound and the final exit screen
   clear `SYNC_ACTIVE` to `0` so clients do not hold them a second time). `Owner` also maintains a
@@ -1818,10 +1818,10 @@ the terminal's **owner thread**, and it does everything that touches the termina
   `sub.cells_sync_epoch != owner.cells_sync_epoch` (cache key `(baseline_key, uses_sync)` keeps
   shared bodies exact, and `VIEW` slices carry `0` without advancing `sub.cells_sync_epoch`), so a
   client that backs off its clear hold for plain programs is not re-latched until a program opens
-  another update. `Owner::run` checks the atomic grant counters between PTY reads inside its 8-read
-  burst, drains grants ahead of every queued command (so forced `FULL`s consume prior grants),
-  pre-flushes before non-excluded commands, flushes any remaining pending grants/due frames once the
-  command batch finishes, and drains grants before `poll()`, without adding a second
+  another update. `Owner::run` checks the atomic ack counters between PTY reads inside its 8-read
+  burst, drains acks ahead of every queued command (so forced `FULL`s consume prior acks),
+  pre-flushes before non-excluded commands, flushes any remaining pending acks/due frames once the
+  command batch finishes, and drains acks before `poll()`, without adding a second
   command-dispatch site. Pre-1.14 clients asking for `mode: "cells"` are refused `unsupported`
   (keeping the `[1, 14]` floor in 1.15 for zero-downtime daemon-first rollout).
 - The brain forks nothing: programs are started by the holder, which is single-threaded

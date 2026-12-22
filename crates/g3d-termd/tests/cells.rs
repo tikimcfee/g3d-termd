@@ -1,5 +1,5 @@
-//! Integration tests for protocol 1.11/1.14/1.15 `CELLS` (`0x86`, feature `cells`), sliding-window
-//! `CREDIT` (`0x04`, `W = 3`), leading-edge `pace_hz` token bucket, `set_pace` (feature `pace`),
+//! Integration tests for protocol 1.11/1.14/1.15/1.16 `CELLS` (`0x86`, feature `cells`), sliding-window
+//! `FRAME_ACK` (`0x04`, `W = 3`), leading-edge `pace_hz` token bucket, `set_pace` (feature `pace`),
 //! and extended `Modes`. Every test is event-driven and sleep-free.
 
 mod common;
@@ -265,7 +265,7 @@ fn wait_cells_until(
                 let cf = decode_cells(&f.payload).expect("valid CELLS frame");
                 screen.apply(&cf);
                 if !cf.header.is_view() {
-                    c.credit(handle, 1).expect("send CREDIT");
+                    c.frame_ack(handle, 1).expect("send FRAME_ACK");
                 }
                 frames.push(cf);
             }
@@ -637,7 +637,7 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     // then flood distinct title events + screen lines so zero CELLS frames are queued or dropped
     // during the flood (only EVENT state frames overflow the lossy queue). Verifies `EVENT lagged`
     // reports `dropped == 0` and `"0 B skipped"`, and the resync FULL resets window to 3 and
-    // consumes 1 slot (`3 -> 2`) so 2 more updates send and the 3rd pauses until `CREDIT(1)`.
+    // consumes 1 slot (`3 -> 2`) so 2 more updates send and the 3rd pauses until `FRAME_ACK(1)`.
     // Phase 2 (R3 + J4): Fill the 80x24 screen and alternate owner resizes (zero new PTY bytes!)
     // while `slow` does not read, genuinely dropping queued `CELLS (FULL)` frames (`Kind::Data`)
     // and verifying `EVENT lagged` reports `dropped > 0` and resyncs with window `3 -> 2`.
@@ -674,15 +674,15 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         slow.request(Op::Subscribe(sub_cells("lag", Role::Watch, Some(Flow::Lossy), None))).unwrap();
     let mut s = MiniScreen::new();
     let mut q = FrameQueue::new();
-    // Read initial FULL (window 3 -> 2) and 2 pre-flood updates (2 -> 1 -> 0) WITHOUT sending CREDIT.
-    let (init_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    // Read initial FULL (window 3 -> 2) and 2 pre-flood updates (2 -> 1 -> 0) WITHOUT sending FRAME_ACK.
+    let (init_f, _) = next_cells_no_ack(&mut slow, &mut q, h);
     assert!(init_f.header.is_full());
     s.apply(&init_f);
     assert!(s.all_text().contains("READY"));
     for marker in ["PRE_1", "PRE_2"] {
         gate_fd.write_all(b"pre\n").unwrap();
         gate_fd.flush().unwrap();
-        let (pf, _) = next_cells_no_credit(&mut slow, &mut q, h);
+        let (pf, _) = next_cells_no_ack(&mut slow, &mut q, h);
         s.apply(&pf);
         assert!(s.all_text().contains(marker));
     }
@@ -738,7 +738,7 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         }
     }
 
-    // Now drain `slow` WITHOUT sending CREDIT: MUST observe EVENT lagged (first lag strictly
+    // Now drain `slow` WITHOUT sending FRAME_ACK: MUST observe EVENT lagged (first lag strictly
     // `dropped == 0`!) -> EVENT state -> CELLS (FULL) and converge to FLOOD_DONE.
     let mut lag_count = 0usize;
     let mut state_after_lagged = false;
@@ -754,7 +754,7 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
                     if lag_count == 1 {
                         assert_eq!(
                             dropped, 0,
-                            "first lag at credit 0 (events only) must not count held output as dropped"
+                            "first lag at window 0 (events only) must not count held output as dropped"
                         );
                     } else {
                         // A second lag mid-flood can only drop lag #1's resync FULL (~1-4 KiB),
@@ -800,12 +800,12 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     }
 
     // T2 (1.15): resync FULL reset window to 3 and consumed 1 slot (`3 -> 2`), so 2 rapid updates
-    // flow immediately without CREDIT (`2 -> 1 -> 0`) and the 3rd waits at window == 0 even with
+    // flow immediately without FRAME_ACK (`2 -> 1 -> 0`) and the 3rd waits at window == 0 even with
     // full pace tokens.
     for marker in ["AFTER_RESYNC_1", "AFTER_RESYNC_2"] {
         gate_fd.write_all(b"after\n").unwrap();
         gate_fd.flush().unwrap();
-        let (af, _) = next_cells_no_credit(&mut slow, &mut q, h);
+        let (af, _) = next_cells_no_ack(&mut slow, &mut q, h);
         s.apply(&af);
         assert!(s.all_text().contains(marker));
     }
@@ -818,8 +818,8 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
         held_after_resync.is_empty(),
         "4th un-acked frame after resync must pause at window 0: {held_after_resync:?}"
     );
-    slow.credit(h, 1).unwrap();
-    let (after_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    slow.frame_ack(h, 1).unwrap();
+    let (after_f, _) = next_cells_no_ack(&mut slow, &mut q, h);
     s.apply(&after_f);
     assert!(s.all_text().contains("AFTER_RESYNC_3"));
 
@@ -832,8 +832,8 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     gate_fd.write_all(b"fill\n").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "lag", "PHASE2_FILLED");
-    slow.credit(h, 1).unwrap();
-    let (p2_init, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    slow.frame_ack(h, 1).unwrap();
+    let (p2_init, _) = next_cells_no_ack(&mut slow, &mut q, h);
     s.apply(&p2_init);
     assert!(s.all_text().contains("PHASE2_FILLED"));
 
@@ -865,9 +865,9 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     }
     assert!(lagged_phase2, "Phase 2 resize CELLS (FULL) burst must trip lossy lag on `slow`");
 
-    // Drain `slow` WITHOUT granting credit: MUST observe EVENT lagged with `dropped > 0`
+    // Drain `slow` WITHOUT sending FRAME_ACK: MUST observe EVENT lagged with `dropped > 0`
     // (wire bytes of dropped CELLS frames even though zero new PTY bytes were produced!),
-    // followed by EVENT state -> resync CELLS (FULL) (via J4 credit reset).
+    // followed by EVENT state -> resync CELLS (FULL) (via J4 window reset).
     let mut saw_lagged_p2 = false;
     let mut dropped_p2 = 0u64;
     let mut state_after_p2 = false;
@@ -912,11 +912,11 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     assert!(s.all_text().contains("PHASE2_FILLED"));
 
     // And Phase 2 resync FULL reset window to 3 and consumed 1 slot (`3 -> 2`): 2 updates send,
-    // 3rd pauses at window == 0 until CREDIT(1).
+    // 3rd pauses at window == 0 until FRAME_ACK(1).
     for marker in ["AFTER_P2_1", "AFTER_P2_2"] {
         gate_fd.write_all(b"after2\n").unwrap();
         gate_fd.flush().unwrap();
-        let (af, _) = next_cells_no_credit(&mut slow, &mut q, h);
+        let (af, _) = next_cells_no_ack(&mut slow, &mut q, h);
         s.apply(&af);
         assert!(s.all_text().contains(marker));
     }
@@ -926,8 +926,8 @@ fn cells_lossy_lag_recovery_emits_lagged_state_and_full() {
     wait_capture_contains(&mut ctrl, "lag", "AFTER_P2_3");
     let (held_p2, _) = sync_and_drain(&mut slow, &mut q, h);
     assert!(held_p2.is_empty(), "4th un-acked frame after Phase 2 resync must pause at window 0: {held_p2:?}");
-    slow.credit(h, 1).unwrap();
-    let (after2_f, _) = next_cells_no_credit(&mut slow, &mut q, h);
+    slow.frame_ack(h, 1).unwrap();
+    let (after2_f, _) = next_cells_no_ack(&mut slow, &mut q, h);
     s.apply(&after2_f);
     assert!(s.all_text().contains("AFTER_P2_3"));
 }
@@ -1100,7 +1100,7 @@ fn osc52_clipboard_cells_write_only_and_bounded() {
         if f.ty == ty::CELLS {
             let cf = decode_cells(&f.payload).unwrap();
             cs.apply(&cf);
-            cells.credit(h, 1).unwrap();
+            cells.frame_ack(h, 1).unwrap();
             break;
         }
     }
@@ -1117,7 +1117,7 @@ fn osc52_clipboard_cells_write_only_and_bounded() {
         match f.ty {
             ty::CELLS => {
                 cs.apply(&decode_cells(&f.payload).unwrap());
-                cells.credit(h, 1).unwrap();
+                cells.frame_ack(h, 1).unwrap();
             }
             ty::EVENT => {
                 if let Ok(Event::Clipboard { selection, text }) = serde_json::from_slice::<Event>(&f.payload) {
@@ -1138,7 +1138,7 @@ fn osc52_clipboard_cells_write_only_and_bounded() {
         match f.ty {
             ty::CELLS => {
                 cs.apply(&decode_cells(&f.payload).unwrap());
-                cells.credit(h, 1).unwrap();
+                cells.frame_ack(h, 1).unwrap();
             }
             ty::EVENT => {
                 if let Ok(Event::Clipboard { selection, text }) = serde_json::from_slice::<Event>(&f.payload) {
@@ -1217,7 +1217,7 @@ fn wait_capture_contains(ctrl: &mut Client, id: &str, needle: &str) {
 }
 
 /// Helper: drains every frame already queued ahead of an `Op::Sync` barrier on `c` and returns
-/// `(cells_frames, events)` for `handle` (without sending any `CREDIT`).
+/// `(cells_frames, events)` for `handle` (without sending any `FRAME_ACK`).
 fn sync_and_drain(c: &mut Client, q: &mut FrameQueue, handle: u32) -> (Vec<CellsFrame>, Vec<Event>) {
     let _: SyncReply = c.request(Op::Sync(HandleOnly { handle })).unwrap();
     for f in c.take_backlog() {
@@ -1241,8 +1241,8 @@ fn sync_and_drain(c: &mut Client, q: &mut FrameQueue, handle: u32) -> (Vec<Cells
     (cells, events)
 }
 
-/// Helper: reads frames on `handle` until one `CELLS` frame arrives (WITHOUT auto-sending CREDIT).
-fn next_cells_no_credit(c: &mut Client, q: &mut FrameQueue, handle: u32) -> (CellsFrame, Vec<Event>) {
+/// Helper: reads frames on `handle` until one `CELLS` frame arrives (WITHOUT auto-sending FRAME_ACK).
+fn next_cells_no_ack(c: &mut Client, q: &mut FrameQueue, handle: u32) -> (CellsFrame, Vec<Event>) {
     let until = Instant::now() + Duration::from_secs(15);
     let mut events = Vec::new();
     loop {
@@ -1258,15 +1258,15 @@ fn next_cells_no_credit(c: &mut Client, q: &mut FrameQueue, handle: u32) -> (Cel
 
 /// (1.15) IO sliding window (`W = 3`) end-to-end:
 /// - Idle keystroke / first output sends immediately at 0 ms.
-/// - Rapid burst of 3 updates sends immediately at 0 ms without waiting for `CREDIT`.
-/// - 4th un-acked update pauses at `cells_window == 0` even when `pace_tokens` is full (`3.0`),
+/// - Rapid burst of 3 updates sends immediately at 0 ms without waiting for `FRAME_ACK`.
+/// - 4th un-acked update pauses at `cells_inflight_window == 0` even when `pace_tokens` is full (`3.0`),
 ///   while `EVENT` frames (`state`/title, `bell`, `clipboard`) are NEVER held.
-/// - `CREDIT(2)` replenishes 2 slots (not 1, not 3), and `CREDIT(10)` saturates at `W = 3`.
-/// - Quiet `CREDIT(1)` preserves an open slot (zero frames until next output).
-/// - Forced `FULL`s (`repaint`, `resize`, `view` back to live) bypass `cells_window == 0` AND
-///   consume 1 slot; `FULL | VIEW` and no-op `view` leave `cells_window` untouched.
+/// - `FRAME_ACK(2)` replenishes 2 slots (not 1, not 3), and `FRAME_ACK(10)` saturates at `W = 3`.
+/// - Quiet `FRAME_ACK(1)` preserves an open slot (zero frames until next output).
+/// - Forced `FULL`s (`repaint`, `resize`, `view` back to live) bypass `cells_inflight_window == 0` AND
+///   consume 1 slot; `FULL | VIEW` and no-op `view` leave `cells_inflight_window` untouched.
 #[test]
-fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes() {
+fn cells_sliding_window_burst_of_three_pauses_fourth_and_frame_ack_replenishes() {
     let (d, mut clock) = PaceClock::start_daemon(&["--idle-exit", "0"], &[]);
     let mut c = Client::connect(&d.socket, "cells-window").unwrap();
     let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
@@ -1288,7 +1288,7 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
          read -r _ < '{g}'; printf 'BURST_2\\r\\n'; \
          read -r _ < '{g}'; printf 'BURST_3\\r\\n'; \
          read -r _ < '{g}'; printf '\\033]2;zero_win_title\\007\\007\\033]52;c;Y2xpcA==\\007FOURTH_PAUSED\\r\\n'; \
-         read -r _ < '{g}'; printf 'FIFTH_FROM_CREDIT2\\r\\n'; \
+         read -r _ < '{g}'; printf 'FIFTH_FROM_ACK2\\r\\n'; \
          read -r _ < '{g}'; printf 'SIXTH_PAUSED\\r\\n'; \
          read -r _ < '{g}'; printf 'CAP_2\\r\\n'; \
          read -r _ < '{g}'; printf 'CAP_3\\r\\n'; \
@@ -1311,11 +1311,11 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
 
     // Initial FULL consumes 1 of 3 (`window: 3 -> 2`, `tokens: 3.0 -> 2.0`). Ack it and refill
     // virtual clock so we start cleanly from idle with `window == 3` and `tokens == 3.0`.
-    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (init_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(init_f.header.is_full());
     s.apply(&init_f);
     assert!(s.all_text().contains("INIT_SCREEN"));
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     clock.advance_ms(500);
 
     // 1. Idle keystroke / first output sends immediately at 0 ms (`window: 3 -> 2`, `tokens: 3.0 -> 2.0`).
@@ -1326,19 +1326,19 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
     s.apply(&f_key_list[0]);
     assert!(s.all_text().contains("KEY_X"));
 
-    // 2. Updates 2 & 3 of a rapid 3-update burst flush immediately at 0 ms WITHOUT sending CREDIT
+    // 2. Updates 2 & 3 of a rapid 3-update burst flush immediately at 0 ms WITHOUT sending FRAME_ACK
     //    (`window: 2 -> 1 -> 0`, `tokens: 2.0 -> 1.0 -> 0.0`).
     for marker in ["BURST_2", "BURST_3"] {
         writeln!(gate_fd, "go").unwrap();
         gate_fd.flush().unwrap();
         wait_capture_contains(&mut ctrl, "win", marker);
         let (fl, _) = sync_and_drain(&mut c, &mut q, h);
-        assert_eq!(fl.len(), 1, "rapid burst update {marker} must flush immediately without CREDIT");
+        assert_eq!(fl.len(), 1, "rapid burst update {marker} must flush immediately without FRAME_ACK");
         s.apply(&fl[0]);
         assert!(s.all_text().contains(marker));
     }
 
-    // 3. Refill pace tokens to 3.0 via virtual clock so ONLY `cells_window == 0` gates output.
+    // 3. Refill pace tokens to 3.0 via virtual clock so ONLY `cells_inflight_window == 0` gates output.
     //    4th un-acked update MUST pause while EVENTs (`state`, `bell`, `clipboard`) still flow!
     clock.advance_ms(500);
     writeln!(gate_fd, "4").unwrap();
@@ -1357,32 +1357,32 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
         "EVENT clipboard must never be held at window == 0: {evs:?}"
     );
 
-    // 4. `CREDIT(2)` replenishes 2 slots (`window: 0 -> 2`): 4th AND 5th updates send without
-    //    another CREDIT, and 6th pauses at `window == 0` (while `tokens == 1.0 >= 1.0`!).
-    c.credit(h, 2).unwrap();
-    let (f4, _) = next_cells_no_credit(&mut c, &mut q, h);
+    // 4. `FRAME_ACK(2)` replenishes 2 slots (`window: 0 -> 2`): 4th AND 5th updates send without
+    //    another FRAME_ACK, and 6th pauses at `window == 0` (while `tokens == 1.0 >= 1.0`!).
+    c.frame_ack(h, 2).unwrap();
+    let (f4, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f4);
     assert!(s.all_text().contains("FOURTH_PAUSED"));
 
     writeln!(gate_fd, "5").unwrap();
     gate_fd.flush().unwrap();
-    wait_capture_contains(&mut ctrl, "win", "FIFTH_FROM_CREDIT2");
+    wait_capture_contains(&mut ctrl, "win", "FIFTH_FROM_ACK2");
     let (f5_list, _) = sync_and_drain(&mut c, &mut q, h);
-    assert_eq!(f5_list.len(), 1, "CREDIT(2) must replenish a 2nd slot for FIFTH_FROM_CREDIT2");
+    assert_eq!(f5_list.len(), 1, "FRAME_ACK(2) must replenish a 2nd slot for FIFTH_FROM_ACK2");
     s.apply(&f5_list[0]);
-    assert!(s.all_text().contains("FIFTH_FROM_CREDIT2"));
+    assert!(s.all_text().contains("FIFTH_FROM_ACK2"));
 
     writeln!(gate_fd, "6").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "win", "SIXTH_PAUSED");
     let (held6, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(held6.is_empty(), "CREDIT(2) must not open a 3rd slot; SIXTH_PAUSED leaked: {held6:?}");
+    assert!(held6.is_empty(), "FRAME_ACK(2) must not open a 3rd slot; SIXTH_PAUSED leaked: {held6:?}");
 
-    // 5. `CREDIT(10)` saturates strictly at `W = 3`: SIXTH_PAUSED + CAP_2 + CAP_3 send (`3 -> 0`),
+    // 5. `FRAME_ACK(10)` saturates strictly at `W = 3`: SIXTH_PAUSED + CAP_2 + CAP_3 send (`3 -> 0`),
     //    and CAP_4_PAUSED pauses at `window == 0` even after tokens refill to 3.0.
     clock.advance_ms(500);
-    c.credit(h, 10).unwrap();
-    let (f6, _) = next_cells_no_credit(&mut c, &mut q, h);
+    c.frame_ack(h, 10).unwrap();
+    let (f6, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f6);
     assert!(s.all_text().contains("SIXTH_PAUSED"));
     for marker in ["CAP_2", "CAP_3"] {
@@ -1399,17 +1399,17 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "win", "CAP_4_PAUSED");
     let (held_cap4, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(held_cap4.is_empty(), "CREDIT(10) must saturate at W = 3 so CAP_4_PAUSED waits: {held_cap4:?}");
+    assert!(held_cap4.is_empty(), "FRAME_ACK(10) must saturate at W = 3 so CAP_4_PAUSED waits: {held_cap4:?}");
 
-    c.credit(h, 1).unwrap();
-    let (f_cap4, _) = next_cells_no_credit(&mut c, &mut q, h);
+    c.frame_ack(h, 1).unwrap();
+    let (f_cap4, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f_cap4);
     assert!(s.all_text().contains("CAP_4_PAUSED"));
 
-    // 6. Quiet `CREDIT(1)` while idle stays at `window == 1` (zero frames now, 1 immediate send on next output).
-    c.credit(h, 1).unwrap();
+    // 6. Quiet `FRAME_ACK(1)` while idle stays at `window == 1` (zero frames now, 1 immediate send on next output).
+    c.frame_ack(h, 1).unwrap();
     let (quiet_cells, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(quiet_cells.is_empty(), "no CELLS frame on quiet CREDIT");
+    assert!(quiet_cells.is_empty(), "no CELLS frame on quiet FRAME_ACK");
     writeln!(gate_fd, "quiet").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "win", "AFTER_QUIET");
@@ -1420,9 +1420,9 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
 
     // 7. Forced FULL (`Op::Repaint`) while `window == 1`: bypasses wait AND consumes `1 -> 0`.
     clock.advance_ms(500);
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
-    let (rep_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (rep_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(rep_f.header.is_full());
     s.apply(&rep_f);
 
@@ -1434,17 +1434,17 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
 
     // 8. Forced FULL (`Op::Resize`) at `window == 0` bypasses wait; at `window == 1` consumes `1 -> 0`.
     let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 50, rows: 10 })).unwrap();
-    let (rz0_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (rz0_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(rz0_f.header.is_full() && (rz0_f.header.cols, rz0_f.header.rows) == (50, 10));
     s.apply(&rz0_f);
     assert!(s.all_text().contains("AFTER_FORCED_REPAINT"));
 
     clock.advance_ms(500);
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     let (rz_quiet, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(rz_quiet.is_empty());
     let _: Empty = c.request(Op::Resize(Resize { handle: h, cols: 48, rows: 9 })).unwrap();
-    let (rz1_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (rz1_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(rz1_f.header.is_full() && (rz1_f.header.cols, rz1_f.header.rows) == (48, 9));
     s.apply(&rz1_f);
 
@@ -1453,8 +1453,8 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
     wait_capture_contains(&mut ctrl, "win", "AFTER_FORCED_RESIZE");
     let (held_after_rz, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(held_after_rz.is_empty(), "forced resize FULL must consume window 1 -> 0; got {held_after_rz:?}");
-    c.credit(h, 1).unwrap();
-    let (f_rz, _) = next_cells_no_credit(&mut c, &mut q, h);
+    c.frame_ack(h, 1).unwrap();
+    let (f_rz, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f_rz);
     assert!(s.all_text().contains("AFTER_FORCED_RESIZE"));
 
@@ -1462,18 +1462,18 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
     //    returning to live sends forced FULL consuming `1 -> 0`; no-op `View` preserves `window == 1`.
     let vr1: ViewReply = c.request(Op::View(View { handle: h, delta: Some(2), live: None })).unwrap();
     assert!(vr1.offset > 0);
-    let (vf1, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (vf1, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(vf1.header.is_full() && vf1.header.is_view());
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     let vr2: ViewReply = c.request(Op::View(View { handle: h, delta: Some(2), live: None })).unwrap();
     assert!(vr2.offset >= vr1.offset);
-    let (vf2, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (vf2, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(vf2.header.is_full() && vf2.header.is_view());
     // `FULL | VIEW` left `window == 1`; now returning to live consumes `1 -> 0`.
     clock.advance_ms(500);
     let vl: ViewReply = c.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
     assert_eq!(vl.offset, 0);
-    let (live_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    let (live_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(live_f.header.is_full() && !live_f.header.is_view());
     s.apply(&live_f);
 
@@ -1482,13 +1482,13 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
     wait_capture_contains(&mut ctrl, "win", "AFTER_VIEW_LIVE");
     let (held_after_view, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(held_after_view.is_empty(), "forced view->live FULL must consume window 1 -> 0; got {held_after_view:?}");
-    c.credit(h, 1).unwrap();
-    let (f_vl, _) = next_cells_no_credit(&mut c, &mut q, h);
+    c.frame_ack(h, 1).unwrap();
+    let (f_vl, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f_vl);
     assert!(s.all_text().contains("AFTER_VIEW_LIVE"));
 
     clock.advance_ms(500);
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     let vl_noop: ViewReply = c.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
     assert_eq!(vl_noop.offset, 0);
     let (noop_cells, _) = sync_and_drain(&mut c, &mut q, h);
@@ -1503,8 +1503,8 @@ fn cells_sliding_window_burst_of_three_pauses_fourth_and_credit_add_replenishes(
 }
 
 /// (1.15) Leading-edge `pace_hz` token bucket + dynamic `Op::SetPace`:
-/// - Part A (deterministic `PaceClock`, zero sleeps): sustained output with ample `CREDIT`
-///   (`cells_window == 3`) holds & coalesces intermediate mutations at `pace_hz` (1 Hz), updates
+/// - Part A (deterministic `PaceClock`, zero sleeps): sustained output with ample `FRAME_ACK`
+///   (`cells_inflight_window == 3`) holds & coalesces intermediate mutations at `pace_hz` (1 Hz), updates
 ///   dynamically via `Op::SetPace` (single handle and `all: true`), and refills at the old rate
 ///   first before applying the new rate (never retroactively minting tokens).
 /// - Part B (real `Owner::run` `poll()` timer folding, zero sleeps in test): an idle owner wakes
@@ -1556,17 +1556,17 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
         wait_capture_contains(&mut ctrl, "p1", "P1_INIT");
         wait_capture_contains(&mut ctrl, "p2", "P2_INIT");
 
-        // Subscribe to p1 at 1 Hz (`1000 ms` per token) and ack every frame so `cells_window == 3`.
+        // Subscribe to p1 at 1 Hz (`1000 ms` per token) and ack every frame so `cells_inflight_window == 3`.
         let _: SubscribeReply =
             c.request(Op::Subscribe(sub_cells_paced("p1", Role::Own, None, None, Some(1)))).unwrap();
         let mut q1 = FrameQueue::new();
         let mut sc1 = MiniScreen::new();
 
         // Initial FULL (`tokens: 3.0 -> 2.0`), then P1_B1 (`2.0 -> 1.0`) and P1_B2 (`1.0 -> 0.0`)
-        // all flush at 0 ms. Ack every frame so `cells_window` stays at 3!
-        let (init1, _) = next_cells_no_credit(&mut c, &mut q1, t1.handle);
+        // all flush at 0 ms. Ack every frame so `cells_inflight_window` stays at 3!
+        let (init1, _) = next_cells_no_ack(&mut c, &mut q1, t1.handle);
         sc1.apply(&init1);
-        c.credit(t1.handle, 1).unwrap();
+        c.frame_ack(t1.handle, 1).unwrap();
         for marker in ["P1_B1", "P1_B2"] {
             writeln!(fd1, "go").unwrap();
             fd1.flush().unwrap();
@@ -1574,13 +1574,13 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
             let (fl, _) = sync_and_drain(&mut c, &mut q1, t1.handle);
             assert_eq!(fl.len(), 1, "burst update {marker} must flush immediately");
             sc1.apply(&fl[0]);
-            c.credit(t1.handle, 1).unwrap();
+            c.frame_ack(t1.handle, 1).unwrap();
         }
-        // Barrier so daemon drained CREDIT(1) and holds `cells_window == 3, tokens ≈ 0.0`.
+        // Barrier so daemon drained FRAME_ACK(1) and holds `cells_inflight_window == 3, tokens ≈ 0.0`.
         let (q_clean, _) = sync_and_drain(&mut c, &mut q1, t1.handle);
         assert!(q_clean.is_empty());
 
-        // Emit 3 updates (COAL_1, COAL_2, COAL_3) while `cells_window == 3`: token bucket @ 1 Hz
+        // Emit 3 updates (COAL_1, COAL_2, COAL_3) while `cells_inflight_window == 3`: token bucket @ 1 Hz
         // MUST hold and coalesce all three!
         for marker in ["COAL_1", "COAL_2", "COAL_3"] {
             writeln!(fd1, "c").unwrap();
@@ -1601,7 +1601,7 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
         assert_eq!(flushed.len(), 1, "expected 1 coalesced CELLS frame at 1 Hz; got {}", flushed.len());
         sc1.apply(&flushed[0]);
         assert!(sc1.all_text().contains("COAL_3"));
-        c.credit(t1.handle, 1).unwrap();
+        c.frame_ack(t1.handle, 1).unwrap();
 
         // Dynamic Op::SetPace (single handle): trigger AFTER_SET_PACE (held at 1 Hz), advance
         // +100 ms (0.1 tokens at 1 Hz), then switch to 100 Hz (10 ms/token).
@@ -1622,7 +1622,7 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
         assert_eq!(flushed_sp.len(), 1, "AFTER_SET_PACE must flush after +10 ms at 100 Hz");
         sc1.apply(&flushed_sp[0]);
         assert!(sc1.all_text().contains("AFTER_SET_PACE"));
-        c.credit(t1.handle, 1).unwrap();
+        c.frame_ack(t1.handle, 1).unwrap();
 
         // Dynamic Op::SetPace (`all: true`): subscribe to p2 at 100 Hz, refill p1 burst, exhaust
         // bursts on BOTH p1 and p2, then set `all: true, hz: 2` (500 ms/token) and verify BOTH
@@ -1632,9 +1632,9 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
             c.request(Op::Subscribe(sub_cells_paced("p2", Role::Own, None, None, Some(100)))).unwrap();
         let mut q2 = FrameQueue::new();
         let mut sc2 = MiniScreen::new();
-        let (init2, _) = next_cells_no_credit(&mut c, &mut q2, t2.handle);
+        let (init2, _) = next_cells_no_ack(&mut c, &mut q2, t2.handle);
         sc2.apply(&init2);
-        c.credit(t2.handle, 1).unwrap();
+        c.frame_ack(t2.handle, 1).unwrap();
 
         for marker in ["ALL_B1", "ALL_B2", "ALL_B3"] {
             writeln!(fd1, "b").unwrap();
@@ -1643,7 +1643,7 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
             let (fl, _) = sync_and_drain(&mut c, &mut q1, t1.handle);
             assert_eq!(fl.len(), 1);
             sc1.apply(&fl[0]);
-            c.credit(t1.handle, 1).unwrap();
+            c.frame_ack(t1.handle, 1).unwrap();
         }
         for marker in ["P2_B1", "P2_B2"] {
             writeln!(fd2, "b").unwrap();
@@ -1652,7 +1652,7 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
             let (fl, _) = sync_and_drain(&mut c, &mut q2, t2.handle);
             assert_eq!(fl.len(), 1);
             sc2.apply(&fl[0]);
-            c.credit(t2.handle, 1).unwrap();
+            c.frame_ack(t2.handle, 1).unwrap();
         }
 
         let _: Empty = c.request(Op::SetPace(SetPace { handle: None, all: Some(true), hz: 2 })).unwrap();
@@ -1705,22 +1705,22 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
             c.request(Op::Subscribe(sub_cells_paced("pp", Role::Own, None, None, Some(50)))).unwrap();
         let mut q = FrameQueue::new();
         let mut s = MiniScreen::new();
-        let (f0, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (f0, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&f0);
-        c.credit(h, 1).unwrap();
+        c.frame_ack(h, 1).unwrap();
         for _ in 0..2 {
             writeln!(gate_fd, "b").unwrap();
             gate_fd.flush().unwrap();
-            let (fb, _) = next_cells_no_credit(&mut c, &mut q, h);
+            let (fb, _) = next_cells_no_ack(&mut c, &mut q, h);
             s.apply(&fb);
-            c.credit(h, 1).unwrap();
+            c.frame_ack(h, 1).unwrap();
         }
         // Trigger 4th update and send ZERO commands on `c` — only `cells_pace_due` folded into
         // `Owner::run`'s `poll()` timeout wakes the owner (~20 ms at 50 Hz, well under 500 ms).
         let t_start = Instant::now();
         writeln!(gate_fd, "4").unwrap();
         gate_fd.flush().unwrap();
-        let (f4, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (f4, _) = next_cells_no_ack(&mut c, &mut q, h);
         let elapsed = t_start.elapsed();
         s.apply(&f4);
         assert!(s.all_text().contains("POLL_WAKE_4"));
@@ -1732,10 +1732,10 @@ fn cells_token_bucket_paces_sustained_output_coalesces_and_updates_on_set_pace()
 }
 
 /// (1.15) `Op::Suspend` stops frames (`0 Hz`), discards stale pre-suspend / while-suspended
-/// `CREDIT` grants, and unsuspend delivers fresh `CELLS (FULL)` + full window (`W = 3`, minus 1
+/// `FRAME_ACK` grants, and unsuspend delivers fresh `CELLS (FULL)` + full window (`W = 3`, minus 1
 /// for the unsuspend `FULL`) & burst (`3.0`, minus 1.0 for the unsuspend `FULL`).
 #[test]
-fn cells_suspend_discards_stale_credit_and_unsuspend_restores_full_window_and_burst() {
+fn cells_suspend_discards_stale_frame_ack_and_unsuspend_restores_full_window_and_burst() {
     let (d, mut clock) = PaceClock::start_daemon(&["--idle-exit", "0"], &[]);
     let mut c = Client::connect(&d.socket, "susp-client").unwrap();
     let mut ctrl = Client::connect(&d.socket, "susp-ctrl").unwrap();
@@ -1765,13 +1765,13 @@ fn cells_suspend_discards_stale_credit_and_unsuspend_restores_full_window_and_bu
     let mut q = FrameQueue::new();
     let mut s = MiniScreen::new();
 
-    // Exhaust window to 0 (`FULL` + PRE_1 + PRE_2 without sending CREDIT).
-    let (f0, _) = next_cells_no_credit(&mut c, &mut q, h);
+    // Exhaust window to 0 (`FULL` + PRE_1 + PRE_2 without sending FRAME_ACK).
+    let (f0, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f0);
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (fp, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (fp, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&fp);
         assert!(s.all_text().contains(marker));
     }
@@ -1782,23 +1782,23 @@ fn cells_suspend_discards_stale_credit_and_unsuspend_restores_full_window_and_bu
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "sp", "WHILE_SUSPENDED");
 
-    // Send stale CREDIT(3) while suspended — must be discarded on drain AND when sent directly
-    // ahead of unsuspend (testing both `drain_credit_grants` and `apply_suspend` drain).
-    c.credit(h, 3).unwrap();
+    // Send stale FRAME_ACK(3) while suspended — must be discarded on drain AND when sent directly
+    // ahead of unsuspend (testing both `drain_frame_acks` and `apply_suspend` drain).
+    c.frame_ack(h, 3).unwrap();
     let (susp_cells, _) = sync_and_drain(&mut c, &mut q, h);
     assert!(susp_cells.is_empty(), "suspended handle must emit zero CELLS frames");
-    c.credit(h, 3).unwrap();
+    c.frame_ack(h, 3).unwrap();
 
     // Unsuspend: fresh EVENT state + CELLS (FULL) arrives immediately, consuming 1 of 3 (`3 -> 2`,
     // `3.0 -> 2.0`).
     let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(h), all: None, suspended: false })).unwrap();
-    let (un_f, un_evs) = next_cells_no_credit(&mut c, &mut q, h);
+    let (un_f, un_evs) = next_cells_no_ack(&mut c, &mut q, h);
     assert!(un_f.header.is_full());
     assert!(un_evs.iter().any(|e| matches!(e, Event::State(st) if !st.you.suspended)));
     s.apply(&un_f);
     assert!(s.all_text().contains("WHILE_SUSPENDED"));
 
-    // 2 rapid post-unsuspend updates flush at 0 ms without CREDIT (`window: 2 -> 1 -> 0`,
+    // 2 rapid post-unsuspend updates flush at 0 ms without FRAME_ACK (`window: 2 -> 1 -> 0`,
     // `tokens: 2.0 -> 1.0 -> 0.0`), proving full window + burst were restored.
     for marker in ["POST_1", "POST_2"] {
         writeln!(gate_fd, "post").unwrap();
@@ -1811,16 +1811,16 @@ fn cells_suspend_discards_stale_credit_and_unsuspend_restores_full_window_and_bu
     }
 
     // 3rd post-unsuspend update (4th live frame since unsuspend) pauses at `window == 0` even after
-    // pace tokens refill — proving the stale CREDIT(3) was discarded!
+    // pace tokens refill — proving the stale FRAME_ACK(3) was discarded!
     clock.advance_ms(500);
     writeln!(gate_fd, "post3").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "sp", "POST_3_PAUSED");
     let (held3, _) = sync_and_drain(&mut c, &mut q, h);
-    assert!(held3.is_empty(), "stale pre-suspend CREDIT must not inflate post-unsuspend window: {held3:?}");
+    assert!(held3.is_empty(), "stale pre-suspend FRAME_ACK must not inflate post-unsuspend window: {held3:?}");
 
-    c.credit(h, 1).unwrap();
-    let (f3, _) = next_cells_no_credit(&mut c, &mut q, h);
+    c.frame_ack(h, 1).unwrap();
+    let (f3, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&f3);
     assert!(s.all_text().contains("POST_3_PAUSED"));
 }
@@ -1916,8 +1916,8 @@ fn cells_pace_hz_validation_and_set_pace_errors() {
 
 /// (1.14/1.15) Fast and slow `Mode::Cells` subscribers share one `CellsTracker` without corrupting
 /// each other's deltas: fast viewer A drains every step (clearing Ghostty's dirty bits), while slow
-/// viewer B stays at `cells_window == 0` across in-place edits, edit-before-scroll, a second
-/// scroll, and color + reverse-video changes, then catches up bit-exact on one `CREDIT(1)`.
+/// viewer B stays at `cells_inflight_window == 0` across in-place edits, edit-before-scroll, a second
+/// scroll, and color + reverse-video changes, then catches up bit-exact on one `FRAME_ACK(1)`.
 #[test]
 fn cells_fast_and_slow_viewers_converge_independently_without_clearing_each_others_dirty_rows() {
     let (d, mut clock) = PaceClock::start_daemon(&["--idle-exit", "0"], &[]);
@@ -1959,10 +1959,10 @@ fn cells_fast_and_slow_viewers_converge_independently_without_clearing_each_othe
     let mut ss = MiniScreen::new();
 
     // Both get initial FULL (`window: 3 -> 2`); `fast` acks, `slow` does not.
-    let (fi, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (fi, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     sf.apply(&fi);
-    fast.credit(h, 1).unwrap();
-    let (si, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    fast.frame_ack(h, 1).unwrap();
+    let (si, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     ss.apply(&si);
     assert_eq!(sf.all_text(), ss.all_text());
 
@@ -1970,16 +1970,16 @@ fn cells_fast_and_slow_viewers_converge_independently_without_clearing_each_othe
     for _ in 0..2 {
         writeln!(gate_fd, "pre").unwrap();
         gate_fd.flush().unwrap();
-        let (f_pre, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+        let (f_pre, _) = next_cells_no_ack(&mut fast, &mut qf, h);
         sf.apply(&f_pre);
-        fast.credit(h, 1).unwrap();
-        let (s_pre, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+        fast.frame_ack(h, 1).unwrap();
+        let (s_pre, _) = next_cells_no_ack(&mut slow, &mut qs, h);
         ss.apply(&s_pre);
     }
     clock.advance_ms(500);
     let slow_id_before = ss.last_frame_id.unwrap();
 
-    // Run all 3 stages: `fast` receives and credits each stage (3 RenderState::update+clean passes).
+    // Run all 3 stages: `fast` receives and acks each stage (3 RenderState::update+clean passes).
     writeln!(gate_fd, "1").unwrap();
     gate_fd.flush().unwrap();
     let _ = wait_cells_until(&mut fast, &mut qf, h, &mut sf, |s, _, _| s.row_text(2) == "R2_EDIT");
@@ -1996,13 +1996,13 @@ fn cells_fast_and_slow_viewers_converge_independently_without_clearing_each_othe
             && s.last_header.is_some_and(|hdr| hdr.is_reverse_video())
     });
 
-    // `slow` must have received ZERO CELLS frames across all 3 stages (`cells_window == 0`).
+    // `slow` must have received ZERO CELLS frames across all 3 stages (`cells_inflight_window == 0`).
     let (slow_held, _) = sync_and_drain(&mut slow, &mut qs, h);
-    assert!(slow_held.is_empty(), "uncredited slow viewer received unexpected frames: {slow_held:?}");
+    assert!(slow_held.is_empty(), "window-stalled slow viewer received unexpected frames: {slow_held:?}");
 
-    // Now `slow` sends ONE CREDIT(1) -> must catch up in ONE delta frame matching `fast` bit-exact!
-    slow.credit(h, 1).unwrap();
-    let (catchup, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    // Now `slow` sends ONE FRAME_ACK(1) -> must catch up in ONE delta frame matching `fast` bit-exact!
+    slow.frame_ack(h, 1).unwrap();
+    let (catchup, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     assert!(!catchup.header.is_full(), "slow viewer should catch up via scroll delta");
     assert_eq!(catchup.header.frame_id, slow_id_before + 1, "frame_id must advance consecutively");
     assert_eq!(catchup.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
@@ -2017,10 +2017,10 @@ fn cells_fast_and_slow_viewers_converge_independently_without_clearing_each_othe
     );
 }
 
-/// (1.14/1.15) The final screen before `exit`/`closed` is never held by `cells_window == 0`,
+/// (1.14/1.15) The final screen before `exit`/`closed` is never held by `cells_inflight_window == 0`,
 /// `pace_tokens == 0.0`, or unclosed DEC 2026.
 #[test]
-fn cells_final_screen_flushes_before_exit_even_at_zero_credit_and_under_sync() {
+fn cells_final_screen_flushes_before_exit_even_at_zero_window_and_under_sync() {
     let d = Daemon::start();
     let mut c = Client::connect(&d.socket, "cells-exit").unwrap();
     let mut ctrl = Client::connect(&d.socket, "ctrl").unwrap();
@@ -2048,13 +2048,13 @@ fn cells_final_screen_flushes_before_exit_even_at_zero_credit_and_under_sync() {
     let mut q = FrameQueue::new();
     let mut s = MiniScreen::new();
 
-    // Exhaust window (3 -> 0) AND 1 Hz burst tokens (3.0 -> 0.0) without sending CREDIT.
-    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    // Exhaust window (3 -> 0) AND 1 Hz burst tokens (3.0 -> 0.0) without sending FRAME_ACK.
+    let (init_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&init_f);
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (fp, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (fp, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&fp);
         assert!(s.all_text().contains(marker));
     }
@@ -2101,16 +2101,16 @@ fn cells_final_screen_flushes_before_exit_even_at_zero_credit_and_under_sync() {
             other => panic!("unexpected frame {other:#x}"),
         }
     }
-    assert!(saw_final_before_exit, "final screen must flush before exit even at credit == 0: {:?}", s.all_text());
+    assert!(saw_final_before_exit, "final screen must flush before exit even at window == 0: {:?}", s.all_text());
 }
 
 /// (1.14) Daemon-side `DECSET 2026` (`SYNC_OUTPUT`) hold:
 /// - Part A (bound disabled via `G3D_TERMD_TEST_SYNC_HOLD_MS=never`, zero wall-clock race): holds
-///   half-drawn frames without spending credit until `?2026l`, then delivers ONE complete frame
+///   half-drawn frames without consuming window slots until `?2026l`, then delivers ONE complete frame
 ///   (`SYNC_ACTIVE == 0`).
 /// - Part B: a program that forgets `?2026l` is released after the safety bound with
 ///   `SYNC_ACTIVE == 0` (so downstream clients do not hold it a second time, J1(a)), and further
-///   writes while stuck flow immediately on credit without re-entering the hold (T4) until `?2026l`.
+///   writes while stuck flow immediately on window room without re-entering the hold (T4) until `?2026l`.
 #[test]
 fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
     // Part A: normal ?2026h ... ?2026l with timeout bound disabled so slow hosts never race it.
@@ -2143,23 +2143,23 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("sa", Role::Own, None, None))).unwrap();
         let mut q = FrameQueue::new();
         let mut s = MiniScreen::new();
-        let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (init_f, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&init_f);
-        // Grant credit == 1 before the synchronized update begins.
-        c.credit(h, 1).unwrap();
+        // Replenish window == 1 before the synchronized update begins.
+        c.frame_ack(h, 1).unwrap();
 
         writeln!(gate_fd, "1").unwrap();
         gate_fd.flush().unwrap();
         wait_capture_contains(&mut ctrl, "sa", "HALF_PART");
 
-        // Half-drawn ?2026h frame MUST be held (zero CELLS sent, credit preserved!).
+        // Half-drawn ?2026h frame MUST be held (zero CELLS sent, window slot preserved!).
         let (held, _) = sync_and_drain(&mut c, &mut q, h);
-        assert!(held.is_empty(), "half-drawn DEC 2026 frame must not be sent or spend credit: {held:?}");
+        assert!(held.is_empty(), "half-drawn DEC 2026 frame must not be sent or consume window: {held:?}");
 
-        // Close ?2026l -> complete frame arrives immediately with the preserved credit!
+        // Close ?2026l -> complete frame arrives immediately with the preserved window slot!
         writeln!(gate_fd, "2").unwrap();
         gate_fd.flush().unwrap();
-        let (complete, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (complete, _) = next_cells_no_ack(&mut c, &mut q, h);
         assert!(!complete.header.is_sync_active(), "completed frame must have SYNC_ACTIVE == 0");
         assert!(complete.header.uses_sync(), "completed sync frame must set USES_SYNC == 1");
         s.apply(&complete);
@@ -2199,13 +2199,13 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("sb", Role::Own, None, None))).unwrap();
         let mut q = FrameQueue::new();
         let mut s = MiniScreen::new();
-        let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (init_f, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&init_f);
-        c.credit(h, 1).unwrap();
+        c.frame_ack(h, 1).unwrap();
 
         writeln!(gate_fd, "1").unwrap();
         gate_fd.flush().unwrap();
-        let (f1, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (f1, _) = next_cells_no_ack(&mut c, &mut q, h);
         assert!(
             !f1.header.is_sync_active(),
             "frame released at daemon DEC 2026 bound must NOT carry SYNC_ACTIVE (would cause double client hold)"
@@ -2217,7 +2217,7 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
         // T4: Further output while still stuck MUST flow immediately on that read (ahead of an
         // immediate Op::Sync barrier, without re-entering a 250 ms hold), keep SYNC_ACTIVE == 0,
         // and clear USES_SYNC (per-episode: no new ?2026h opened since `f1`).
-        c.credit(h, 1).unwrap();
+        c.frame_ack(h, 1).unwrap();
         let (q_before_2, _) = sync_and_drain(&mut c, &mut q, h);
         assert!(q_before_2.is_empty());
         writeln!(gate_fd, "2").unwrap();
@@ -2240,15 +2240,15 @@ fn cells_dec2026_holds_half_frame_until_end_and_bounds_stuck_sync() {
 
         // Forced repaint while still in the released stuck episode clears both SYNC_ACTIVE and USES_SYNC.
         let _: Empty = c.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
-        let (rep_stuck, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (rep_stuck, _) = next_cells_no_ack(&mut c, &mut q, h);
         assert!(rep_stuck.header.is_full() && !rep_stuck.header.is_sync_active() && !rep_stuck.header.uses_sync());
         s.apply(&rep_stuck);
 
         // Closing ?2026l ends the episode cleanly with SYNC_ACTIVE == 0 and USES_SYNC == 0.
-        c.credit(h, 1).unwrap();
+        c.frame_ack(h, 1).unwrap();
         writeln!(gate_fd, "3").unwrap();
         gate_fd.flush().unwrap();
-        let (f3, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (f3, _) = next_cells_no_ack(&mut c, &mut q, h);
         assert!(!f3.header.is_sync_active() && !f3.header.uses_sync());
         s.apply(&f3);
         assert!(s.all_text().contains("UNSTUCK"));
@@ -2286,7 +2286,7 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     let mut done_fd = std::fs::OpenOptions::new().read(true).write(true).open(&done).unwrap();
 
     // Emit a distinct title on every line so `stalled` genuinely queues EVENT state frames well
-    // past `--block-high 65536` even at credit == 0. The daemon sends one for each read of the
+    // past `--block-high 65536` even at window == 0. The daemon sends one for each read of the
     // PTY, and on a busy machine a read takes all it can (4 KiB on Linux, 78 lines), so 20000
     // lines are at least 250 events of about 0.4 KiB: under `Flow::Block` this pauses the PTY and
     // stalls the program; under `Flow::Lossy` it drops lossily and the program finishes immediately.
@@ -2327,11 +2327,11 @@ fn cells_refuses_block_flow_and_never_pauses_pty_for_stalled_owner() {
     assert!(nb.subscribers.iter().all(|sub| sub.flow == Flow::Lossy), "cells owner must stay lossy: {nb:?}");
     let _: Empty = taker.request(Op::Unsubscribe(HandleOnly { handle: h })).unwrap();
 
-    // `stalled` subscribes Role::Own (flow: None), reads initial FULL (leaving credit == 0),
+    // `stalled` subscribes Role::Own (flow: None), reads initial FULL (leaving window == 0),
     // and STOPS READING its socket.
     let _: SubscribeReply = stalled.request(Op::Subscribe(sub_cells("nb", Role::Own, None, None))).unwrap();
     let mut sq = FrameQueue::new();
-    let (init_f, _) = next_cells_no_credit(&mut stalled, &mut sq, h);
+    let (init_f, _) = next_cells_no_ack(&mut stalled, &mut sq, h);
     assert!(init_f.header.is_full());
 
     // Flood state events + lines past --block-high while `stalled` reads nothing:
@@ -2461,7 +2461,7 @@ fn cells_subscribe_refuses_pre_1_14_client_while_raw_and_none_stay_allowed() {
     let head4: ReplyHead = serde_json::from_slice(&rf4.payload).unwrap();
     assert!(head4.ok && head4.req == 4);
 
-    // Zero-downtime daemon-first rollout (1.15): a client announcing [1, 14] is STILL allowed to
+    // Zero-downtime daemon-first rollout (1.15/1.16): a client announcing [1, 14] is STILL allowed to
     // subscribe in `Mode::Cells` (minimum cells handshake gate stays [1, 14]).
     let mut sock14 = UnixStream::connect(&d.socket).unwrap();
     sock14.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2476,18 +2476,18 @@ fn cells_subscribe_refuses_pre_1_14_client_while_raw_and_none_stay_allowed() {
     let rf14 = read_one(&mut sock14, &mut dec14);
     assert_eq!(rf14.ty, ty::REPLY);
     let head14: ReplyHead = serde_json::from_slice(&rf14.payload).unwrap();
-    assert!(head14.ok && head14.req == 1, "1.14 client must still be accepted for mode: cells on 1.15 daemon");
+    assert!(head14.ok && head14.req == 1, "1.14 client must still be accepted for mode: cells on 1.16 daemon");
 }
 
-/// (1.14) `CREDIT` frame validation and ignore rules:
-/// - Valid `CREDIT` on unknown, unsubscribed, `Mode::Raw`, or `Mode::None` handles is silently ignored.
-/// - Malformed `CREDIT` payload (length != 2, or `add == 0`) triggers `ERROR bad_frame` and closes.
+/// (1.14) `FRAME_ACK` frame validation and ignore rules:
+/// - Valid `FRAME_ACK` on unknown, unsubscribed, `Mode::Raw`, or `Mode::None` handles is silently ignored.
+/// - Malformed `FRAME_ACK` payload (length != 2, or `add == 0`) triggers `ERROR bad_frame` and closes.
 #[test]
-fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
+fn cells_frame_ack_validates_payload_and_ignores_non_cells_or_unknown_handles() {
     use g3d_wire::frame;
 
     let (d, mut clock) = PaceClock::start_daemon(&["--idle-exit", "0"], &[]);
-    let mut c = Client::connect(&d.socket, "credit-valid").unwrap();
+    let mut c = Client::connect(&d.socket, "frame-ack-valid").unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
 
     let t_raw = create(&mut c, "t-raw", &["sh", "-c", "exec sleep 100"], 40, 8);
@@ -2515,33 +2515,33 @@ fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
         }))
         .unwrap();
 
-    // Valid CREDIT(1) for unknown, unsubscribed, raw, and none handles: all silently ignored.
+    // Valid FRAME_ACK(1) for unknown, unsubscribed, raw, and none handles: all silently ignored.
     for h in [99_999u32, t_unsub.handle, t_raw.handle, t_none.handle] {
-        c.credit(h, 1).unwrap();
+        c.frame_ack(h, 1).unwrap();
     }
     let _: Empty = c.request(Op::Ping).unwrap();
     for f in c.take_backlog() {
         if f.ty == ty::EVENT {
             assert!(
                 !matches!(serde_json::from_slice::<Event>(&f.payload), Ok(Event::Error { .. })),
-                "ignored CREDIT must never emit EVENT error"
+                "ignored FRAME_ACK must never emit EVENT error"
             );
         }
     }
 
     // Malformed payloads: empty, 1 byte, 3 bytes, and u16::from_le_bytes == 0 -> ERROR bad_frame.
     for bad_payload in [b"".as_slice(), &[1u8], &[1u8, 0, 0], &0u16.to_le_bytes()] {
-        let mut bad = Client::connect(&d.socket, "credit-bad").unwrap();
+        let mut bad = Client::connect(&d.socket, "frame-ack-bad").unwrap();
         bad.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        bad.send(&frame::encode(ty::CREDIT, t_raw.handle, bad_payload)).unwrap();
+        bad.send(&frame::encode(ty::FRAME_ACK, t_raw.handle, bad_payload)).unwrap();
         let err = bad.read_frame().unwrap_err();
         assert_eq!(err.code(), Some(code::BAD_FRAME), "payload {bad_payload:?}: {err}");
     }
 
-    // J3 (1.15): a burst flood of 10,000 CREDIT frames saturates in one atomic counter with zero
-    // command backlog, caps `cells_window` strictly at `W = 3`, stays responsive, and permits
+    // J3 (1.15): a burst flood of 10,000 FRAME_ACK frames saturates in one atomic counter with zero
+    // command backlog, caps `cells_inflight_window` strictly at `W = 3`, stays responsive, and permits
     // exactly 3 screen frames (`ONE`, `TWO`, `THREE`) before pausing `FOUR`.
-    let gate = d.dir.join("credit-flood.fifo");
+    let gate = d.dir.join("frame-ack-flood.fifo");
     assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
     let mut gate_fd = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
     let script = format!(
@@ -2558,13 +2558,13 @@ fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
     let _: SubscribeReply = c.request(Op::Subscribe(sub_cells("t-cells", Role::Own, None, None))).unwrap();
     let mut q = FrameQueue::new();
     let mut s = MiniScreen::new();
-    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, t_cells.handle);
+    let (init_f, _) = next_cells_no_ack(&mut c, &mut q, t_cells.handle);
     s.apply(&init_f);
 
     let mut flood_bytes = Vec::with_capacity(10_000 * 14);
-    let one_credit = g3d_wire::encode_credit(t_cells.handle, 1);
+    let one_frame_ack = g3d_wire::encode_frame_ack(t_cells.handle, 1);
     for _ in 0..10_000 {
-        flood_bytes.extend_from_slice(&one_credit);
+        flood_bytes.extend_from_slice(&one_frame_ack);
     }
     c.send(&flood_bytes).unwrap();
     clock.advance_ms(500);
@@ -2574,7 +2574,7 @@ fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
     for marker in ["ONE", "TWO", "THREE"] {
         writeln!(gate_fd, "go").unwrap();
         gate_fd.flush().unwrap();
-        let (f, _) = next_cells_no_credit(&mut c, &mut q, t_cells.handle);
+        let (f, _) = next_cells_no_ack(&mut c, &mut q, t_cells.handle);
         s.apply(&f);
         assert!(s.all_text().contains(marker));
     }
@@ -2584,16 +2584,16 @@ fn cells_credit_validates_payload_and_ignores_non_cells_or_unknown_handles() {
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut c, "t-cells", "FOUR");
     let (held_four, _) = sync_and_drain(&mut c, &mut q, t_cells.handle);
-    assert!(held_four.is_empty(), "10,000 CREDIT frames must saturate at W = 3 so FOUR waits for CREDIT");
+    assert!(held_four.is_empty(), "10,000 FRAME_ACK frames must saturate at W = 3 so FOUR waits for FRAME_ACK");
 }
 
-/// (1.14, T1) Deterministic FIFO-barrier proof that `Owner::run` checks per-subscription `CREDIT`
-/// grant flags *between* PTY reads inside its 8-read burst: a `CREDIT(1)` arriving after `step 0`
+/// (1.14, T1) Deterministic FIFO-barrier proof that `Owner::run` checks per-subscription `FRAME_ACK`
+/// grant flags *between* PTY reads inside its 8-read burst: a `FRAME_ACK(1)` arriving after `step 0`
 /// flushes a `CELLS` frame *before* `step 1`'s `read_once` runs (fails red if the mid-burst check
 /// is removed).
 #[cfg(feature = "test-hooks")]
 #[test]
-fn cells_credit_flushes_between_pty_reads_mid_burst() {
+fn cells_frame_ack_flushes_between_pty_reads_mid_burst() {
     struct MidBurstGate {
         entered: std::fs::File,
         hold_path: std::path::PathBuf,
@@ -2672,14 +2672,14 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
     let mut q = FrameQueue::new();
     let mut s = MiniScreen::new();
     // Exhaust W = 3 window (`FULL` + PRE_1 + PRE_2 -> window == 0), then refill tokens via clock
-    // so only `cells_window == 0` holds step 0 until CREDIT(1) arrives mid-burst.
-    let (init_f, _) = next_cells_no_credit(&mut c, &mut q, h);
+    // so only `cells_inflight_window == 0` holds step 0 until FRAME_ACK(1) arrives mid-burst.
+    let (init_f, _) = next_cells_no_ack(&mut c, &mut q, h);
     s.apply(&init_f);
     assert!(s.all_text().contains("READY"));
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (fp, _) = next_cells_no_credit(&mut c, &mut q, h);
+        let (fp, _) = next_cells_no_ack(&mut c, &mut q, h);
         s.apply(&fp);
         assert!(s.all_text().contains(marker));
     }
@@ -2692,13 +2692,13 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
     gate_fd.flush().unwrap();
     before_gate.wait_entered(10);
 
-    // Send CREDIT(1) while Owner is paused between step 0 and step 1, barrier the connection
-    // reader with Op::List (served off-owner so it proves credit_grant == true before release).
-    c.credit(h, 1).unwrap();
+    // Send FRAME_ACK(1) while Owner is paused between step 0 and step 1, barrier the connection
+    // reader with Op::List (served off-owner so it proves cells_frame_acks > 0 before release).
+    c.frame_ack(h, 1).unwrap();
     let _: ListReply = c.request(Op::List).unwrap();
     before_gate.disarm();
 
-    // Owner advances to step 1, runs the between-reads credit check, and pauses at after_gate
+    // Owner advances to step 1, runs the between-reads ack check, and pauses at after_gate
     // BEFORE step 1's read_once (and BEFORE the post-burst flush).
     after_gate.wait_entered(10);
 
@@ -2715,7 +2715,7 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
 
     assert!(
         !mid_cells.is_empty(),
-        "CREDIT arriving after step 0 must flush CELLS before step 1's read_once (mid-burst check)"
+        "FRAME_ACK arriving after step 0 must flush CELLS before step 1's read_once (mid-burst check)"
     );
     for cf in &mid_cells {
         s.apply(cf);
@@ -2723,18 +2723,18 @@ fn cells_credit_flushes_between_pty_reads_mid_burst() {
     assert!(s.all_text().contains("MID_BURST_"), "mid-burst frame must carry step-0 output: {:?}", s.all_text());
 
     // Drain to completion.
-    c.credit(h, 1).unwrap();
+    c.frame_ack(h, 1).unwrap();
     let _ = wait_cells_until(&mut c, &mut q, h, &mut s, |s, _, _| {
         clock.advance_ms(500); // a pace token for each frame
         s.all_text().contains("MID_BURST_DONE")
     });
 }
 
-/// (1.14) Under a continuous flood, `Owner::run` polls per-subscription `CREDIT` grant flags
+/// (1.14) Under a continuous flood, `Owner::run` polls per-subscription `FRAME_ACK` grant flags
 /// between PTY reads so incoming grants flush promptly and the screen converges cleanly at the
 /// end of the flood.
 #[test]
-fn cells_credit_progresses_under_continuous_flood_and_converges() {
+fn cells_frame_ack_progresses_under_continuous_flood_and_converges() {
     let d = Daemon::start();
     let mut c = Client::connect(&d.socket, "flood-viewer").unwrap();
     c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
@@ -2759,10 +2759,10 @@ fn cells_credit_progresses_under_continuous_flood_and_converges() {
 
 /// (1.14) Multiple subscribers with DIFFERENT baselines served by ONE `Owner::flush_cells` call:
 /// - Part A (`flush_cells(false)`): a `DECSET 2026` hold ends while `fast` (baseline B1), `slow`
-///   (baseline B0), and `twin` (baseline B0, same as `slow`) all hold credit 1 simultaneously; each
+///   (baseline B0), and `twin` (baseline B0, same as `slow`) all hold window 1 simultaneously; each
 ///   must be encoded against its OWN baseline (distinct scroll deltas `-1` vs `-2` and row edits).
 /// - Part B (`flush_cells(true)`): terminal exits while `fast` (baseline B3) and `slow`/`twin`
-///   (baseline B2) are all at credit 0; the single forced final flush must converge all three
+///   (baseline B2) are all at window 0; the single forced final flush must converge all three
 ///   bit-exact before `EVENT exit`.
 #[test]
 fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
@@ -2820,29 +2820,29 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
 
     // All three receive initial FULL (baseline B0, window 3 -> 2), then 2 cursor moves bring all
     // three to `window == 0` cleanly.
-    let (fi, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-    let (si, _) = next_cells_no_credit(&mut slow, &mut qs, h);
-    let (ti, _) = next_cells_no_credit(&mut twin, &mut qt, h);
+    let (fi, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+    let (si, _) = next_cells_no_ack(&mut slow, &mut qs, h);
+    let (ti, _) = next_cells_no_ack(&mut twin, &mut qt, h);
     sf.apply(&fi);
     ss.apply(&si);
     st.apply(&ti);
     for _ in 0..2 {
         writeln!(gate_fd, "pre").unwrap();
         gate_fd.flush().unwrap();
-        sf.apply(&next_cells_no_credit(&mut fast, &mut qf, h).0);
-        ss.apply(&next_cells_no_credit(&mut slow, &mut qs, h).0);
-        st.apply(&next_cells_no_credit(&mut twin, &mut qt, h).0);
+        sf.apply(&next_cells_no_ack(&mut fast, &mut qf, h).0);
+        ss.apply(&next_cells_no_ack(&mut slow, &mut qs, h).0);
+        st.apply(&next_cells_no_ack(&mut twin, &mut qt, h).0);
     }
     clock.advance_ms(500);
     assert_eq!(sf.all_text(), ss.all_text());
     assert_eq!(ss.all_text(), st.all_text());
 
-    // Stage 1: only `fast` has credit -> advances to baseline B1 (`R3_EDITED` + scroll 1 -> `R6`),
-    // while `slow` and `twin` remain at baseline B0 and credit 0.
-    fast.credit(h, 1).unwrap();
+    // Stage 1: only `fast` has window room -> advances to baseline B1 (`R3_EDITED` + scroll 1 -> `R6`),
+    // while `slow` and `twin` remain at baseline B0 and window 0.
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "1").unwrap();
     gate_fd.flush().unwrap();
-    let (f1, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (f1, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     sf.apply(&f1);
     assert_eq!(sf.row_text(2), "R3_EDITED");
     assert_eq!(sf.row_text(5), "R6");
@@ -2851,15 +2851,15 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     assert!(s_held.is_empty() && t_held.is_empty());
 
     // Stage 2: enter DECSET 2026 (`?2026h`) and edit row 3 (`R4_SYNC`). Once daemon holds the
-    // update, credit ALL THREE subscribers and barrier on Op::Sync so all three hold credit == 1
+    // update, ack ALL THREE subscribers and barrier on Op::Sync so all three hold window == 1
     // simultaneously with distinct baselines (fast=B1, slow=B0, twin=B0).
     writeln!(gate_fd, "2").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "sameflush", "R4_SYNC");
 
-    fast.credit(h, 1).unwrap();
-    slow.credit(h, 1).unwrap();
-    twin.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
+    slow.frame_ack(h, 1).unwrap();
+    twin.frame_ack(h, 1).unwrap();
     let (fh, _) = sync_and_drain(&mut fast, &mut qf, h);
     let (sh, _) = sync_and_drain(&mut slow, &mut qs, h);
     let (th, _) = sync_and_drain(&mut twin, &mut qt, h);
@@ -2871,9 +2871,9 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     writeln!(gate_fd, "3").unwrap();
     gate_fd.flush().unwrap();
 
-    let (f_rel, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-    let (s_rel, _) = next_cells_no_credit(&mut slow, &mut qs, h);
-    let (t_rel, _) = next_cells_no_credit(&mut twin, &mut qt, h);
+    let (f_rel, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+    let (s_rel, _) = next_cells_no_ack(&mut slow, &mut qs, h);
+    let (t_rel, _) = next_cells_no_ack(&mut twin, &mut qt, h);
     assert!(!f_rel.header.is_full() && !s_rel.header.is_full() && !t_rel.header.is_full());
     assert_eq!(f_rel.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
     assert_eq!(s_rel.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -2 }));
@@ -2887,12 +2887,12 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     assert_eq!(ss.all_text(), want_stage3, "slow screen diverged from fast in single-flush DEC 2026 release");
     assert_eq!(st.all_text(), want_stage3, "twin screen diverged from fast in single-flush DEC 2026 release");
 
-    // Part B: diverge `fast` to baseline B3 while `slow`/`twin` stay at baseline B2 (all credit 0),
+    // Part B: diverge `fast` to baseline B3 while `slow`/`twin` stay at baseline B2 (all window 0),
     // then exit so a SINGLE `flush_cells(true)` serves all three with distinct baselines.
-    fast.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "4").unwrap();
     gate_fd.flush().unwrap();
-    let (f4, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (f4, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     sf.apply(&f4);
     assert_eq!(sf.row_text(1), "R4_PRE_EXIT");
     assert_eq!(sf.row_text(5), "R8");
@@ -3027,13 +3027,13 @@ impl Drop for BatchHoldHarness {
     }
 }
 
-/// (1.14, R1, T-a) Deterministic proof that a `CREDIT` grant arriving while `Owner` is handling
+/// (1.14, R1, T-a) Deterministic proof that a `FRAME_ACK` grant arriving while `Owner` is handling
 /// an earlier command and before an excluded command (`Subscribe` without resize) in the same
-/// command batch is NOT swallowed: `Owner` flushes the credited viewer once the batch ends so an
+/// command batch is NOT swallowed: `Owner` flushes the acked viewer once the batch ends so an
 /// idle shown terminal never keeps a stale screen.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
+fn cells_frame_ack_absorbed_before_excluded_command_still_flushes() {
     let (d, mut clock) = PaceClock::start_daemon(
         &["--idle-exit", "0"],
         &[
@@ -3070,19 +3070,19 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     let _: SubscribeReply = viewer_a.request(Op::Subscribe(sub_cells("r1", Role::Own, None, None))).unwrap();
     let mut qa = FrameQueue::new();
     let mut sa = MiniScreen::new();
-    let (init_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    let (init_f, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
     sa.apply(&init_f);
     assert!(sa.all_text().contains("FIRST_FRAME"));
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (fp, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+        let (fp, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
         sa.apply(&fp);
         assert!(sa.all_text().contains(marker));
     }
     clock.advance_ms(500);
 
-    // Program prints HELD_LAST and goes completely idle while viewer A has credit == 0.
+    // Program prints HELD_LAST and goes completely idle while viewer A has window == 0.
     writeln!(gate_fd, "go").unwrap();
     gate_fd.flush().unwrap();
     wait_capture_contains(&mut ctrl, "r1", "HELD_LAST");
@@ -3100,7 +3100,7 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     harness.wait_entered(10);
 
     // 2. While Owner is parked: deterministically enqueue viewer B's excluded Subscribe into
-    //    Owner.rx (confirmed via G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE) AND set viewer A's CREDIT
+    //    Owner.rx (confirmed via G3D_TERMD_TEST_SUBSCRIBE_QUEUED_FILE) AND set viewer A's FRAME_ACK
     //    grant flag (confirmed via viewer A's off-owner Op::List barrier).
     harness.arm_sub_queued();
     let sub_thread = std::thread::spawn(move || {
@@ -3109,7 +3109,7 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
     });
     harness.wait_sub_queued(10);
     harness.disarm_sub_queued();
-    viewer_a.credit(h, 1).unwrap();
+    viewer_a.frame_ack(h, 1).unwrap();
     let _: ListReply = viewer_a.request(Op::List).unwrap();
 
     // 3. Disarm the hold: Owner pops Subscribe(B), drains A's grant, skips pre-flush, handles
@@ -3120,20 +3120,23 @@ fn cells_credit_grant_absorbed_before_excluded_command_still_flushes() {
 
     // 4. Barrier A with Op::Sync: A MUST already have received HELD_LAST (not left stale!).
     let (flushed_a, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
-    assert!(!flushed_a.is_empty(), "R1: viewer A's CREDIT absorbed before excluded Subscribe(B) must not be swallowed");
+    assert!(
+        !flushed_a.is_empty(),
+        "R1: viewer A's FRAME_ACK absorbed before excluded Subscribe(B) must not be swallowed"
+    );
     for cf in &flushed_a {
         sa.apply(cf);
     }
     assert!(sa.all_text().contains("HELD_LAST"), "viewer A missed HELD_LAST: {:?}", sa.all_text());
 }
 
-/// (1.14, N1) Deterministic proof that a `CREDIT` grant arriving before a resizing excluded
+/// (1.14, N1) Deterministic proof that a `FRAME_ACK` grant arriving before a resizing excluded
 /// command (`Subscribe` with `Role::Own` and new cols/rows) is drained *before* that command so
-/// its forced `FULL` consumes the grant instead of leaving `cells_credit == true` for a second
+/// its forced `FULL` consumes the ack instead of leaving `cells_inflight_window > 0` for a second
 /// unpaced frame.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
+fn cells_frame_ack_before_resizing_excluded_command_is_consumed_by_full() {
     let (d, mut clock) = PaceClock::start_daemon(
         &["--idle-exit", "0"],
         &[
@@ -3168,18 +3171,18 @@ fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
     wait_capture_contains(&mut ctrl, "n1", "INIT_N1");
 
     // Viewer A subscribes as Watch at 40x6; exhaust W = 3 window (`FULL` + PRE_1 + PRE_2 -> window == 0)
-    // and refill pace tokens so only `cells_window` gates `AFTER_RESIZE_N1`.
+    // and refill pace tokens so only `cells_inflight_window` gates `AFTER_RESIZE_N1`.
     let _: SubscribeReply = viewer_a.request(Op::Subscribe(sub_cells("n1", Role::Watch, None, None))).unwrap();
     let mut qa = FrameQueue::new();
     let mut sa = MiniScreen::new();
-    let (init_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    let (init_f, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
     assert_eq!((init_f.header.cols, init_f.header.rows), (40, 6));
     sa.apply(&init_f);
     assert!(sa.all_text().contains("INIT_N1"));
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (fp, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+        let (fp, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
         sa.apply(&fp);
         assert!(sa.all_text().contains(marker));
     }
@@ -3197,7 +3200,7 @@ fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
 
     // 2. While Owner is parked: deterministically enqueue viewer B's owner Subscribe(50x10)
     //    (an excluded command that resizes and sends a forced FULL to viewer A) AND set viewer A's
-    //    CREDIT grant flag.
+    //    FRAME_ACK grant flag.
     harness.arm_sub_queued();
     let sub_thread = std::thread::spawn(move || {
         let mut sub = sub_cells("n1", Role::Own, None, None);
@@ -3208,21 +3211,21 @@ fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
     });
     harness.wait_sub_queued(10);
     harness.disarm_sub_queued();
-    viewer_a.credit(h, 1).unwrap();
+    viewer_a.frame_ack(h, 1).unwrap();
     let _: ListReply = viewer_a.request(Op::List).unwrap();
 
     // 3. Disarm the hold: Owner drains A's grant BEFORE running Subscribe(B, 50x10), so the forced
-    //    50x10 FULL consumes A's grant (leaving credit == 0, NOT 1).
+    //    50x10 FULL consumes A's ack (leaving window == 0, NOT 1).
     harness.disarm_hold();
     let mut ctrl = cap_thread.join().unwrap();
     let _viewer_b = sub_thread.join().unwrap();
 
-    let (resized_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    let (resized_f, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
     assert!(resized_f.header.is_full(), "resizing Subscribe(B) must deliver a forced FULL to A");
     assert_eq!((resized_f.header.cols, resized_f.header.rows), (50, 10));
     sa.apply(&resized_f);
 
-    // 4. Program now prints AFTER_RESIZE_N1. Because viewer A has NOT granted credit since the
+    // 4. Program now prints AFTER_RESIZE_N1. Because viewer A has NOT sent FRAME_ACK since the
     //    50x10 forced FULL, viewer A MUST NOT receive an unpaced frame!
     writeln!(gate_fd, "go").unwrap();
     gate_fd.flush().unwrap();
@@ -3230,13 +3233,13 @@ fn cells_credit_grant_before_resizing_excluded_command_is_consumed_by_full() {
     let (leaked, _) = sync_and_drain(&mut viewer_a, &mut qa, h);
     assert!(
         leaked.is_empty(),
-        "N1: CREDIT arriving before resizing Subscribe(B) must be consumed by the forced FULL, not leak a second frame ({} leaked)",
+        "N1: FRAME_ACK arriving before resizing Subscribe(B) must be consumed by the forced FULL, not leak a second frame ({} leaked)",
         leaked.len()
     );
 
-    // 5. Granting credit now delivers AFTER_RESIZE_N1.
-    viewer_a.credit(h, 1).unwrap();
-    let (after_f, _) = next_cells_no_credit(&mut viewer_a, &mut qa, h);
+    // 5. Sending FRAME_ACK now delivers AFTER_RESIZE_N1.
+    viewer_a.frame_ack(h, 1).unwrap();
+    let (after_f, _) = next_cells_no_ack(&mut viewer_a, &mut qa, h);
     sa.apply(&after_f);
     assert!(sa.all_text().contains("AFTER_RESIZE_N1"));
 }
@@ -3305,9 +3308,9 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     let mut ss = MiniScreen::new();
 
     // 1. Before any DECSET 2026: both initial FULLs have USES_SYNC == 0. Exhaust both windows to 0
-    //    via PRE_1 & PRE_2 so slow is genuinely held at `cells_window == 0` across Episode 1.
-    let (init_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-    let (init_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    //    via PRE_1 & PRE_2 so slow is genuinely held at `cells_inflight_window == 0` across Episode 1.
+    let (init_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+    let (init_s, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     assert!(init_f.header.is_full() && !init_f.header.uses_sync());
     assert!(init_s.header.is_full() && !init_s.header.uses_sync());
     sf.apply(&init_f);
@@ -3315,8 +3318,8 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     for marker in ["PRE_1", "PRE_2"] {
         writeln!(gate_fd, "p").unwrap();
         gate_fd.flush().unwrap();
-        let (ff, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-        let (fs, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+        let (ff, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+        let (fs, _) = next_cells_no_ack(&mut slow, &mut qs, h);
         assert!(!ff.header.uses_sync() && !fs.header.uses_sync());
         sf.apply(&ff);
         ss.apply(&fs);
@@ -3325,20 +3328,20 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     clock.advance_ms(500);
 
     // 2. C1 CSI `?2026h` inside an OSC title must NOT spoof USES_SYNC.
-    fast.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "1").unwrap();
     gate_fd.flush().unwrap();
-    let (osc_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (osc_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(!osc_f.header.uses_sync(), "OSC string containing C1 ?2026h must not set USES_SYNC");
     sf.apply(&osc_f);
     assert!(sf.all_text().contains("PLAIN_OSC"));
 
     // 3. Episode 1 (`?2026h SYNC_EP1 ?2026l`): fast sees SYNC_ACTIVE == 0, USES_SYNC == 1.
-    //    (slow stays at credit == 0, keeping its sync epoch behind.)
-    fast.credit(h, 1).unwrap();
+    //    (slow stays at window == 0, keeping its sync epoch behind.)
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "2").unwrap();
     gate_fd.flush().unwrap();
-    let (ep1_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (ep1_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(!ep1_f.header.is_sync_active(), "closed single-chunk update must have SYNC_ACTIVE == 0");
     assert!(ep1_f.header.uses_sync(), "Episode 1 must set USES_SYNC == 1 on fast's frame");
     sf.apply(&ep1_f);
@@ -3346,17 +3349,17 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
 
     // 4. Subsequent plain output, Repaint, scrollback View, and return-to-live View on fast MUST
     //    all carry USES_SYNC == 0 (never re-latch a backed-off client).
-    fast.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "3").unwrap();
     gate_fd.flush().unwrap();
-    let (plain1_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (plain1_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(!plain1_f.header.is_sync_active());
     assert!(!plain1_f.header.uses_sync(), "plain delta after Episode 1 must have USES_SYNC == 0");
     sf.apply(&plain1_f);
     assert!(sf.all_text().contains("PLAIN_AFTER_EP1"));
 
     let _: Empty = fast.request(Op::Repaint(RepaintOp { handle: h, history_rows: None })).unwrap();
-    let (rep_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (rep_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(
         rep_f.header.is_full() && !rep_f.header.uses_sync(),
         "Repaint with no new episode must have USES_SYNC == 0"
@@ -3365,7 +3368,7 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
 
     let vr: ViewReply = fast.request(Op::View(View { handle: h, delta: Some(4), live: None })).unwrap();
     assert!(vr.offset > 0);
-    let (view_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (view_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(
         view_f.header.is_full() && view_f.header.is_view() && !view_f.header.uses_sync(),
         "scrollback FULL|VIEW must always have USES_SYNC == 0"
@@ -3373,7 +3376,7 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
 
     let vr_live: ViewReply = fast.request(Op::View(View { handle: h, delta: None, live: Some(true) })).unwrap();
     assert_eq!(vr_live.offset, 0);
-    let (live_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (live_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(
         live_f.header.is_full() && !live_f.header.is_view() && !live_f.header.uses_sync(),
         "return-to-live FULL with no new episode must have USES_SYNC == 0"
@@ -3382,40 +3385,40 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
 
     // 5. Now slow catches up across Episode 1: slow STILL gets USES_SYNC == 1 because Episode 1
     //    opened since slow's last frame (per-subscriber independence!).
-    slow.credit(h, 1).unwrap();
-    let (catchup_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    slow.frame_ack(h, 1).unwrap();
+    let (catchup_s, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     assert!(catchup_s.header.uses_sync(), "slow viewer catching up past Episode 1 must still receive USES_SYNC == 1");
     ss.apply(&catchup_s);
     assert!(ss.all_text().contains("PLAIN_AFTER_EP1"));
 
     // Next plain frame delivered to both fast and slow carries USES_SYNC == 0 for both.
     clock.advance_ms(500);
-    fast.credit(h, 1).unwrap();
-    slow.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
+    slow.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "4").unwrap();
     gate_fd.flush().unwrap();
-    let (p4_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-    let (p4_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    let (p4_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+    let (p4_s, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     assert!(!p4_f.header.uses_sync() && !p4_s.header.uses_sync());
     sf.apply(&p4_f);
     ss.apply(&p4_s);
     assert!(ss.all_text().contains("PLAIN_FOR_SLOW"));
 
     // 6. Episode 2 (`?2026h SYNC_EP2 ?2026l`): fast gets USES_SYNC == 1 again while slow stays at
-    //    credit 0. Then fast resizes the terminal so push_live_cells_full_indices serves BOTH in
+    //    window 0. Then fast resizes the terminal so push_live_cells_full_indices serves BOTH in
     //    one call: fast gets USES_SYNC == 0 (already saw Episode 2), slow gets USES_SYNC == 1!
-    fast.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "5").unwrap();
     gate_fd.flush().unwrap();
-    let (ep2_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (ep2_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(!ep2_f.header.is_sync_active());
     assert!(ep2_f.header.uses_sync(), "Episode 2 must re-set USES_SYNC == 1 on fast");
     sf.apply(&ep2_f);
     assert!(sf.all_text().contains("SYNC_EP2"));
 
     let _: Empty = fast.request(Op::Resize(Resize { handle: h, cols: 44, rows: 6 })).unwrap();
-    let (rsz_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
-    let (rsz_s, _) = next_cells_no_credit(&mut slow, &mut qs, h);
+    let (rsz_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
+    let (rsz_s, _) = next_cells_no_ack(&mut slow, &mut qs, h);
     assert!(
         rsz_f.header.is_full() && !rsz_f.header.uses_sync(),
         "fast already saw Episode 2 -> Resize FULL USES_SYNC == 0"
@@ -3426,10 +3429,10 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
 
     // Subsequent plain output after Episode 2 clears USES_SYNC back to 0.
     clock.advance_ms(500);
-    fast.credit(h, 1).unwrap();
+    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "6").unwrap();
     gate_fd.flush().unwrap();
-    let (plain2_f, _) = next_cells_no_credit(&mut fast, &mut qf, h);
+    let (plain2_f, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     assert!(!plain2_f.header.uses_sync(), "plain delta after Episode 2 must have USES_SYNC == 0");
     sf.apply(&plain2_f);
     assert!(sf.all_text().contains("PLAIN_AFTER_EP2"));
@@ -3439,15 +3442,15 @@ fn cells_uses_sync_flag_is_per_episode_and_per_subscriber() {
     let _: SubscribeReply = late.request(Op::Subscribe(sub_cells("usync", Role::Watch, None, None))).unwrap();
     let mut ql = FrameQueue::new();
     let mut sl = MiniScreen::new();
-    let (late_init, _) = next_cells_no_credit(&mut late, &mut ql, h);
+    let (late_init, _) = next_cells_no_ack(&mut late, &mut ql, h);
     assert!(late_init.header.is_full());
     assert!(late_init.header.uses_sync(), "late subscriber must receive USES_SYNC == 1 on initial FULL");
     sl.apply(&late_init);
 
-    late.credit(h, 1).unwrap();
+    late.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "7").unwrap();
     gate_fd.flush().unwrap();
-    let (late_plain, _) = next_cells_no_credit(&mut late, &mut ql, h);
+    let (late_plain, _) = next_cells_no_ack(&mut late, &mut ql, h);
     assert!(!late_plain.header.uses_sync(), "late subscriber's subsequent plain frame must have USES_SYNC == 0");
     sl.apply(&late_plain);
     assert!(sl.all_text().contains("PLAIN_FOR_LATE"));

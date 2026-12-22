@@ -814,10 +814,10 @@ fn no_descriptors(srv: &Server) -> Vec<u8> {
 
 struct SubEntry {
     term: Arc<TermRef>,
-    /// (1.15) Shared accumulating credit-grant counter for `Mode::Cells` subscriptions (`None`
-    /// for `raw`/`none`). Socket adds `add as u32` (saturating) and wakes `term` only when the
+    /// (1.15/1.16) Shared accumulating `FRAME_ACK` counter for `Mode::Cells` subscriptions (`None`
+    /// for `raw`/`none`). Socket adds `count as u32` (saturating) and wakes `term` only when the
     /// previous count was `0`.
-    credit: Option<Arc<AtomicU32>>,
+    frame_acks: Option<Arc<AtomicU32>>,
 }
 
 struct Conn {
@@ -1014,17 +1014,17 @@ async fn handle_frame(srv: &Arc<Server>, c: &mut Conn, f: Frame) -> Flow {
             }
             Flow::Continue
         }
-        ty::CREDIT => {
-            let Some(add) = g3d_wire::parse_credit(&f.payload) else {
+        ty::FRAME_ACK => {
+            let Some(count) = g3d_wire::parse_frame_ack(&f.payload) else {
                 return fatal(
                     &c.out,
                     code::BAD_FRAME,
-                    format!("CREDIT payload must be a non-zero u16 (got {} byte(s))", f.payload.len()),
+                    format!("FRAME_ACK payload must be a non-zero u16 (got {} byte(s))", f.payload.len()),
                 );
             };
             if let Some(entry) = c.subs.get(&f.stream)
-                && let Some(credit) = &entry.credit
-                && owner::add_credit_grant(credit, add)
+                && let Some(frame_acks) = &entry.frame_acks
+                && owner::add_frame_ack(frame_acks, count)
             {
                 entry.term.wake();
             }
@@ -1242,7 +1242,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             if c.subs.contains_key(&t.handle) {
                 reply_err(&c.out, req, code::ALREADY_SUBSCRIBED, format!("already subscribed to {}", t.id));
             } else {
-                let credit = (mode == Mode::Cells).then(|| Arc::new(AtomicU32::new(0)));
+                let frame_acks = (mode == Mode::Cells).then(|| Arc::new(AtomicU32::new(0)));
                 let (tx, rx) = oneshot::channel();
                 let cmd = Cmd {
                     conn: c.id,
@@ -1252,7 +1252,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                         sub: Box::new(s),
                         client: c.client.clone(),
                         conn_suspended: c.conn_suspended,
-                        credit: credit.clone(),
+                        frame_acks: frame_acks.clone(),
                     },
                     done: Some(tx),
                 };
@@ -1278,7 +1278,7 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                     }
                     match rx.await {
                         Ok(true) => {
-                            c.subs.insert(t.handle, SubEntry { term: t, credit });
+                            c.subs.insert(t.handle, SubEntry { term: t, frame_acks });
                         }
                         Ok(false) => {}
                         Err(_) => {

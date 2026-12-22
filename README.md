@@ -31,12 +31,13 @@ make check                      # fmt, clippy (with and without test hooks), car
 Installing copies each binary beside the old one and renames it over, so a running daemon keeps
 its inode and `g3d upgrade` hands every terminal to the new build without ending a shell.
 
-**Upgrading across 1.14/1.15.** From protocol 1.14 the daemon gates `mode: "cells"` delivery on
-`CREDIT` frames (extended in 1.15 to a `W = 3` IO sliding window + leading-edge `pace_hz` token
-bucket), so it refuses a cells subscribe from a client announcing below `[1, 14]` (`unsupported`).
-Across 1.14 → 1.15, daemons upgrade first with zero downtime because the minimum handshake check
-remains `[1, 14]`; from pre-1.14, upgrade cells clients first. Clients that subscribe `raw`
-(`g3d attach`, `watch`) are not affected ([PROTOCOL.md](docs/PROTOCOL.md), `CREDIT`, `set_pace`).
+**Upgrading across 1.14–1.16.** From protocol 1.14 the daemon gates `mode: "cells"` delivery on
+`FRAME_ACK` frames (`0x04`, named `CREDIT` in 1.14–1.15; extended in 1.15 to a `W = 3` IO sliding
+window + leading-edge `pace_hz` token bucket, renamed in 1.16 with bit-identical wire bytes), so it
+refuses a cells subscribe from a client announcing below `[1, 14]` (`unsupported`). Across
+1.14 → 1.15 → 1.16, daemons and clients upgrade with zero downtime because the minimum handshake
+check remains `[1, 14]`; from pre-1.14, upgrade cells clients first. Clients that subscribe `raw`
+(`g3d attach`, `watch`) are not affected ([PROTOCOL.md](docs/PROTOCOL.md), `FRAME_ACK`, `set_pace`).
 
 ## `g3d`: the client
 

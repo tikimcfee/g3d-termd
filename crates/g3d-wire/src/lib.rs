@@ -9,7 +9,7 @@ pub mod sanitize;
 
 pub use cells::*;
 pub use filter::QueryFilter;
-pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, encode_credit, parse_credit, ty};
+pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, encode_frame_ack, parse_frame_ack, ty};
 pub use msg::*;
 pub use sanitize::{
     MAX_CLIENT_BYTES, MAX_LABEL_BYTES, is_disallowed_client_char, needs_client_sanitize, sanitize_client,
@@ -258,11 +258,11 @@ mod tests {
         assert_eq!(ev, Event::Clipboard { selection: "c".into(), text: "hi".into() });
         assert_eq!(encode_json(ty::EVENT, 7, &ev), v[11]);
 
-        // CREDIT (1.14/1.15)
+        // FRAME_ACK (1.14/1.15; renamed from CREDIT in 1.16)
         let f = one_frame(&v[12]);
-        assert_eq!((f.ty, f.stream), (ty::CREDIT, 7));
-        assert_eq!(parse_credit(&f.payload), Some(1));
-        assert_eq!(encode_credit(7, 1), v[12]);
+        assert_eq!((f.ty, f.stream), (ty::FRAME_ACK, 7));
+        assert_eq!(parse_frame_ack(&f.payload), Some(1));
+        assert_eq!(encode_frame_ack(7, 1), v[12]);
 
         // REQUEST set_pace (1.15)
         let f = one_frame(&v[13]);
@@ -619,7 +619,7 @@ mod tests {
         };
 
         // WELCOME example lists PROTO and DAEMON_FEATURES.
-        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 15]"#)).unwrap();
+        let w_val: serde_json::Value = serde_json::from_str(block(r#"{"proto": [1, 16]"#)).unwrap();
         let w: Welcome = serde_json::from_value(w_val.clone()).unwrap();
         assert_eq!(w.proto, PROTO);
         assert_eq!(w.conn, Some(12));
@@ -874,23 +874,23 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("label"));
     }
 
-    /// (1.14) Protocol version is at least `[1, 14]` and `CREDIT` is `0x04`.
+    /// (1.14/1.16) Protocol version is at least `[1, 16]` and `FRAME_ACK` is `0x04`.
     #[test]
-    fn protocol_md_1_14_version_and_credit() {
+    fn protocol_md_1_14_version_and_frame_ack() {
         assert!(PROTO >= [1, 14]);
-        assert_eq!(ty::CREDIT, 0x04);
+        assert_eq!(ty::FRAME_ACK, 0x04);
         assert!(DAEMON_FEATURES.contains(&"cells"));
     }
 
-    /// (1.15) Protocol version is `[1, 15]`, `"pace"` is announced, `"set_pace"` is in
+    /// (1.15/1.16) Protocol version is `[1, 16]`, `"pace"` is announced, `"set_pace"` is in
     /// `KNOWN_OPS`, PROTOCOL.md's `set_pace` examples round-trip field for field, `Subscribe.pace_hz`
-    /// is omitted when `None`, and multi-frame `CREDIT(add)` encodes/decodes cleanly.
+    /// is omitted when `None`, and multi-frame `FRAME_ACK(count)` encodes/decodes cleanly.
     #[test]
-    fn protocol_md_1_15_examples_are_wire_types() {
-        assert_eq!(PROTO, [1, 15]);
+    fn protocol_md_1_16_examples_are_wire_types() {
+        assert_eq!(PROTO, [1, 16]);
         assert!(DAEMON_FEATURES.contains(&"pace"));
         assert!(KNOWN_OPS.contains(&"set_pace"));
-        assert_eq!((MIN_PACE_HZ, DEFAULT_PACE_HZ, MAX_PACE_HZ, CELLS_WINDOW_MAX), (1, 60, 1000, 3));
+        assert_eq!((MIN_PACE_HZ, DEFAULT_PACE_HZ, MAX_PACE_HZ, CELLS_INFLIGHT_WINDOW), (1, 60, 1000, 3));
 
         let spec = include_str!("../../../docs/PROTOCOL.md");
         let block = |head: &str| {
@@ -924,12 +924,12 @@ mod tests {
         assert_eq!(paced_sub.pace_hz, Some(120));
         assert!(serde_json::to_string(&paced_sub).unwrap().contains(r#""pace_hz":120"#));
 
-        // Windowed CREDIT counts 1..=3 round-trip through frame codec.
-        for add in [1u16, 2, 3] {
-            let bytes = encode_credit(7, add);
+        // Windowed FRAME_ACK counts 1..=3 round-trip through frame codec.
+        for count in [1u16, 2, 3] {
+            let bytes = encode_frame_ack(7, count);
             let f = one_frame(&bytes);
-            assert_eq!((f.ty, f.stream), (ty::CREDIT, 7));
-            assert_eq!(parse_credit(&f.payload), Some(add));
+            assert_eq!((f.ty, f.stream), (ty::FRAME_ACK, 7));
+            assert_eq!(parse_frame_ack(&f.payload), Some(count));
         }
     }
 

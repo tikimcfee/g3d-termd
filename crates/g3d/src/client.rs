@@ -581,10 +581,11 @@ impl Client {
         self.sock.write_all(&frame::encode(ty::INPUT, handle, bytes))
     }
 
-    /// (1.14) Sends `CREDIT` for `handle`, adding `add` screen frames of room (`add >= 1`).
-    pub fn credit(&mut self, handle: u32, add: u16) -> io::Result<()> {
-        debug_assert!(add >= 1, "CREDIT add must be >= 1");
-        self.sock.write_all(&frame::encode_credit(handle, add))
+    /// (1.14; renamed from `credit` in 1.16) Sends `FRAME_ACK` for `handle`, acknowledging `count`
+    /// screen frames (`count >= 1`) to free slots in its in-flight sliding window.
+    pub fn frame_ack(&mut self, handle: u32, count: u16) -> io::Result<()> {
+        debug_assert!(count >= 1, "FRAME_ACK count must be >= 1");
+        self.sock.write_all(&frame::encode_frame_ack(handle, count))
     }
 
     /// (1.8) Follows the set of terminals (PROTOCOL.md "`terminals_follow`"): returns the set now;

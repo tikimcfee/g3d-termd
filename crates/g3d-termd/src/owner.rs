@@ -407,7 +407,7 @@ impl TermRef {
         Ok(())
     }
 
-    /// Wakes the owner thread without queueing a command (used by `CREDIT` grants).
+    /// Wakes the owner thread without queueing a command (used by `FRAME_ACK` frames).
     pub fn wake(&self) {
         self.wake.wake();
     }
@@ -429,8 +429,8 @@ pub enum TermOp {
         client: String,
         /// (1.10, feature `suspend`) Connection-wide suspend flag inherited from `Conn`.
         conn_suspended: bool,
-        /// (1.15) Shared accumulating credit-grant counter (`Some` for `Mode::Cells`, `None` otherwise).
-        credit: Option<Arc<AtomicU32>>,
+        /// (1.15/1.16) Shared accumulating `FRAME_ACK` counter (`Some` for `Mode::Cells`, `None` otherwise).
+        frame_acks: Option<Arc<AtomicU32>>,
     },
     Unsubscribe,
     Take(Box<Take>),
@@ -954,7 +954,7 @@ enum LagState {
     /// `self.seq - from` for live raw subscribers, 0 for `Mode::None` / scrolled-back views).
     Raw(u64),
     /// `Mode::Cells`: exact wire bytes of dropped `CELLS` (`Kind::Data`) frames (`0` when only
-    /// events overflowed the queue; uncredited held program output is never counted as dropped).
+    /// events overflowed the queue; window-held program output is never counted as dropped).
     Cells(u64),
 }
 
@@ -995,16 +995,16 @@ struct Sub {
     cells_frame_id: u64,
     /// (1.14) Per-subscriber screen baseline for independent delta encoding against `Owner::cells`.
     cells_baseline: crate::cells::CellsBaseline,
-    /// (1.15) IO-level sliding window (`0..=CELLS_WINDOW_MAX`, W = 3) for a live `Mode::Cells`
-    /// subscriber: starts at `CELLS_WINDOW_MAX` at subscribe, unsuspend, and ahead of a lag-resync
-    /// `FULL`; decremented via `saturating_sub(1)` on every live non-`VIEW` `CELLS` frame sent
-    /// (including forced `FULL`s); incremented by `add` capped at `CELLS_WINDOW_MAX` on
-    /// `CREDIT(add)`; `VIEW` replies leave it unchanged.
-    cells_window: u16,
-    /// (1.15) Socket-accumulated `CREDIT` grant counter (`Some` for `Mode::Cells`), drained by
-    /// the owner thread via `swap(0, AcqRel)` in `drain_credit_grants`, `apply_suspend`, and
+    /// (1.15/1.16) IO-level in-flight sliding window (`0..=CELLS_INFLIGHT_WINDOW`, W = 3) for a
+    /// live `Mode::Cells` subscriber: starts at `CELLS_INFLIGHT_WINDOW` at subscribe, unsuspend,
+    /// and ahead of a lag-resync `FULL`; decremented via `saturating_sub(1)` on every live
+    /// non-`VIEW` `CELLS` frame sent (including forced `FULL`s); incremented by `count` capped at
+    /// `CELLS_INFLIGHT_WINDOW` on `FRAME_ACK(count)`; `VIEW` replies leave it unchanged.
+    cells_inflight_window: u16,
+    /// (1.15/1.16) Socket-accumulated `FRAME_ACK` counter (`Some` for `Mode::Cells`), drained by
+    /// the owner thread via `swap(0, AcqRel)` in `drain_frame_acks`, `apply_suspend`, and
     /// `resync_drained`.
-    cells_credit_grant: Option<Arc<AtomicU32>>,
+    cells_frame_acks: Option<Arc<AtomicU32>>,
     /// (1.15) Per-subscriber leading-edge continuous token bucket (`CELLS_BURST = 3.0`, refills
     /// at `pace_hz` capped at `3.0`, deducts `1.0` floored at `0.0` on live non-`VIEW` `CELLS`).
     cells_pace: PaceBucket,
@@ -1276,13 +1276,13 @@ pub(crate) fn validate_pace_hz(hz: u16) -> Result<u16, &'static str> {
     }
 }
 
-/// (1.15) Saturating atomic add for `SubEntry.credit`; returns `true` iff the previous count was
-/// `0` (so the socket wakes the terminal's owner thread on the `0 -> >0` edge only).
-pub(crate) fn add_credit_grant(counter: &AtomicU32, add: u16) -> bool {
-    let add = u32::from(add);
+/// (1.15/1.16) Saturating atomic add for `SubEntry.frame_acks`; returns `true` iff the previous
+/// count was `0` (so the socket wakes the terminal's owner thread on the `0 -> >0` edge only).
+pub(crate) fn add_frame_ack(counter: &AtomicU32, count: u16) -> bool {
+    let count = u32::from(count);
     let mut cur = counter.load(Acquire);
     loop {
-        let next = cur.saturating_add(add);
+        let next = cur.saturating_add(count);
         match counter.compare_exchange_weak(cur, next, AcqRel, Acquire) {
             Ok(prev) => return prev == 0,
             Err(actual) => cur = actual,
@@ -1290,10 +1290,11 @@ pub(crate) fn add_credit_grant(counter: &AtomicU32, add: u16) -> bool {
     }
 }
 
-/// (1.15) Applies a drained `AtomicU32` grant count to `cells_window`, capped at `CELLS_WINDOW_MAX`.
-fn apply_credit_window(window: u16, drained: u32) -> u16 {
-    let add = u16::try_from(drained).unwrap_or(u16::MAX);
-    window.saturating_add(add).min(CELLS_WINDOW_MAX)
+/// (1.15/1.16) Applies a drained `AtomicU32` `FRAME_ACK` count to `cells_inflight_window`, capped
+/// at `CELLS_INFLIGHT_WINDOW`.
+fn apply_inflight_window(window: u16, acked: u32) -> u16 {
+    let count = u16::try_from(acked).unwrap_or(u16::MAX);
+    window.saturating_add(count).min(CELLS_INFLIGHT_WINDOW)
 }
 
 /// (1.15) Leading-edge continuous token bucket per `Mode::Cells` subscription: starts full at
@@ -1822,23 +1823,23 @@ impl Owner {
         Instant::now()
     }
 
-    /// Absorbs pending socket-accumulated `CREDIT` grant counts into per-subscriber `cells_window`
-    /// (capped at `CELLS_WINDOW_MAX`). Returns `true` if at least one unsuspended cells subscriber
-    /// received a grant.
-    fn drain_credit_grants(&mut self) -> bool {
-        let mut granted = false;
+    /// Absorbs pending socket-accumulated `FRAME_ACK` counts into per-subscriber
+    /// `cells_inflight_window` (capped at `CELLS_INFLIGHT_WINDOW`). Returns `true` if at least one
+    /// unsuspended cells subscriber received an ack.
+    fn drain_frame_acks(&mut self) -> bool {
+        let mut acked = false;
         for s in &mut self.subs {
-            if let Some(counter) = &s.cells_credit_grant
+            if let Some(counter) = &s.cells_frame_acks
                 && counter.load(Acquire) != 0
             {
-                let add = counter.swap(0, AcqRel);
-                if add > 0 && !s.is_suspended() {
-                    s.cells_window = apply_credit_window(s.cells_window, add);
-                    granted = true;
+                let count = counter.swap(0, AcqRel);
+                if count > 0 && !s.is_suspended() {
+                    s.cells_inflight_window = apply_inflight_window(s.cells_inflight_window, count);
+                    acked = true;
                 }
             }
         }
-        granted
+        acked
     }
 
     fn cells_sub_has_pending(&self, s: &Sub) -> bool {
@@ -1851,8 +1852,8 @@ impl Owner {
     }
 
     /// True when at least one unsuspended live non-lagging `Mode::Cells` subscriber has pending
-    /// screen changes, open sliding-window room (`cells_window > 0`), and a full pace token
-    /// (`pace_tokens >= 1.0`).
+    /// screen changes, open sliding-window room (`cells_inflight_window > 0`), and a full pace
+    /// token (`pace_tokens >= 1.0`).
     fn has_ready_paced_cells(&self, now: Instant) -> bool {
         if self.cut {
             return false;
@@ -1862,15 +1863,15 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_window > 0
+                && s.cells_inflight_window > 0
                 && s.cells_pace.is_ready(now)
                 && self.cells_sub_has_pending(s)
         })
     }
 
     /// Earliest token-bucket deadline across unsuspended live non-lagging `Mode::Cells`
-    /// subscribers with `has_pending && cells_window > 0 && pace_tokens < 1.0`, while `DECSET 2026`
-    /// is not holding. Returns `None` when idle or window-stalled -> 0 idle wakeups.
+    /// subscribers with `has_pending && cells_inflight_window > 0 && pace_tokens < 1.0`, while
+    /// `DECSET 2026` is not holding. Returns `None` when idle or window-stalled -> 0 idle wakeups.
     fn cells_pace_due(&mut self, now: Instant) -> Option<Duration> {
         if self.cut {
             return None;
@@ -1881,7 +1882,7 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_window > 0
+                && s.cells_inflight_window > 0
                 && self.cells_sub_has_pending(s)
                 && let Some(d) = s.cells_pace.due_in(now)
             {
@@ -1940,7 +1941,7 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_window > 0
+                && s.cells_inflight_window > 0
                 && self.cells_sub_has_pending(s)
         });
         waiting.then(|| max.saturating_sub(since.elapsed()))
@@ -1949,13 +1950,13 @@ impl Owner {
     fn run(&mut self) {
         let mut buf = vec![0u8; READ_CHUNK];
         while !self.done {
-            // Drain grants before EVERY command so a forced FULL (Resize, Take/Release resize,
-            // owner Subscribe with size, Unsuspend) consumes a prior grant instead of leaving it
+            // Drain acks before EVERY command so a forced FULL (Resize, Take/Release resize,
+            // owner Subscribe with size, Unsuspend) consumes a prior ack instead of leaving it
             // pending for an unpaced follow-up frame (N1); pre-flush only ahead of non-excluded
-            // commands, and flush any remaining pending grants/due frames once the batch finishes (R1).
-            let mut credit_pending = self.drain_credit_grants();
+            // commands, and flush any remaining pending acks/due frames once the batch finishes (R1).
+            let mut ack_pending = self.drain_frame_acks();
             while let Ok(cmd) = self.rx.try_recv() {
-                credit_pending |= self.drain_credit_grants();
+                ack_pending |= self.drain_frame_acks();
                 let excluded = matches!(
                     cmd.op,
                     TermOp::Resize { .. }
@@ -1968,17 +1969,17 @@ impl Owner {
                         | TermOp::Release { .. }
                         | TermOp::Subscribe { .. }
                 );
-                if !excluded && !self.cut && (credit_pending || self.has_ready_paced_cells(self.pace_now())) {
+                if !excluded && !self.cut && (ack_pending || self.has_ready_paced_cells(self.pace_now())) {
                     self.flush_cells(false);
-                    credit_pending = false;
+                    ack_pending = false;
                 }
                 self.handle(cmd);
                 if self.done {
                     return;
                 }
             }
-            credit_pending |= self.drain_credit_grants();
-            if !self.cut && (credit_pending || self.has_ready_paced_cells(self.pace_now())) {
+            ack_pending |= self.drain_frame_acks();
+            if !self.cut && (ack_pending || self.has_ready_paced_cells(self.pace_now())) {
                 self.flush_cells(false);
             }
             self.resync_drained();
@@ -1986,7 +1987,7 @@ impl Owner {
                 && (!self.cut || self.leaving_kill)
             {
                 // The program exited. Take what it left in the PTY, flush any pending final
-                // screen regardless of credit/pace/DEC-2026, then close.
+                // screen regardless of window/pace/DEC-2026, then close.
                 while !self.eof && !self.cut && self.read_once(&mut buf) == Some(true) {}
                 self.flush_cells(true);
                 self.finish(Some(e));
@@ -2004,11 +2005,11 @@ impl Owner {
                 self.finish(None);
                 return;
             }
-            // Drain any freshly arrived CREDIT grants and flush any ready paced cells before
+            // Drain any freshly arrived FRAME_ACKs and flush any ready paced cells before
             // sleeping in poll(). Share one `pace_now` snapshot across `has_ready_paced_cells`
             // and `cells_pace_due` so a token crossing `1.0` between the two checks can never
             // drop `cells_pace_due` to `None` and fall back to the 500 ms idle poll timeout.
-            if !self.cut && self.drain_credit_grants() {
+            if !self.cut && self.drain_frame_acks() {
                 self.flush_cells(false);
             }
             let pace_now = self.pace_now();
@@ -2063,11 +2064,11 @@ impl Owner {
             }
             if pty_flags.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) && reading {
                 // A few reads per wakeup, then back to commands so resizes and input
-                // aren't starved by a flood. Between reads, poll per-subscription atomic CREDIT
-                // grant counters so a fresh grant flushes immediately instead of waiting behind the
+                // aren't starved by a flood. Between reads, poll per-subscription atomic FRAME_ACK
+                // counters so a fresh ack flushes immediately instead of waiting behind the
                 // rest of the 8-read burst.
                 for step in 0..8 {
-                    if step > 0 && !self.cut && self.drain_credit_grants() {
+                    if step > 0 && !self.cut && self.drain_frame_acks() {
                         self.flush_cells(false);
                     }
                     #[cfg(feature = "test-hooks")]
@@ -2093,7 +2094,7 @@ impl Owner {
                         _ => break,
                     }
                 }
-                self.drain_credit_grants();
+                self.drain_frame_acks();
                 if !self.cut {
                     self.flush_cells(false);
                 }
@@ -2661,10 +2662,10 @@ impl Owner {
             if self.subs[i].mode == Mode::Cells {
                 let now = self.pace_now();
                 let s = &mut self.subs[i];
-                if let Some(counter) = &s.cells_credit_grant {
+                if let Some(counter) = &s.cells_frame_acks {
                     counter.swap(0, AcqRel);
                 }
-                s.cells_window = CELLS_WINDOW_MAX;
+                s.cells_inflight_window = CELLS_INFLIGHT_WINDOW;
                 s.cells_pace.reset(now);
                 s.cells_drop_hold = false;
             }
@@ -2695,7 +2696,7 @@ impl Owner {
 
     /// The `OUTPUT` (raw) or dropped `CELLS` wire bytes (cells) a lagging subscriber did not get:
     /// none for `mode: "none"`, scrolled-back views, or a paced `mode: "cells"` subscriber that
-    /// lagged only on events while holding uncredited screen updates.
+    /// lagged only on events while holding window-gated screen updates.
     fn lag_dropped(&self, i: usize, lag: LagState) -> u64 {
         let s = &self.subs[i];
         if s.view.is_some() {
@@ -2867,9 +2868,10 @@ impl Owner {
     }
 
     /// Single sender for live `CELLS` frames: queues the frame, updates `cells_frame_id`,
-    /// `cells_baseline`, and `cells_sync_epoch`, decrements `cells_window` via `saturating_sub(1)`,
-    /// and deducts `1.0` token floored at `0.0` (protocol 1.15: every live non-`VIEW` `CELLS` frame
-    /// sent — paced or forced `FULL` — consumes one window slot and one pace token).
+    /// `cells_baseline`, and `cells_sync_epoch`, decrements `cells_inflight_window` via
+    /// `saturating_sub(1)`, and deducts `1.0` token floored at `0.0` (protocol 1.15/1.16: every
+    /// live non-`VIEW` `CELLS` frame sent — paced or forced `FULL` — consumes one window slot and
+    /// one pace token).
     fn send_live_cells_frame(
         &mut self,
         i: usize,
@@ -2886,7 +2888,7 @@ impl Owner {
             s.cells_frame_id = next_id;
             s.cells_baseline.clone_from(baseline);
             s.cells_sync_epoch = sync_epoch;
-            s.cells_window = s.cells_window.saturating_sub(1);
+            s.cells_inflight_window = s.cells_inflight_window.saturating_sub(1);
             s.cells_pace.consume_one(now);
             s.cells_drop_hold = false;
             true
@@ -2896,8 +2898,8 @@ impl Owner {
     }
 
     /// Flushes pending screen changes to every eligible live `Mode::Cells` subscriber, gated by
-    /// the IO sliding window (`cells_window > 0`), per-subscriber leading-edge token bucket
-    /// (`pace_tokens >= 1.0`), and `DECSET 2026` (`SYNC_OUTPUT`, up to `CELLS_SYNC_HOLD_MAX`).
+    /// the IO sliding window (`cells_inflight_window > 0`), per-subscriber leading-edge token
+    /// bucket (`pace_tokens >= 1.0`), and `DECSET 2026` (`SYNC_OUTPUT`, up to `CELLS_SYNC_HOLD_MAX`).
     /// When `force` is true (final screen before terminal exit/close), window, pace, and DEC 2026
     /// holds are all bypassed.
     fn flush_cells(&mut self, force: bool) {
@@ -2910,7 +2912,9 @@ impl Owner {
         for (i, s) in self.subs.iter().enumerate() {
             if s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none() {
                 any_live = true;
-                if (force || (s.cells_window > 0 && s.cells_pace.is_ready(now))) && self.cells_sub_has_pending(s) {
+                if (force || (s.cells_inflight_window > 0 && s.cells_pace.is_ready(now)))
+                    && self.cells_sub_has_pending(s)
+                {
                     eligible.push(i);
                 }
             }
@@ -3029,7 +3033,7 @@ impl Owner {
 
     /// Encodes forced `CELLS (FULL)` bodies (at most two: `USES_SYNC = 0` and `USES_SYNC = 1`)
     /// and sends them to every ready `Mode::Cells` subscriber in `indices` (bypasses window and
-    /// token wait, and decrements `cells_window` and `pace_tokens` on send). Syncs `CellsTracker`
+    /// token wait, and decrements `cells_inflight_window` and `pace_tokens` on send). Syncs `CellsTracker`
     /// once without disturbing other live subscribers' baselines.
     fn push_live_cells_full_indices(&mut self, indices: &[usize]) {
         let mut ready: Vec<usize> = Vec::with_capacity(indices.len());
@@ -3138,7 +3142,7 @@ impl Owner {
         }
         self.cells_error_logged = false;
         let head = g3d_wire::cells_head(self.tref.handle, self.seq, 1, encoded.body.len());
-        // A VIEW reply answers a scrollback request and leaves `cells_window` and `cells_pace` untouched.
+        // A VIEW reply answers a scrollback request and leaves `cells_inflight_window` and `cells_pace` untouched.
         self.send(i, false, head, Some(encoded.body), Some(self.seq));
     }
 
@@ -3299,9 +3303,9 @@ impl Owner {
             s.lag = None;
             s.cells_frame_id = 0;
             s.cells_baseline.reset();
-            s.cells_window = 0;
+            s.cells_inflight_window = 0;
             s.cells_drop_hold = false;
-            if let Some(counter) = &s.cells_credit_grant {
+            if let Some(counter) = &s.cells_frame_acks {
                 counter.swap(0, AcqRel);
             }
             s.shared.lagging.store(false, SeqCst);
@@ -3311,8 +3315,8 @@ impl Owner {
             self.state_ver += 1;
         } else {
             // Effective `true -> false`: restore owner's requested flow, drain any stale
-            // pre-suspend `CREDIT` grants and reset cells sliding window (`CELLS_WINDOW_MAX`) and
-            // token bucket (`CELLS_BURST`), bump `state_ver`, send one authoritative `EVENT state`
+            // pre-suspend `FRAME_ACK` counts and reset cells sliding window (`CELLS_INFLIGHT_WINDOW`)
+            // and token bucket (`CELLS_BURST`), bump `state_ver`, send one authoritative `EVENT state`
             // (`keep: true`) at current `ver`, then a fresh `REPAINT` / `CELLS (FULL)` (carrying
             // any pending `history_rows` requested while suspended, strictly ahead of any
             // subsequent `OUTPUT`).
@@ -3321,10 +3325,10 @@ impl Owner {
                 let s = &mut self.subs[i];
                 s.flow = effective_flow(s.mode, s.role, s.want_flow, false);
                 if s.mode == Mode::Cells {
-                    if let Some(counter) = &s.cells_credit_grant {
+                    if let Some(counter) = &s.cells_frame_acks {
                         counter.swap(0, AcqRel);
                     }
-                    s.cells_window = CELLS_WINDOW_MAX;
+                    s.cells_inflight_window = CELLS_INFLIGHT_WINDOW;
                     s.cells_pace.reset(now);
                     s.cells_drop_hold = false;
                 }
@@ -3597,7 +3601,7 @@ impl Owner {
     ) -> bool {
         let handle = self.tref.handle;
         match op {
-            TermOp::Subscribe { sub: s, client, conn_suspended, credit } => {
+            TermOp::Subscribe { sub: s, client, conn_suspended, frame_acks } => {
                 if self.sub_index(conn).is_some() {
                     self.reply_err_published(
                         out,
@@ -3612,7 +3616,7 @@ impl Owner {
                         out,
                         req,
                         code::BAD_REQUEST,
-                        "mode \"cells\" uses credit pacing and does not accept flow \"block\"",
+                        "mode \"cells\" uses sliding-window ack pacing and does not accept flow \"block\"",
                     );
                     return false;
                 }
@@ -3762,8 +3766,12 @@ impl Owner {
                     },
                     cells_frame_id: 0,
                     cells_baseline: crate::cells::CellsBaseline::default(),
-                    cells_window: if s.mode == Mode::Cells && !is_suspended { CELLS_WINDOW_MAX } else { 0 },
-                    cells_credit_grant: credit,
+                    cells_inflight_window: if s.mode == Mode::Cells && !is_suspended {
+                        CELLS_INFLIGHT_WINDOW
+                    } else {
+                        0
+                    },
+                    cells_frame_acks: frame_acks,
                     cells_pace: PaceBucket::new(pace_hz, self.pace_now()),
                     cells_drop_hold: false,
                     cells_sync_epoch: 0,
@@ -4473,7 +4481,7 @@ impl Owner {
             }
             TermOp::Resume => {
                 self.cut = false;
-                self.drain_credit_grants();
+                self.drain_frame_acks();
                 self.flush_cells(false);
                 true
             }
@@ -5805,22 +5813,22 @@ mod tests {
     }
 
     #[test]
-    fn sliding_window_credit_accumulation_wakeup_edge_and_cap() {
-        use super::{CELLS_WINDOW_MAX, add_credit_grant, apply_credit_window};
+    fn sliding_window_frame_ack_accumulation_wakeup_edge_and_cap() {
+        use super::{CELLS_INFLIGHT_WINDOW, add_frame_ack, apply_inflight_window};
         use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
 
         let counter = AtomicU32::new(0);
         // 0 -> 1 triggers wake; 1 -> 3 does not.
-        assert!(add_credit_grant(&counter, 1));
-        assert!(!add_credit_grant(&counter, 2));
+        assert!(add_frame_ack(&counter, 1));
+        assert!(!add_frame_ack(&counter, 2));
         assert_eq!(counter.swap(0, AcqRel), 3);
 
-        // After drain, next add triggers wake again.
-        assert!(add_credit_grant(&counter, 2));
+        // After drain, next ack triggers wake again.
+        assert!(add_frame_ack(&counter, 2));
         assert_eq!(counter.swap(0, AcqRel), 2);
 
-        // Window math: starts at 3, saturates down to 0, adds up capped at CELLS_WINDOW_MAX (3).
-        let mut w = CELLS_WINDOW_MAX;
+        // Window math: starts at 3, saturates down to 0, adds up capped at CELLS_INFLIGHT_WINDOW (3).
+        let mut w = CELLS_INFLIGHT_WINDOW;
         assert_eq!(w, 3);
         w = w.saturating_sub(1);
         w = w.saturating_sub(1);
@@ -5828,16 +5836,16 @@ mod tests {
         assert_eq!(w, 0);
         w = w.saturating_sub(1);
         assert_eq!(w, 0);
-        w = apply_credit_window(w, 2);
+        w = apply_inflight_window(w, 2);
         assert_eq!(w, 2);
-        w = apply_credit_window(w, 5);
-        assert_eq!(w, CELLS_WINDOW_MAX);
+        w = apply_inflight_window(w, 5);
+        assert_eq!(w, CELLS_INFLIGHT_WINDOW);
 
-        // Saturating u32 protection: near-MAX counter never wraps to 0 on huge CREDIT flood.
+        // Saturating u32 protection: near-MAX counter never wraps to 0 on huge FRAME_ACK flood.
         let flood = AtomicU32::new(u32::MAX - 10);
-        assert!(!add_credit_grant(&flood, u16::MAX));
+        assert!(!add_frame_ack(&flood, u16::MAX));
         assert_eq!(flood.swap(0, AcqRel), u32::MAX);
-        assert_eq!(apply_credit_window(0, u32::MAX), CELLS_WINDOW_MAX);
+        assert_eq!(apply_inflight_window(0, u32::MAX), CELLS_INFLIGHT_WINDOW);
     }
 
     #[test]
@@ -5884,8 +5892,8 @@ mod tests {
             pending_history_rows: 0,
             cells_frame_id: 0,
             cells_baseline: crate::cells::CellsBaseline::default(),
-            cells_window: window,
-            cells_credit_grant: Some(Arc::new(AtomicU32::new(0))),
+            cells_inflight_window: window,
+            cells_frame_acks: Some(Arc::new(AtomicU32::new(0))),
             cells_pace: PaceBucket::new(DEFAULT_PACE_HZ, now),
             cells_drop_hold: drop_hold,
             cells_sync_epoch: 0,
@@ -5907,7 +5915,7 @@ mod tests {
                 // Sub A: previously dropped an oversized frame and is currently window-gated.
                 make_cells_sub(1, 0, true),
                 // Sub B: open window and ready to flush immediately.
-                make_cells_sub(2, CELLS_WINDOW_MAX, false),
+                make_cells_sub(2, CELLS_INFLIGHT_WINDOW, false),
             ],
             input: Vec::new(),
             modes: Modes::default(),
@@ -5970,10 +5978,10 @@ mod tests {
             "Sub A must remain pending after Sub B clears global cells_dirty"
         );
 
-        // Once Sub A receives CREDIT (window opens), flushing delivers its frame.
-        owner.subs[0].cells_window = 1;
+        // Once Sub A receives FRAME_ACK (window opens), flushing delivers its frame.
+        owner.subs[0].cells_inflight_window = 1;
         owner.flush_cells(false);
-        assert_eq!(owner.subs[0].cells_frame_id, 1, "Sub A must recover once CREDIT opens its window");
+        assert_eq!(owner.subs[0].cells_frame_id, 1, "Sub A must recover once FRAME_ACK opens its window");
         assert!(!owner.cells_sub_has_pending(&owner.subs[0]));
     }
 }

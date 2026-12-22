@@ -183,47 +183,48 @@ temporary directory.
   kept across a brain crash, an upgrade and a holder upgrade, a clear kept too; under a hold-2.3
   holder, the brain's only, said in the log, gone after a crash; `busy` during an upgrade's cut in
   `tests/daemon.rs`);
-  packed cell streaming and credit/pace pacing (protocol 1.11/1.12/1.14/1.15, `src/cells.rs` and
+  packed cell streaming and ack/pace pacing (protocol 1.11/1.12/1.14/1.15/1.16, `src/cells.rs` and
   `src/owner.rs` unit tests for `PaceBucket`, `validate_pace_hz`, and `AtomicU32` sliding-window
-  accumulation, `g3d-wire` `PROTOCOL.md` `CELLS`/`CREDIT`/`set_pace` hex vectors & JSON examples,
+  accumulation, `g3d-wire` `PROTOCOL.md` `CELLS`/`FRAME_ACK`/`set_pace` hex vectors & JSON examples,
   and `tests/cells.rs`: subscribe/state/CELLS
   ordering, `HAS_SCROLL` in-place edit preservation, rich styles/wide CJK/ZWJ clusters/OSC 8
   hyperlinks/OSC 4/10/12 colors/DECSCNM/extended `Modes`, `repaint`/`view`/input-snap/`resize`/
-  `suspend`, lossy lag recovery (both event-only lag at `cells_window == 0` reporting `dropped == 0` /
-  `"0 B skipped"` and queued `CELLS (FULL)` drop via owner resizes with zero new PTY bytes
-  reporting `dropped > 0`, plus resync `FULL` resetting `W = 3` and consuming 1 slot), oversized
-  `CELLS` drop + shrink recovery, write-only OSC 52 clipboard; and 1.15 IO sliding-window `CREDIT`
-  (`0x04`, `W = 3`) + leading-edge `pace_hz` token bucket + `Op::SetPace` — idle keystroke and
-  rapid 3-update burst sending at 0 ms without waiting for `CREDIT`, 4th un-acked update pausing at
-  `cells_window == 0`, `CREDIT(2)` replenishing 2 slots, `CREDIT(10)` and a 10,000-frame `CREDIT`
-  burst saturating at `W = 3`, quiet `CREDIT` preserving open slots, forced `FULL`s (`repaint`,
-  `resize`, `unsuspend`, `view` back to live, lag resync) bypassing waits and consuming 1 slot,
-  repeated `FULL | VIEW` replies and no-op `view` preserving `cells_window`, `EVENT` frames never
-  held at `cells_window == 0`, sustained output with ample `CREDIT` coalescing at `pace_hz` (both
-  deterministic virtual clock and real `Owner::run` `poll()` folding of `cells_pace_due`), dynamic
-  `Op::SetPace` (per-handle and `all: true`, refilling at old rate before applying new rate),
-  `Op::Suspend` stopping frames (`0 Hz`), discarding stale pre-suspend/while-suspended `CREDIT`,
-  and unsuspend restoring fresh `CELLS (FULL)` + full window and burst, invalid `pace_hz` (`0`
-  directing to `suspend`, `1001`) and invalid `SetPace` targeting rejected `bad_request`, fast and
-  slow viewers sharing one per-row generation `CellsTracker` without clearing each other's dirty
-  rows across edits/scrolls/alt-screen round trips/cancelling metadata (including three subscribers
-  at distinct and shared baselines served in one `Owner::flush_cells` pass on `DECSET 2026` release
-  and on forced exit), final screen flush before `exit`/`closed` at `cells_window == 0` +
-  `pace_tokens == 0.0` and under open `DECSET 2026` (asserting `SYNC_ACTIVE == 0` and
-  `USES_SYNC == 1`), daemon-side `DECSET 2026` hold until `?2026l` (with timeout disabled under
-  `test-hooks` to eliminate wall-clock races) plus safety timeout bound clearing `SYNC_ACTIVE` to
-  `0` and staying sticky until `?2026l`, per-episode `USES_SYNC` (`0x80`) set only on a
-  subscriber's live frame after a `DECSET 2026` open (including single-chunk `?2026h...?2026l`,
-  scanner unit tests covering split chunks/multi-param/24-param cap/non-private/OSC/DCS, `0` on
-  subsequent plain deltas/repaints/`VIEW`s so client clear backoff is never re-latched, `1` again
-  on the next `?2026h` episode, and per-subscriber independence for fast vs slow viewers), explicit
-  `flow: "block"` refused `bad_request` and stalled `Role::Own` cells subscriber overflowing >400 KiB
-  of state events past `--block-high` dropping lossily without pausing PTY reads, pre-1.14
-  `mode: "cells"` refused `unsupported` while `[1, 14]` cells and `raw`/`none` remain allowed,
-  malformed `CREDIT` payload `ERROR bad_frame` and valid `CREDIT` on non-cells/unknown handles
-  ignored, FIFO-barrier proofs that `Owner::run` flushes a mid-burst `CREDIT` between PTY reads,
-  never swallows a grant absorbed ahead of an excluded command (`Subscribe`, R1), and consumes a
-  prior grant on a resizing excluded command (`Subscribe` with size, N1), and flood convergence);
+  `suspend`, lossy lag recovery (both event-only lag at `cells_inflight_window == 0` reporting
+  `dropped == 0` / `"0 B skipped"` and queued `CELLS (FULL)` drop via owner resizes with zero new
+  PTY bytes reporting `dropped > 0`, plus resync `FULL` resetting `W = 3` and consuming 1 slot),
+  oversized `CELLS` drop + shrink recovery, write-only OSC 52 clipboard; and 1.15/1.16 IO
+  sliding-window `FRAME_ACK` (`0x04`, `W = 3`) + leading-edge `pace_hz` token bucket + `Op::SetPace`
+  — idle keystroke and rapid 3-update burst sending at 0 ms without waiting for `FRAME_ACK`, 4th
+  un-acked update pausing at `cells_inflight_window == 0`, `FRAME_ACK(2)` replenishing 2 slots,
+  `FRAME_ACK(10)` and a 10,000-frame `FRAME_ACK` burst saturating at `W = 3`, quiet `FRAME_ACK`
+  preserving open slots, forced `FULL`s (`repaint`, `resize`, `unsuspend`, `view` back to live, lag
+  resync) bypassing waits and consuming 1 slot, repeated `FULL | VIEW` replies and no-op `view`
+  preserving `cells_inflight_window`, `EVENT` frames never held at `cells_inflight_window == 0`,
+  sustained output with ample `FRAME_ACK` coalescing at `pace_hz` (both deterministic virtual clock
+  and real `Owner::run` `poll()` folding of `cells_pace_due`), dynamic `Op::SetPace` (per-handle
+  and `all: true`, refilling at old rate before applying new rate), `Op::Suspend` stopping frames
+  (`0 Hz`), discarding stale pre-suspend/while-suspended `FRAME_ACK`, and unsuspend restoring fresh
+  `CELLS (FULL)` + full window and burst, invalid `pace_hz` (`0` directing to `suspend`, `1001`)
+  and invalid `SetPace` targeting rejected `bad_request`, fast and slow viewers sharing one per-row
+  generation `CellsTracker` without clearing each other's dirty rows across edits/scrolls/alt-screen
+  round trips/cancelling metadata (including three subscribers at distinct and shared baselines
+  served in one `Owner::flush_cells` pass on `DECSET 2026` release and on forced exit), final screen
+  flush before `exit`/`closed` at `cells_inflight_window == 0` + `pace_tokens == 0.0` and under open
+  `DECSET 2026` (asserting `SYNC_ACTIVE == 0` and `USES_SYNC == 1`), daemon-side `DECSET 2026` hold
+  until `?2026l` (with timeout disabled under `test-hooks` to eliminate wall-clock races) plus
+  safety timeout bound clearing `SYNC_ACTIVE` to `0` and staying sticky until `?2026l`, per-episode
+  `USES_SYNC` (`0x80`) set only on a subscriber's live frame after a `DECSET 2026` open (including
+  single-chunk `?2026h...?2026l`, scanner unit tests covering split chunks/multi-param/24-param
+  cap/non-private/OSC/DCS, `0` on subsequent plain deltas/repaints/`VIEW`s so client clear backoff
+  is never re-latched, `1` again on the next `?2026h` episode, and per-subscriber independence for
+  fast vs slow viewers), explicit `flow: "block"` refused `bad_request` and stalled `Role::Own`
+  cells subscriber overflowing >400 KiB of state events past `--block-high` dropping lossily without
+  pausing PTY reads, pre-1.14 `mode: "cells"` refused `unsupported` while `[1, 14]` cells and
+  `raw`/`none` remain allowed, malformed `FRAME_ACK` payload `ERROR bad_frame` and valid `FRAME_ACK`
+  on non-cells/unknown handles ignored, FIFO-barrier proofs that `Owner::run` flushes a mid-burst
+  `FRAME_ACK` between PTY reads, never swallows an ack absorbed ahead of an excluded command
+  (`Subscribe`, R1), and consumes a prior ack on a resizing excluded command (`Subscribe` with size,
+  N1), and flood convergence);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

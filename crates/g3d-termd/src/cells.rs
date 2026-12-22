@@ -3,7 +3,7 @@
 //! Reads visible cells from `libghostty-vt`'s `RenderState` (for live screens) and
 //! `GridRef` (for scrollback `Op::View`), maintaining a single per-terminal change record
 //! (monotonic screen `epoch`, `rev`, and per-row `row_gen` updated once per `RenderState::update`
-//! and `Snapshot::clean`) so multiple `Mode::Cells` subscribers at different credit/frame rates
+//! and `Snapshot::clean`) so multiple `Mode::Cells` subscribers at different ack/frame rates
 //! each compute exact deltas against their own small [`CellsBaseline`] without clearing each
 //! other's dirty rows.
 
@@ -1725,7 +1725,7 @@ mod tests {
         apply_frame_text(&decode_body(4, 4, &fa3.body), &mut scr_a);
         assert_eq!(scr_a, vec!["R2_MOD", "R3", "R4", "R5_TAIL", "R6", "R7"]);
 
-        // Now B finally gets credit with NO new PTY output! B's single delta must carry:
+        // Now B finally gets window room via FRAME_ACK with NO new PTY output! B's single delta must carry:
         // - scroll -2,
         // - row 0 ("R2_MOD", modified at step 1 then scrolled twice!),
         // - row 3 ("R5_TAIL", modified at step 2 before scrolling!),
@@ -1768,7 +1768,7 @@ mod tests {
         let fa2 = sync_delta(&mut tracker, &term, 3, &mut base_a).expect("A reverse off");
         assert!(!decode_body(3, 3, &fa2.body).header.is_reverse_video());
 
-        // B has net zero difference vs its baseline -> must return None (spend no credit).
+        // B has net zero difference vs its baseline -> must return None (consume no window slot).
         assert!(sync_delta(&mut tracker, &term, 3, &mut base_b).is_none());
     }
 

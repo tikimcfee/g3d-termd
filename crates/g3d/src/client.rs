@@ -257,6 +257,38 @@ fn verify_peer_uid(sock: &UnixStream, want_uid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Waits in `poll` until `sock` has something to read or its peer has ended, for at most its read
+/// timeout. macOS now and then doesn't wake a reader blocked in `recv` when the peer shuts its end
+/// down and keeps the socket open (a stream proxy half-closing), which left the client waiting for
+/// good; a reader in `poll` is woken every time.
+#[cfg(target_os = "macos")]
+fn wait_readable(sock: &UnixStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let deadline = sock.read_timeout()?.map(|t| Instant::now() + t);
+    let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        let ms = match deadline {
+            None => -1,
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+            }
+        };
+        // SAFETY: one valid pollfd, owned here, on an open socket.
+        match unsafe { libc::poll(&mut pfd, 1, ms) } {
+            0 if deadline.is_some_and(|d| Instant::now() >= d) => return Err(io::ErrorKind::WouldBlock.into()),
+            0 => {}
+            n if n > 0 => return Ok(()),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
 impl Client {
     /// Connects and says `HELLO` as `name`, verifying the socket directory and peer UID first.
     pub fn connect(path: &Path, name: &str) -> Result<Self, ClientError> {
@@ -466,6 +498,8 @@ impl Client {
                 Ok(None) => {}
                 Err(e) => return Err(ClientError::Protocol(e.to_string())),
             }
+            #[cfg(target_os = "macos")]
+            wait_readable(&self.sock).map_err(ClientError::Io)?;
             let n = match self.sock.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

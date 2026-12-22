@@ -188,6 +188,7 @@ impl Outer {
     }
 
     /// Event-driven wait for `needle` on the PTY master using `poll(2)` (no sleeps).
+    #[track_caller]
     fn expect_poll(&mut self, needle: &[u8], secs: u64) {
         use std::os::fd::AsRawFd;
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -249,6 +250,7 @@ impl Outer {
 
     /// Event-driven wait for the PTY to reach EOF (all slave fds closed when `g3d` exits) and then
     /// reap the process via blocking `wait()` (no sleeps).
+    #[track_caller]
     fn wait_exit_event(&mut self, secs: u64) -> std::process::ExitStatus {
         use std::os::fd::AsRawFd;
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -3555,7 +3557,9 @@ impl StreamProxy {
         (caller, StreamProxy { client_side: proxy_client_ctl, daemon_side: daemon_ctl, join: Some(join) })
     }
 
-    /// Abruptly shuts down both ends of the proxied stream so the client sees immediate EOF.
+    /// Abruptly shuts down both ends of the proxied stream so the client sees immediate EOF. The
+    /// sockets stay open, as a half-closing proxy's do: a client blocked in `recv` can miss that
+    /// on macOS (`client::wait_readable`).
     fn cut(&self) {
         use std::net::Shutdown;
         let _ = self.client_side.shutdown(Shutdown::Both);

@@ -993,7 +993,7 @@ pub fn run(mut cfg: Config) -> ! {
         ensure_private_dir(dir);
         check_socket_dir(dir);
     }
-    if cfg.socket.as_os_str().len() > 100 {
+    if cfg.socket.as_os_str().len() > g3d_wire::MAX_SOCKET_PATH_BYTES {
         die(&format!("socket path {} is too long for a Unix socket", cfg.socket.display()));
     }
     let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("own executable: {e}")));

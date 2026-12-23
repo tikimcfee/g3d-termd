@@ -773,6 +773,59 @@ pub fn default_config_path(xdg_config_home: Option<&str>, home: &str) -> PathBuf
     base.join("g3d").join("termd.toml")
 }
 
+/// Resolves `termd.toml`'s path for `service::start`, matching [`Policy::config_path`]:
+/// explicit `--config` / `G3D_TERMD_CONFIG`, else the session source's `XDG_CONFIG_HOME`
+/// (never the starter's) and passwd's home.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_config_path_for_service(
+    config: Option<&Path>,
+    source: SessionSource,
+    manager_timeout: Duration,
+) -> PathBuf {
+    if let Some(p) = config {
+        return p.to_path_buf();
+    }
+    let xdg = match source {
+        SessionSource::Daemon => None,
+        SessionSource::Auto => {
+            let start_env: Vec<(String, String)> =
+                std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+            let found = {
+                #[cfg(feature = "test-hooks")]
+                let hook = std::env::var_os("G3D_TERMD_TEST_SESSION_ENV_FILE")
+                    .filter(|_| crate::test_hooks_armed())
+                    .map(PathBuf::from);
+                #[cfg(feature = "test-hooks")]
+                let res = if let Some(f) = hook {
+                    std::fs::read_to_string(&f)
+                        .ok()
+                        .and_then(|s| parse_manager_env(&s).ok())
+                        .map(|v| v.into_iter().map(|(k, v)| (k, v, "systemd-user")).collect())
+                } else {
+                    platform::session_env(&["XDG_CONFIG_HOME".to_owned()], &start_env, manager_timeout)
+                        .ok()
+                        .map(|(v, _)| v)
+                };
+                #[cfg(not(feature = "test-hooks"))]
+                let res = platform::session_env(&["XDG_CONFIG_HOME".to_owned()], &start_env, manager_timeout)
+                    .ok()
+                    .map(|(v, _)| v);
+                res
+            };
+            found.and_then(|v| v.into_iter().find(|(k, _, _)| k == "XDG_CONFIG_HOME").map(|(_, v, _)| v))
+        }
+    };
+    let home = account().map(|a| a.home).unwrap_or_default();
+    default_config_path(xdg.as_deref(), &home)
+}
+
+/// Loads and parses `termd.toml` if present and valid, otherwise falls back to [`FileEnv::default`]
+/// (a missing or invalid file never blocks daemon startup; the brain reports parse errors).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_config_best_effort(path: &Path) -> FileEnv {
+    std::fs::read_to_string(path).ok().and_then(|t| parse_config(&t).ok()).unwrap_or_default()
+}
+
 /// How the file was when last read: re-read when this changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {

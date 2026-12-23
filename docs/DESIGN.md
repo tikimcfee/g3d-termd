@@ -551,8 +551,15 @@ holder](#versions-between-holder-and-brain), and where it departs from them.
   g3d-termd-<ns>-<pid>.service` (a socket namespace: `g3d-termd-sock-<hash>-<pid>.service`) with
   `Type=exec`, `Delegate=yes`, `KillMode=control-group`, `SendSIGHUP=yes`, `TimeoutStopSec=`
   `--kill-grace`, the log as `StandardOutput=`/`StandardError=append:<log>` (created `0600` first)
-  and every variable of the starter's environment that systemd can carry (`--setenv=NAME`), then
-  exits 0 once the manager has started the unit, as the double fork's first parent did. The service
+  and a fail-closed allowlist of starter environment variables (`--setenv=NAME`, C-B4): minimal
+  daemon runtime controls (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANGUAGE`, `TZ`,
+  `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`, `G3D_TERMD_{DIR,ENV_SOURCE,CONFIG}`, `RUST_LOG`,
+  `RUST_BACKTRACE`; plus `G3D_TERMD_TEST_*` only under `test-hooks`) and the configured no-caller
+  session allowlist (`env::SESSION` plus `termd.toml`'s `[env] pass`, minus `[env] drop`), always
+  excluding `env::SCRUB` and sensitive credential names (`*_TOKEN`, `*_SECRET`, `*_API_KEY`,
+  `*_PASSWORD`, `*_COOKIE`, `*_CSRF*`) so caller harness, test-runner, and secret variables are
+  never baked into transient unit files. It then exits 0 once the manager has started the unit, as
+  the double fork's first parent did. The service
   runs `g3d-termd <the same flags> --systemd-unit <unit>`; the holder checks that `/proc/self/cgroup`
   is that unit's (only then is the subtree delegated to it, not merely writable: everything under
   `user@<uid>.service` is the user's to write, Ghostty's surface scopes included), moves itself into
@@ -825,13 +832,19 @@ the same namespace fails at the lock and exits non-zero, naming the holder's pid
 The client that first needs it. To create a terminal, a client connects to the namespace's
 socket. If nothing listens, it starts `g3d-termd --ns <ns> --daemon`, then retries the
 connection with backoff for up to 3 s, and fails loud with the daemon log's tail if the daemon
-still isn't up (`g3d::start`, which `g3d new` uses). Listing starts nothing: a namespace with no
-daemon has no live terminals.
+still isn't up (`g3d::start`, which `g3d new` uses). Before spawning `--daemon`, `g3d::start`
+(`connect_or_start` and `start_daemon_only`) validates the namespace name and socket path length
+(`<= g3d_wire::MAX_SOCKET_PATH_BYTES`), strips caller session and relay controls
+(`G3D_TERMD_SOCKET`, `G3D_TERMD_ID`, `G3D_RELAY_*`) from the child environment, and fills a
+minimal `PATH=/usr/bin:/bin:/usr/sbin:/sbin` if `PATH` is unset or empty. Listing starts nothing:
+a namespace with no daemon has no live terminals.
 
 `--daemon` detaches properly. On Linux with a systemd user manager (`--cgroups auto`, the
 default), the namespace becomes a transient user service: `systemd-run --user` starts the holder as
-the service's main process with a delegated cgroup, the log as its stdout and stderr, and the
-starter's environment, and `--daemon` returns once the manager has started it. A per-user daemon
+the service's main process with a delegated cgroup, the log as its stdout and stderr, and only the
+fail-closed allowlisted subset of the starter's environment (minimal daemon runtime controls plus
+`env::SESSION` and `termd.toml`'s `[env] pass` minus `[env] drop`, always excluding `env::SCRUB`
+and sensitive credential names; C-B4), and `--daemon` returns once the manager has started it. A per-user daemon
 that owns processes normally runs under the service manager (shpool ships a user unit; Ghostty
 itself runs as `app-com.mitchellh.ghostty.service` and puts each surface in a scope), and it is what
 gives termd [process trees](#process-trees) and a holder whose death ends them. With no manager, or
@@ -850,8 +863,12 @@ kill-on-exit set: outliving its starter is the point. Nor does it wait on it (th
 manager, or the double fork, means there is nothing to wait for). An operator can also start it
 by hand.
 
-`g3d` finds the binary next to its own executable, then on `PATH`, and fails loud naming
-every place it looked.
+`g3d` locates `g3d-termd` (`g3d::start::find_termd`) in this order, requiring an executable file:
+`$G3D_TERMD_BIN` when set non-empty (overrides every other location and is a hard error with no
+fallback if missing or not executable), beside its own executable (`<exe_dir>/g3d-termd`), on
+`$PATH`, in `~/.local/bin/g3d-termd` and `~/.cargo/bin/g3d-termd`, and finally in standard system
+and package-manager bin prefixes omitted from minimal GUI or non-login SSH `PATH`s — failing loud
+naming every place it looked.
 
 ### Lifetime
 

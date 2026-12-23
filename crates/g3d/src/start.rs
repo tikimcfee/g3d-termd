@@ -400,12 +400,15 @@ fn format_start_failure(socket: &Path, bin: &Path, out: &Output, log: &Path, err
     )
 }
 
-/// Starts `g3d-termd <target> --daemon` and waits up to `timeout` for its socket to accept a
-/// verified same-UID connection, without attaching a [`Client`].
+/// Starts `g3d-termd <target> --daemon` and, once the spawned `--daemon` launcher exits, waits up
+/// to `timeout` for its socket to accept a verified same-UID connection, without attaching a
+/// [`Client`].
 ///
 /// Validates the target name and socket path length (`<= MAX_SOCKET_PATH_BYTES`), scrubs caller
-/// session/relay variables (`G3D_TERMD_SOCKET`, `G3D_TERMD_ID`, `G3D_RELAY_*`), spawns
-/// `--daemon`, and waits for the socket to become ready. Returns the resolved `g3d-termd` binary
+/// session/relay variables (`G3D_TERMD_SOCKET`, `G3D_TERMD_ID`, `G3D_RELAY_*`), runs `--daemon` to
+/// completion via [`Command::output`] (which detaches immediately on success, matching
+/// [`connect_or_start`]; `timeout` bounds the subsequent socket-readiness wait, not the launcher
+/// process itself), and polls until the socket is ready. Returns the resolved `g3d-termd` binary
 /// path on success.
 pub fn start_daemon_only(target: &Target, termd: Option<&Path>, timeout: Duration) -> Result<PathBuf, String> {
     start_daemon_only_with(target, termd, &[], None, timeout)

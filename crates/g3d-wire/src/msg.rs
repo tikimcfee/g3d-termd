@@ -1248,6 +1248,9 @@ pub struct Capture {
 /// Maximum byte length of a namespace name or terminal id (`PROTOCOL.md`).
 pub const MAX_NAME_BYTES: usize = 64;
 
+/// Maximum Unix socket path length accepted by `g3d-termd` across macOS (`sun_path` 104 B) and Linux.
+pub const MAX_SOCKET_PATH_BYTES: usize = 100;
+
 /// Reports whether `name` is a valid namespace name or terminal id:
 /// 1 to 64 ASCII bytes of `[A-Za-z0-9._-]`.
 pub fn is_valid_name(name: &str) -> bool {

@@ -15,14 +15,11 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_NS: &str = "default";
 
-/// Maximum Unix socket path length accepted by `g3d-termd` across macOS (`sun_path` 104 B) and Linux.
-pub const MAX_SOCKET_PATH_BYTES: usize = 100;
-
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-pub use g3d_wire::validate_name;
+pub use g3d_wire::{MAX_SOCKET_PATH_BYTES, validate_name};
 
 /// Checks that `path` is non-empty and fits within [`MAX_SOCKET_PATH_BYTES`].
 pub fn check_socket_path_len(path: &Path) -> Result<(), String> {

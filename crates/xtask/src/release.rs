@@ -218,9 +218,17 @@ mod tests {
     fn replace_file_removes_stale_readonly_staging_file_before_copy() {
         use std::os::unix::fs::PermissionsExt;
 
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("xtask-replace-stale-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let _guard = RemoveDir(dir.clone());
 
         let src = dir.join("src-bin");
         let dst = dir.join("g3d-termd");
@@ -239,7 +247,5 @@ mod tests {
         replace_file(&src, &fresh_dst).unwrap();
         assert_eq!(fs::read(&fresh_dst).unwrap(), b"new-binary");
         assert!(!dir.join("g3d.new").exists());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

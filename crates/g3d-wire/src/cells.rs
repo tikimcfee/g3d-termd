@@ -14,6 +14,9 @@ pub const CELLS_FORMAT_VER: u8 = 1;
 pub const CELLS_HEADER_LEN: usize = 32;
 /// Size in bytes of the per-subscriber prefix (`seq` + `frame_id`).
 pub const CELLS_PREFIX_LEN: usize = 16;
+/// Byte offset of `CellsHeader::flags` (`u32`, little-endian) inside a `CELLS` payload
+/// (`seq: u64` + `frame_id: u64` + `cols: u16` + `rows: u16`).
+pub const CELLS_FLAGS_OFFSET: usize = CELLS_PREFIX_LEN + 2 + 2;
 /// `WireCell::content` values at or above this index `CellsFrame::clusters` (`content - CELLS_CLUSTER_BASE`).
 pub const CELLS_CLUSTER_BASE: u32 = 0x11_0000;
 /// Maximum terminal grid width accepted on the wire.
@@ -951,6 +954,29 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Reads `CellsHeader::flags` directly from a raw `CELLS` payload (bytes after the 12-byte
+/// frame header) without decoding the frame.
+///
+/// Returns `None` if `payload` is too short to hold the 4-byte flags field (`< 24` bytes).
+/// Does not validate the remainder of the frame; callers routing undecoded frames must still
+/// let [`decode_cells`] judge validity.
+pub fn peek_flags(payload: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = payload.get(CELLS_FLAGS_OFFSET..CELLS_FLAGS_OFFSET + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Reports whether a raw `CELLS` payload carries [`cells_flags::FULL`], read from its header
+/// without decoding the frame. Returns `false` for payloads shorter than 24 bytes.
+pub fn payload_is_full(payload: &[u8]) -> bool {
+    peek_flags(payload).is_some_and(|flags| flags & cells_flags::FULL != 0)
+}
+
+/// Reports whether a raw `CELLS` payload carries [`cells_flags::VIEW`] (scrollback slice), read
+/// from its header without decoding the frame. Returns `false` for payloads shorter than 24 bytes.
+pub fn payload_is_view(payload: &[u8]) -> bool {
+    peek_flags(payload).is_some_and(|flags| flags & cells_flags::VIEW != 0)
+}
+
 /// Decodes and strictly validates a `CELLS` (`0x86`) payload (bytes after the 12-byte frame header).
 ///
 /// Guarantees zero panics and bounded allocations (every count is checked against remaining
@@ -1351,6 +1377,46 @@ mod tests {
         let mut combined = cells_head(7, delta.header.seq, delta.header.frame_id, body.len());
         combined.extend_from_slice(&body);
         assert_eq!(combined, encode_cells(7, &delta).unwrap());
+    }
+
+    #[test]
+    fn peek_flags_and_payload_predicates_match_decode_cells_and_handle_truncation() {
+        let full = sample_full_frame();
+        let full_payload = encode_cells_payload(&full).unwrap();
+        let full_framed = encode_cells(7, &full).unwrap();
+        assert_eq!(&full_framed[HEADER_LEN..], full_payload.as_slice());
+        assert_eq!(peek_flags(&full_payload), Some(decode_cells(&full_payload).unwrap().header.flags));
+        assert!(payload_is_full(&full_payload));
+        assert!(!payload_is_view(&full_payload));
+
+        let mut view = sample_full_frame();
+        view.header.flags = cells_flags::FULL | cells_flags::VIEW;
+        view.header.cursor_col = 0;
+        view.header.cursor_row = 0;
+        view.header.cursor_flags = CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
+        let view_payload = encode_cells_payload(&view).unwrap();
+        let view_framed = encode_cells(7, &view).unwrap();
+        assert_eq!(&view_framed[HEADER_LEN..], view_payload.as_slice());
+        assert_eq!(peek_flags(&view_payload), Some(decode_cells(&view_payload).unwrap().header.flags));
+        assert!(payload_is_full(&view_payload));
+        assert!(payload_is_view(&view_payload));
+
+        let mut delta = sample_all_sections_delta();
+        delta.header.flags |= cells_flags::USES_SYNC;
+        let delta_payload = encode_cells_payload(&delta).unwrap();
+        assert_eq!(peek_flags(&delta_payload), Some(decode_cells(&delta_payload).unwrap().header.flags));
+        assert!(!payload_is_full(&delta_payload));
+        assert!(!payload_is_view(&delta_payload));
+
+        // Payloads shorter than CELLS_FLAGS_OFFSET + 4 (24 bytes) return None / false without panicking.
+        for len in 0..CELLS_FLAGS_OFFSET + 4 {
+            assert_eq!(peek_flags(&view_payload[..len]), None, "len={len}");
+            assert!(!payload_is_full(&view_payload[..len]), "len={len}");
+            assert!(!payload_is_view(&view_payload[..len]), "len={len}");
+        }
+        assert_eq!(peek_flags(&view_payload[..CELLS_FLAGS_OFFSET + 4]), Some(cells_flags::FULL | cells_flags::VIEW));
+        assert!(payload_is_full(&view_payload[..CELLS_FLAGS_OFFSET + 4]));
+        assert!(payload_is_view(&view_payload[..CELLS_FLAGS_OFFSET + 4]));
     }
 
     #[test]

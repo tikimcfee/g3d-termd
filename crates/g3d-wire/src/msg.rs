@@ -304,6 +304,42 @@ pub enum Op {
     SetPace(SetPace),
 }
 
+impl Op {
+    /// The wire `"op"` tag name matching [`KNOWN_OPS`] and serde serialization.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Op::Create(_) => "create",
+            Op::List => "list",
+            Op::Kill(_) => "kill",
+            Op::Subscribe(_) => "subscribe",
+            Op::Unsubscribe(_) => "unsubscribe",
+            Op::Take(_) => "take",
+            Op::Resize(_) => "resize",
+            Op::Repaint(_) => "repaint",
+            Op::View(_) => "view",
+            Op::Capture(_) => "capture",
+            Op::Ping => "ping",
+            Op::Stop => "stop",
+            Op::Upgrade(_) => "upgrade",
+            Op::Status => "status",
+            Op::StatusFollow(_) => "status_follow",
+            Op::StatusUnfollow => "status_unfollow",
+            Op::Env(_) => "env",
+            Op::Key(_) => "key",
+            Op::Paste(_) => "paste",
+            Op::Mouse(_) => "mouse",
+            Op::TerminalsFollow => "terminals_follow",
+            Op::TerminalsUnfollow => "terminals_unfollow",
+            Op::Release(_) => "release",
+            Op::Viewport(_) => "viewport",
+            Op::Sync(_) => "sync",
+            Op::Suspend(_) => "suspend",
+            Op::SetLabel(_) => "set_label",
+            Op::SetPace(_) => "set_pace",
+        }
+    }
+}
+
 /// The op names `Op` decodes, so a daemon can tell `unknown_op` from `bad_request`.
 pub const KNOWN_OPS: [&str; 28] = [
     "create",
@@ -1207,6 +1243,26 @@ pub struct Capture {
     pub history_rows: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwrap: Option<bool>,
+}
+
+/// Maximum byte length of a namespace name or terminal id (`PROTOCOL.md`).
+pub const MAX_NAME_BYTES: usize = 64;
+
+/// Reports whether `name` is a valid namespace name or terminal id:
+/// 1 to 64 ASCII bytes of `[A-Za-z0-9._-]`.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Checks a namespace name or terminal id (`PROTOCOL.md`): 1 to 64 bytes of `[A-Za-z0-9._-]`.
+pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
+    if is_valid_name(name) {
+        Ok(())
+    } else {
+        Err(format!("{what} {name:?} must be 1 to {MAX_NAME_BYTES} bytes of [A-Za-z0-9._-]"))
+    }
 }
 
 /// A name `create`'s `env` and `env_base` take: `[A-Za-z_][A-Za-z0-9_]*`.

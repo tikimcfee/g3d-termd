@@ -184,7 +184,7 @@ enum Cmd {
         /// Send the text in chunks of at most this many bytes (one paste, streamed: each chunk
         /// waits for the program to have room, as a terminal's paste does). Capped so a chunk of
         /// control characters still fits the daemon's max_frame as JSON.
-        #[arg(long, default_value_t = 1 << 20)]
+        #[arg(long, default_value_t = g3d_wire::paste::PASTE_CHUNK_MAX)]
         chunk: usize,
     },
     /// Set a terminal's label: the name every client shows beside its id, which never changes
@@ -496,7 +496,7 @@ fn main() {
             done_writing(&src, &mut c, handle);
         }
         Cmd::Key { option_as_alt, id, chords } => {
-            let keys: Vec<Key> = chords.iter().map(|k| g3d::chord::parse(k).unwrap_or_else(|e| die(e))).collect();
+            let keys: Vec<Key> = chords.iter().map(|k| g3d_wire::chord::parse(k).unwrap_or_else(|e| die(e))).collect();
             let (mut c, handle) = writer(&src, &id, Some("key"));
             if !option_as_alt.is_auto() && !c.welcome.features.iter().any(|f| f == "option_as_alt") {
                 die(format!("{} has no `option_as_alt` (protocol 1.3); upgrade it (g3d upgrade)", c.welcome.daemon));
@@ -608,7 +608,7 @@ fn paste(target_src: &Source, c: &mut Client, handle: u32, mut src: Box<dyn Read
         return send(c, text, false);
     }
     // A control character is six bytes as JSON (`\u0003`): a chunk of them must still fit.
-    let chunk = chunk.clamp(4, (c.welcome.max_frame as usize).saturating_sub(1024) / 6);
+    let chunk = g3d_wire::paste::chunk_budget(c.welcome.max_frame as usize, chunk);
     let mut buf: Vec<u8> = Vec::with_capacity(chunk + 4);
     let mut ready: Option<String> = None;
     loop {

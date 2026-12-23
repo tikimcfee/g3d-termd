@@ -270,7 +270,7 @@ pub fn spec(k: &WireKey) -> Result<Spec, (&'static str, String)> {
         && option_char
         && let Some(c) = unshifted
     {
-        text = Some(if shift { g3d::chord::us_shifted(c).unwrap_or(c) } else { c }.to_string());
+        text = Some(if shift { g3d_wire::chord::us_shifted(c).unwrap_or(c) } else { c }.to_string());
     }
     let mut consumed = Mods::empty();
     if let Some(t) = &text {

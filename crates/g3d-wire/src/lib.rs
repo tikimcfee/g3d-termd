@@ -2,9 +2,11 @@
 //! types and the terminal-query filter. No I/O and no libghostty, so any client can use it.
 
 pub mod cells;
+pub mod chord;
 pub mod filter;
 pub mod frame;
 pub mod msg;
+pub mod paste;
 pub mod sanitize;
 
 pub use cells::*;
@@ -1123,5 +1125,86 @@ mod tests {
             }
         }
         assert_eq!(n, 1000);
+    }
+
+    #[test]
+    fn op_name_matches_serialized_op_and_known_ops() {
+        let all_ops = vec![
+            Op::Create(Create { id: "t".into(), cols: 80, rows: 24, ..Default::default() }),
+            Op::List,
+            Op::Kill(Kill { id: "t".into(), signal: None }),
+            Op::Subscribe(Subscribe {
+                id: "t".into(),
+                mode: Mode::Raw,
+                role: Role::Watch,
+                history_rows: None,
+                flow: None,
+                cols: None,
+                rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
+                state_events: None,
+                suspended: None,
+                last_created_at: None,
+                pace_hz: None,
+            }),
+            Op::Unsubscribe(HandleOnly { handle: 1 }),
+            Op::Take(Take { handle: 1, ..Default::default() }),
+            Op::Resize(Resize { handle: 1, cols: 80, rows: 24 }),
+            Op::Repaint(RepaintOp { handle: 1, history_rows: None }),
+            Op::View(View { handle: 1, delta: None, live: Some(true) }),
+            Op::Capture(Capture { id: "t".into(), format: None, history_rows: None, unwrap: None }),
+            Op::Ping,
+            Op::Stop,
+            Op::Upgrade(Upgrade::default()),
+            Op::Status,
+            Op::StatusFollow(StatusFollow::default()),
+            Op::StatusUnfollow,
+            Op::Env(EnvQuery { id: "t".into() }),
+            Op::Key(Key { handle: 1, ..Default::default() }),
+            Op::Paste(Paste { handle: 1, text: "hi".into(), allow_unsafe: None, more: None }),
+            Op::Mouse(Mouse { handle: 1, ..Default::default() }),
+            Op::TerminalsFollow,
+            Op::TerminalsUnfollow,
+            Op::Release(Release { handle: 1, restore: None }),
+            Op::Viewport(Viewport { handle: 1, cols: 80, rows: 24 }),
+            Op::Sync(HandleOnly { handle: 1 }),
+            Op::Suspend(Suspend { handle: Some(1), all: None, suspended: true }),
+            Op::SetLabel(SetLabel { id: "t".into(), label: "x".into() }),
+            Op::SetPace(SetPace { handle: Some(1), all: None, hz: 60 }),
+        ];
+        assert_eq!(all_ops.len(), KNOWN_OPS.len(), "test list must cover every KNOWN_OPS entry");
+        let mut names = Vec::with_capacity(all_ops.len());
+        for op in &all_ops {
+            let v = serde_json::to_value(Request { req: 1, op: op.clone() }).unwrap();
+            let wire_op = v["op"].as_str().expect("serialized Request has string `op`");
+            assert_eq!(op.name(), wire_op, "Op::name mismatch for {op:?}");
+            assert!(KNOWN_OPS.contains(&op.name()), "{} missing from KNOWN_OPS", op.name());
+            names.push(op.name());
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), KNOWN_OPS.len(), "duplicate Op::name across variants");
+        for known in KNOWN_OPS {
+            assert!(names.contains(&known), "KNOWN_OPS entry {known:?} not covered by any Op variant");
+        }
+    }
+
+    #[test]
+    fn validate_name_enforces_protocol_rules() {
+        assert!(validate_name("namespace", "default").is_ok());
+        assert!(validate_name("id", "a").is_ok());
+        assert!(validate_name("id", "A-Z_0.9").is_ok());
+        assert!(validate_name("id", &"x".repeat(MAX_NAME_BYTES)).is_ok());
+
+        for bad in ["", &"x".repeat(MAX_NAME_BYTES + 1), "a/b", "a b", "a:b", "é", "a\0b"] {
+            let err = validate_name("namespace", bad).unwrap_err();
+            assert!(
+                err.contains("namespace") && err.contains("must be 1 to 64 bytes of [A-Za-z0-9._-]"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 }

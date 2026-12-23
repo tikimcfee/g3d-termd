@@ -19,13 +19,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Checks a namespace name: 1 to 64 bytes of `[A-Za-z0-9._-]`, like a terminal id.
-pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if ok { Ok(()) } else { Err(format!("{what} {name:?} must be 1 to 64 bytes of [A-Za-z0-9._-]")) }
-}
+pub use g3d_wire::validate_name;
 
 fn is_owned_private_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

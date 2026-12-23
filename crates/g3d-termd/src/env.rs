@@ -208,7 +208,7 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-fn any_match(patterns: &[impl AsRef<str>], name: &str) -> bool {
+pub(crate) fn any_match(patterns: &[impl AsRef<str>], name: &str) -> bool {
     patterns.iter().any(|p| matches(p.as_ref(), name))
 }
 

@@ -114,6 +114,11 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     let mut name = dst.file_name().unwrap_or_default().to_owned();
     name.push(".new");
     let new = dst.with_file_name(name);
+    match fs::remove_file(&new) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove stale {}: {e}", new.display())),
+    }
     fs::copy(src, &new).and_then(|_| fs::rename(&new, dst)).map_err(|e| {
         let _ = fs::remove_file(&new);
         format!("cannot copy {} to {}: {e}", src.display(), dst.display())
@@ -207,5 +212,34 @@ mod tests {
         assert_eq!(rust_id("commit-hash: 88d9e12ae\nrelease: 1.98.0"), Some("88d9e12ae"));
         assert_eq!(rust_id("commit-hash: unknown\nrelease: 1.98.0"), Some("1.98.0"));
         assert_eq!(rust_id(""), None);
+    }
+
+    #[test]
+    fn replace_file_removes_stale_readonly_staging_file_before_copy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("xtask-replace-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("src-bin");
+        let dst = dir.join("g3d-termd");
+        let stale_new = dir.join("g3d-termd.new");
+        fs::write(&src, b"new-binary").unwrap();
+        fs::write(&dst, b"old-binary").unwrap();
+        fs::write(&stale_new, b"stale-readonly").unwrap();
+        fs::set_permissions(&stale_new, fs::Permissions::from_mode(0o444)).unwrap();
+
+        replace_file(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-binary");
+        assert!(!stale_new.exists());
+
+        // Fresh install when neither dst nor dst.new exists yet also works.
+        let fresh_dst = dir.join("g3d");
+        replace_file(&src, &fresh_dst).unwrap();
+        assert_eq!(fs::read(&fresh_dst).unwrap(), b"new-binary");
+        assert!(!dir.join("g3d.new").exists());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

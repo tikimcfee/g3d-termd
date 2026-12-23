@@ -15,11 +15,29 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_NS: &str = "default";
 
+/// Maximum Unix socket path length accepted by `g3d-termd` across macOS (`sun_path` 104 B) and Linux.
+pub const MAX_SOCKET_PATH_BYTES: usize = 100;
+
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 pub use g3d_wire::validate_name;
+
+/// Checks that `path` is non-empty and fits within [`MAX_SOCKET_PATH_BYTES`].
+pub fn check_socket_path_len(path: &Path) -> Result<(), String> {
+    let bytes = path.as_os_str().as_encoded_bytes().len();
+    if bytes == 0 {
+        return Err("termd socket path must not be empty".to_owned());
+    }
+    if bytes > MAX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "termd socket path {} is {bytes} bytes, exceeding the {MAX_SOCKET_PATH_BYTES}-byte Unix socket limit",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 
 fn is_owned_private_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -97,5 +115,21 @@ mod tests {
         assert!(!is_owned_private_dir(&open, uid));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn socket_path_length_guard_and_validate_name_reexport() {
+        assert!(validate_name("namespace", "agents").is_ok());
+        assert!(validate_name("namespace", "bad/ns").is_err());
+
+        assert!(check_socket_path_len(Path::new("")).unwrap_err().contains("must not be empty"));
+        let exact = PathBuf::from(format!("/{}", "a".repeat(MAX_SOCKET_PATH_BYTES - 1)));
+        assert_eq!(exact.as_os_str().len(), MAX_SOCKET_PATH_BYTES);
+        assert!(check_socket_path_len(&exact).is_ok());
+
+        let too_long = PathBuf::from(format!("/{}", "a".repeat(MAX_SOCKET_PATH_BYTES)));
+        assert_eq!(too_long.as_os_str().len(), MAX_SOCKET_PATH_BYTES + 1);
+        let err = check_socket_path_len(&too_long).unwrap_err();
+        assert!(err.contains("exceeding the 100-byte Unix socket limit"), "{err}");
     }
 }

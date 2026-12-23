@@ -14,7 +14,7 @@ publish = false
 
 [workspace.dependencies]
 g3d-wire = { path = "crates/g3d-wire" }
-g3d = { path = "crates/g3d" }
+g3d = { path = "crates/g3d", default-features = false }
 g3d-hold = { path = "crates/g3d-hold" }
 
 # Pinned to the libghostty-rs commit that tracks libghostty-vt 1.0.1 (Ghostty tag

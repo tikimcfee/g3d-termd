@@ -9,18 +9,33 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:signal-hook"]
+
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
 name = "g3d"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "attach"
+path = "tests/attach.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "input"
+path = "tests/input.rs"
+required-features = ["cli"]
 
 [dependencies]
 g3d-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustix.workspace = true
-clap.workspace = true
-signal-hook = "0.3.18"
+clap = { workspace = true, optional = true }
+signal-hook = { version = "0.3.18", optional = true }
 libc = "0.2.177"

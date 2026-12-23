@@ -1,11 +1,12 @@
 //! Reaching a namespace's daemon, starting it when none is running (DESIGN.md, "Who
 //! starts it").
 
-use crate::client::{Client, ClientError, Probe};
+use crate::client::{Client, ClientError, Probe, check_socket_parent, connect_nonblocking, verify_peer_uid};
 use crate::paths;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 /// Which daemon: a namespace (its socket by the paths rule) or an explicit socket path.
@@ -38,27 +39,81 @@ impl Target {
     }
 }
 
-/// `g3d-termd` next to this executable, else on `PATH`.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Locates `g3d-termd`:
+/// 1. `$G3D_TERMD_BIN` when set non-empty (fails loud if missing or non-executable)
+/// 2. Beside the current executable (`<exe_dir>/g3d-termd`)
+/// 3. `$PATH`
+/// 4. `~/.local/bin/g3d-termd` and `~/.cargo/bin/g3d-termd`
+/// 5. Standard system / package-manager bin prefixes omitted from minimal GUI or non-login SSH `PATH`s
 pub fn find_termd() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"];
+    #[cfg(not(target_os = "macos"))]
+    const FALLBACK_DIRS: &[&str] =
+        &["/usr/local/bin", "/usr/bin", "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin"];
+
+    let env_bin = std::env::var_os("G3D_TERMD_BIN").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let fallback: Vec<&Path> = FALLBACK_DIRS.iter().map(Path::new).collect();
+    find_termd_with(env_bin.as_deref(), exe.as_deref(), path_var.as_deref(), home.as_deref(), &fallback)
+}
+
+fn find_termd_with(
+    env_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+    home: Option<&Path>,
+    fallback_dirs: &[&Path],
+) -> Result<PathBuf, String> {
+    if let Some(explicit) = env_bin {
+        if is_executable_file(explicit) {
+            return Ok(explicit.to_path_buf());
+        }
+        return Err(format!("G3D_TERMD_BIN={} is not an executable file", explicit.display()));
+    }
     let mut looked = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = current_exe.and_then(Path::parent) {
         let p = dir.join("g3d-termd");
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Ok(p);
         }
         looked.push(p.display().to_string());
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
+    if let Some(path) = path_var.filter(|p| !p.is_empty()) {
+        for dir in std::env::split_paths(path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
             let p = dir.join("g3d-termd");
-            if p.is_file() {
+            if is_executable_file(&p) {
                 return Ok(p);
             }
         }
+        looked.push("$PATH".into());
     }
-    looked.push("$PATH".into());
+    if let Some(home) = home {
+        for rel in [".local/bin/g3d-termd", ".cargo/bin/g3d-termd"] {
+            let p = home.join(rel);
+            if is_executable_file(&p) {
+                return Ok(p);
+            }
+            looked.push(p.display().to_string());
+        }
+    }
+    for dir in fallback_dirs {
+        let p = dir.join("g3d-termd");
+        if is_executable_file(&p) {
+            return Ok(p);
+        }
+        looked.push(p.display().to_string());
+    }
     Err(format!("no g3d-termd binary (looked at {})", looked.join(", ")))
 }
 
@@ -273,6 +328,126 @@ pub fn not_running(e: &ClientError) -> bool {
     matches!(e, ClientError::Io(io) if matches!(io.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
 }
 
+fn scrub_daemon_env(cmd: &mut Command) {
+    cmd.env_remove("G3D_TERMD_SOCKET");
+    cmd.env_remove("G3D_TERMD_ID");
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| name.starts_with("G3D_RELAY_")) {
+            cmd.env_remove(key);
+        }
+    }
+    if std::env::var_os("PATH").is_none_or(|p| p.is_empty()) {
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    }
+}
+
+fn resolve_termd_bin(termd: Option<&Path>) -> Result<PathBuf, String> {
+    match termd {
+        Some(p) => {
+            if is_executable_file(p) {
+                Ok(p.to_path_buf())
+            } else {
+                Err(format!("g3d-termd binary {} is not an executable file", p.display()))
+            }
+        }
+        None => find_termd(),
+    }
+}
+
+fn resolve_target_paths(target: &Target, termd_dir: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+    let (socket, log) = match (target, termd_dir) {
+        (Target::Ns(ns), Some(dir)) => {
+            paths::validate_name("namespace", ns)?;
+            (dir.join(format!("termd-{ns}.sock")), dir.join(format!("termd-{ns}.log")))
+        }
+        (Target::Ns(ns), None) => {
+            paths::validate_name("namespace", ns)?;
+            (paths::socket_path(ns), paths::log_path(ns))
+        }
+        (Target::Socket(p), _) => (p.clone(), target.log()),
+    };
+    paths::check_socket_path_len(&socket)?;
+    Ok((socket, log))
+}
+
+fn spawn_daemon(
+    bin: &Path,
+    target: &Target,
+    extra_args: &[OsString],
+    termd_dir: Option<&Path>,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(target.termd_args()).arg("--daemon").args(extra_args);
+    scrub_daemon_env(&mut cmd);
+    if let Some(dir) = termd_dir {
+        cmd.env("G3D_TERMD_DIR", dir);
+    }
+    cmd.output().map_err(|e| format!("start {}: {e}", bin.display()))
+}
+
+fn format_start_failure(socket: &Path, bin: &Path, out: &Output, log: &Path, err: &dyn std::fmt::Display) -> String {
+    let started_msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let tail = std::fs::read_to_string(log)
+        .map(|s| s.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    format!(
+        "termd did not come up at {} ({err}); {} exited {}{}; log {}:\n{tail}",
+        socket.display(),
+        bin.display(),
+        out.status,
+        if started_msg.is_empty() { String::new() } else { format!(": {started_msg}") },
+        log.display()
+    )
+}
+
+/// Starts `g3d-termd <target> --daemon` and waits up to `timeout` for its socket to accept a
+/// verified same-UID connection, without attaching a [`Client`].
+///
+/// Validates the target name and socket path length (`<= MAX_SOCKET_PATH_BYTES`), scrubs caller
+/// session/relay variables (`G3D_TERMD_SOCKET`, `G3D_TERMD_ID`, `G3D_RELAY_*`), spawns
+/// `--daemon`, and waits for the socket to become ready. Returns the resolved `g3d-termd` binary
+/// path on success.
+pub fn start_daemon_only(target: &Target, termd: Option<&Path>, timeout: Duration) -> Result<PathBuf, String> {
+    start_daemon_only_with(target, termd, &[], None, timeout)
+}
+
+/// Like [`start_daemon_only`], with optional extra daemon CLI arguments and an explicit
+/// `G3D_TERMD_DIR` override (avoiding process-wide env mutation).
+pub fn start_daemon_only_with(
+    target: &Target,
+    termd: Option<&Path>,
+    extra_args: &[OsString],
+    termd_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<PathBuf, String> {
+    let (socket, log) = resolve_target_paths(target, termd_dir)?;
+    let bin = resolve_termd_bin(termd)?;
+    // A daemon that lost the race to another starter fails at the lock; the winner serves.
+    let out = spawn_daemon(&bin, target, extra_args, termd_dir)?;
+    let uid = rustix::process::getuid().as_raw();
+    let deadline = Instant::now() + timeout;
+    let mut wait = Duration::from_millis(20);
+    loop {
+        let ready = check_socket_parent(&socket, uid).and_then(|()| {
+            let sock = connect_nonblocking(&socket, deadline)?;
+            verify_peer_uid(&sock, uid)?;
+            Ok(())
+        });
+        match ready {
+            Ok(()) => return Ok(bin),
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+                    && Instant::now() < deadline =>
+            {
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait.min(left));
+                wait = (wait * 2).min(Duration::from_millis(200));
+            }
+            Err(e) => return Err(format_start_failure(&socket, &bin, &out, &log, &e)),
+        }
+    }
+}
+
 /// Connects, starting the daemon (`g3d-termd <target> --daemon`) if nothing listens, then
 /// retrying for up to 3 s. Fails loud with the daemon log's tail.
 pub fn connect_or_start(target: &Target, name: &str, termd: Option<&Path>) -> Result<Client, String> {
@@ -281,17 +456,10 @@ pub fn connect_or_start(target: &Target, name: &str, termd: Option<&Path>) -> Re
         Err(e) if not_running(&e) => {}
         Err(e) => return Err(format!("termd at {}: {e}", target.socket().display())),
     }
-    let bin = match termd {
-        Some(p) => p.to_path_buf(),
-        None => find_termd()?,
-    };
-    let out = Command::new(&bin)
-        .args(target.termd_args())
-        .arg("--daemon")
-        .output()
-        .map_err(|e| format!("start {}: {e}", bin.display()))?;
+    let (socket, log) = resolve_target_paths(target, None)?;
+    let bin = resolve_termd_bin(termd)?;
     // A daemon that lost the race to another starter fails at the lock; the winner serves.
-    let started_msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let out = spawn_daemon(&bin, target, &[], None)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut wait = Duration::from_millis(20);
     loop {
@@ -301,22 +469,7 @@ pub fn connect_or_start(target: &Target, name: &str, termd: Option<&Path>) -> Re
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(Duration::from_millis(250));
             }
-            Err(e) => {
-                let log = target.log();
-                let tail = std::fs::read_to_string(&log)
-                    .map(|s| {
-                        s.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
-                    })
-                    .unwrap_or_default();
-                return Err(format!(
-                    "termd did not come up at {} ({e}); {} exited {}{}; log {}:\n{tail}",
-                    target.socket().display(),
-                    bin.display(),
-                    out.status,
-                    if started_msg.is_empty() { String::new() } else { format!(": {started_msg}") },
-                    log.display()
-                ));
-            }
+            Err(e) => return Err(format_start_failure(&socket, &bin, &out, &log, &e)),
         }
     }
 }
@@ -655,6 +808,103 @@ mod tests {
 
         drop(holder_b);
         drop(holder_a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_termd_with_precedence_and_executable_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = mkdtemp("g3d-find");
+        let make_bin = |rel: &str, mode: u32| -> PathBuf {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+
+        // 1. Explicit G3D_TERMD_BIN wins when executable, and fails loud (no fallback) when not.
+        let env_exec = make_bin("env/custom-termd", 0o700);
+        let env_nonexec = make_bin("env/nonexec-termd", 0o600);
+        let sys_dir = base.join("sys");
+        let sys_bin = make_bin("sys/g3d-termd", 0o700);
+        assert_eq!(find_termd_with(Some(&env_exec), None, None, None, &[sys_dir.as_path()]).unwrap(), env_exec);
+        let err = find_termd_with(Some(&env_nonexec), None, None, None, &[sys_dir.as_path()]).unwrap_err();
+        assert!(err.contains("G3D_TERMD_BIN"), "{err}");
+
+        // 2. Fallback dir finds executable when earlier locations lack one; non-executable skipped.
+        let nonexec_exe_dir = base.join("exe-nonexec");
+        let _ = make_bin("exe-nonexec/g3d-termd", 0o600);
+        let fake_exe_nonexec = nonexec_exe_dir.join("g3d");
+        assert_eq!(find_termd_with(None, Some(&fake_exe_nonexec), None, None, &[sys_dir.as_path()]).unwrap(), sys_bin);
+
+        // 3. HOME/.local/bin beats fallback dir; PATH beats HOME; beside current_exe beats PATH.
+        let home = base.join("home");
+        let local_bin = make_bin("home/.local/bin/g3d-termd", 0o700);
+        assert_eq!(find_termd_with(None, None, None, Some(&home), &[sys_dir.as_path()]).unwrap(), local_bin);
+
+        let path_dir = base.join("path");
+        let path_bin = make_bin("path/g3d-termd", 0o700);
+        assert_eq!(
+            find_termd_with(None, None, Some(path_dir.as_os_str()), Some(&home), &[sys_dir.as_path()]).unwrap(),
+            path_bin
+        );
+
+        let exe_dir = base.join("exe");
+        let exe_bin = make_bin("exe/g3d-termd", 0o700);
+        let fake_exe = exe_dir.join("g3d");
+        assert_eq!(
+            find_termd_with(None, Some(&fake_exe), Some(path_dir.as_os_str()), Some(&home), &[sys_dir.as_path()])
+                .unwrap(),
+            exe_bin
+        );
+
+        // 4. Missing everywhere returns a descriptive error.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = find_termd_with(None, None, Some(empty.as_os_str()), None, &[empty.as_path()]).unwrap_err();
+        assert!(err.contains("no g3d-termd binary"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn start_daemon_only_validates_inputs_and_waits_for_verified_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = mkdtemp("g3d-start-only");
+        let true_bin = ["/usr/bin/true", "/bin/true"].iter().map(Path::new).find(|p| is_executable_file(p)).unwrap();
+        let false_bin = ["/usr/bin/false", "/bin/false"].iter().map(Path::new).find(|p| is_executable_file(p)).unwrap();
+
+        // Rejects invalid namespace before spawning anything.
+        let err = start_daemon_only(&Target::Ns("bad/ns".into()), Some(true_bin), Duration::ZERO).unwrap_err();
+        assert!(err.contains("must be 1 to 64 bytes"), "{err}");
+
+        // Rejects socket path exceeding MAX_SOCKET_PATH_BYTES before spawning anything.
+        let long_sock = PathBuf::from(format!("/{}", "a".repeat(paths::MAX_SOCKET_PATH_BYTES)));
+        let err = start_daemon_only(&Target::Socket(long_sock), Some(true_bin), Duration::ZERO).unwrap_err();
+        assert!(err.contains("exceeding the 100-byte"), "{err}");
+
+        // Rejects non-existent explicit binary.
+        let sock = dir.join("termd-ok.sock");
+        let err = start_daemon_only(&Target::Socket(sock.clone()), Some(&dir.join("no-such-bin")), Duration::ZERO)
+            .unwrap_err();
+        assert!(err.contains("not an executable file"), "{err}");
+
+        // Succeeds immediately without attaching a client when a verified same-UID listener answers.
+        let ln = UnixListener::bind(&sock).unwrap();
+        let used = start_daemon_only(&Target::Socket(sock.clone()), Some(true_bin), Duration::from_secs(2)).unwrap();
+        assert_eq!(used, true_bin);
+        drop(ln);
+
+        // Fails loud with log tail when nothing binds the socket within timeout (Duration::ZERO: no sleep).
+        let unbound = dir.join("termd-missing.sock");
+        let log = PathBuf::from(format!("{}.log", unbound.display()));
+        std::fs::write(&log, "fatal: mock daemon failed\n").unwrap();
+        let err = start_daemon_only(&Target::Socket(unbound), Some(false_bin), Duration::ZERO).unwrap_err();
+        assert!(err.contains("termd did not come up") && err.contains("fatal: mock daemon failed"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -82,7 +82,7 @@ pub struct Client {
 /// Opens `dir` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verifies via `fstat` on the open
 /// descriptor that it is owned by `uid` with mode `0700` (group/other bits zero). Returning the
 /// open directory fd allows callers to `openat` sibling files without re-resolving the path.
-pub(crate) fn open_verified_dir(dir: &Path, uid: u32) -> io::Result<OwnedFd> {
+pub fn open_verified_dir(dir: &Path, uid: u32) -> io::Result<OwnedFd> {
     use rustix::fs::{Mode, OFlags};
     let clean: PathBuf = dir.components().collect();
     let fd = match rustix::fs::open(
@@ -125,7 +125,7 @@ pub(crate) fn open_verified_dir(dir: &Path, uid: u32) -> io::Result<OwnedFd> {
 /// Strict directory verification for `--rescue`: resolves a bare relative socket path's parent to
 /// `.` so even `--socket foo.sock` must live in a `0700` directory owned by `uid`, and returns
 /// the verified directory fd plus the socket's basename for `openat`.
-pub(crate) fn open_verified_socket_dir(socket: &Path, uid: u32) -> io::Result<(OwnedFd, OsString)> {
+pub fn open_verified_socket_dir(socket: &Path, uid: u32) -> io::Result<(OwnedFd, OsString)> {
     let name = socket
         .file_name()
         .filter(|n| !n.is_empty())
@@ -138,7 +138,8 @@ pub(crate) fn open_verified_socket_dir(socket: &Path, uid: u32) -> io::Result<(O
     Ok((fd, name))
 }
 
-fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
+/// Verifies that `path`'s parent directory (if any) is a real `0700` directory owned by `uid`.
+pub fn check_socket_parent(path: &Path, uid: u32) -> io::Result<()> {
     let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -155,7 +156,7 @@ enum ConnectErr {
 /// Non-blocking `AF_UNIX` `SOCK_STREAM` connect bounded by `deadline`, so a full listener backlog
 /// (where a blocking `connect(2)` on Linux waits indefinitely) times out cleanly instead of
 /// hanging forever.
-fn connect_nonblocking(path: &Path, deadline: Instant) -> Result<UnixStream, ConnectErr> {
+fn connect_nonblocking_raw(path: &Path, deadline: Instant) -> Result<UnixStream, ConnectErr> {
     use rustix::fs::OFlags;
     use rustix::io::{Errno, FdFlags};
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
@@ -226,7 +227,22 @@ fn connect_nonblocking(path: &Path, deadline: Instant) -> Result<UnixStream, Con
     }
 }
 
-fn peer_uid(sock: &UnixStream) -> io::Result<u32> {
+/// Non-blocking `AF_UNIX` `SOCK_STREAM` connect bounded by `deadline`, returning a blocking
+/// `UnixStream` on success. Maps a listener backlog that stays full past `deadline` to
+/// `io::ErrorKind::TimedOut`.
+pub fn connect_nonblocking(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    match connect_nonblocking_raw(path, deadline) {
+        Ok(sock) => Ok(sock),
+        Err(ConnectErr::NotRunning(e) | ConnectErr::Io(e)) => Err(e),
+        Err(ConnectErr::BacklogFull) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect to {} timed out (listener backlog full)", path.display()),
+        )),
+    }
+}
+
+/// Queries the kernel peer UID at the other end of a connected Unix stream socket.
+pub fn peer_uid(sock: &UnixStream) -> io::Result<u32> {
     #[cfg(target_os = "linux")]
     {
         let cred = rustix::net::sockopt::socket_peercred(sock).map_err(io::Error::from)?;
@@ -246,7 +262,8 @@ fn peer_uid(sock: &UnixStream) -> io::Result<u32> {
     }
 }
 
-fn verify_peer_uid(sock: &UnixStream, want_uid: u32) -> io::Result<()> {
+/// Ensures the kernel peer UID on `sock` equals `want_uid`.
+pub fn verify_peer_uid(sock: &UnixStream, want_uid: u32) -> io::Result<()> {
     let got = peer_uid(sock)?;
     if got != want_uid {
         return Err(io::Error::new(
@@ -389,7 +406,7 @@ impl Client {
             };
         }
         let deadline = Instant::now() + timeout;
-        let sock = match connect_nonblocking(path, deadline) {
+        let sock = match connect_nonblocking_raw(path, deadline) {
             Ok(sock) => sock,
             Err(ConnectErr::NotRunning(e)) => return Probe::NotRunning(e),
             Err(ConnectErr::BacklogFull) => {
@@ -851,5 +868,32 @@ mod tests {
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "from_fd must set FD_CLOEXEC");
         drop(c);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn exported_dir_connect_and_peer_uid_primitives_work() {
+        let dir = short_tmp_dir("prim");
+        let uid = rustix::process::getuid().as_raw();
+
+        // open_verified_dir accepts a private 0700 dir owned by uid and rejects wrong uid.
+        let _dirfd = open_verified_dir(&dir, uid).unwrap();
+        assert_eq!(open_verified_dir(&dir, uid.wrapping_add(1)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let sock_path = dir.join("termd-prim.sock");
+        check_socket_parent(&sock_path, uid).unwrap();
+
+        // Missing socket yields NotFound immediately without waiting for the deadline.
+        let missing = connect_nonblocking(&sock_path, Instant::now() + Duration::from_secs(2)).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let ln = UnixListener::bind(&sock_path).unwrap();
+        let sock = connect_nonblocking(&sock_path, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert_eq!(peer_uid(&sock).unwrap(), uid);
+        verify_peer_uid(&sock, uid).unwrap();
+        assert_eq!(verify_peer_uid(&sock, uid.wrapping_add(1)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        drop(sock);
+        drop(ln);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

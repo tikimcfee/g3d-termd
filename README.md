@@ -32,8 +32,8 @@ Installing copies each binary beside the old one and renames it over, so a runni
 its inode and `g3d upgrade` hands every terminal to the new build without ending a shell.
 
 **Upgrading across 1.14–1.16.** From protocol 1.14 the daemon gates `mode: "cells"` delivery on
-`FRAME_ACK` frames (`0x04`, named `CREDIT` in 1.14–1.15; extended in 1.15 to a `W = 3` IO sliding
-window + leading-edge `pace_hz` token bucket, renamed in 1.16 with bit-identical wire bytes), so it
+`FRAME_ACK` frames (`0x04`, extended in 1.15 to a `W = 3` IO sliding window + leading-edge
+`pace_hz` token bucket, standardized in 1.16 with bit-identical wire bytes), so it
 refuses a cells subscribe from a client announcing below `[1, 14]` (`unsupported`). Across
 1.14 → 1.15 → 1.16, daemons and clients upgrade with zero downtime because the minimum handshake
 check remains `[1, 14]`; from pre-1.14, upgrade cells clients first. Clients that subscribe `raw`

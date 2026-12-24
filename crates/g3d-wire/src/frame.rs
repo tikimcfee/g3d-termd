@@ -13,8 +13,8 @@ pub mod ty {
     pub const HELLO: u8 = 0x01;
     pub const REQUEST: u8 = 0x02;
     pub const INPUT: u8 = 0x03;
-    /// (1.14; renamed from `CREDIT` in 1.16) Acknowledge screen frames on one cells subscription,
-    /// freeing room in its in-flight sliding window.
+    /// (1.14/1.16) Acknowledge screen frames on one cells subscription, freeing room in its
+    /// in-flight sliding window.
     pub const FRAME_ACK: u8 = 0x04;
     pub const WELCOME: u8 = 0x81;
     pub const REPLY: u8 = 0x82;
@@ -259,9 +259,8 @@ pub struct RepaintHead {
     pub flags: u32,
 }
 
-/// A whole `FRAME_ACK` frame (1.14; renamed from `CREDIT` in 1.16): acknowledges `count` live
-/// `CELLS` frames on `stream`, freeing that many slots in its in-flight sliding window.
-/// PROTOCOL.md "Frame types".
+/// A whole `FRAME_ACK` frame (1.14/1.16): acknowledges `count` live `CELLS` frames on `stream`,
+/// freeing that many slots in its in-flight sliding window. PROTOCOL.md "Frame types".
 pub fn encode_frame_ack(stream: u32, count: u16) -> Vec<u8> {
     encode(ty::FRAME_ACK, stream, &count.to_le_bytes())
 }
@@ -270,6 +269,90 @@ pub fn encode_frame_ack(stream: u32, count: u16) -> Vec<u8> {
 pub fn parse_frame_ack(payload: &[u8]) -> Option<u16> {
     let count = u16::from_le_bytes(payload.try_into().ok()?);
     (count > 0).then_some(count)
+}
+
+/// IO-level sliding window (`0..=CAPACITY`) tracking open slots for live `CELLS` frames on one
+/// subscription (PROTOCOL.md "`FRAME_ACK`").
+///
+/// Every live non-`VIEW` `CELLS` frame sent (paced or forced `FULL`) consumes one slot via
+/// [`on_send`](Self::on_send); `VIEW` replies leave the window untouched. Incoming
+/// `FRAME_ACK(count)` frames replenish open slots via [`on_ack`](Self::on_ack), capped at
+/// [`CAPACITY`](Self::CAPACITY).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InflightWindow {
+    available: u16,
+}
+
+impl Default for InflightWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InflightWindow {
+    /// Maximum number of unacknowledged live `CELLS` frames allowed in flight (`W = 3`).
+    pub const CAPACITY: u16 = crate::msg::CELLS_INFLIGHT_WINDOW;
+
+    /// Creates a full window (`available == CAPACITY`).
+    pub const fn new() -> Self {
+        Self { available: Self::CAPACITY }
+    }
+
+    /// Creates a closed window (`available == 0`), as used for a suspended or non-`cells`
+    /// subscription.
+    pub const fn suspended() -> Self {
+        Self { available: 0 }
+    }
+
+    /// Creates a window with `available` open slots, clamped to [`CAPACITY`](Self::CAPACITY).
+    pub const fn with_available(available: u16) -> Self {
+        let clamped = if available > Self::CAPACITY { Self::CAPACITY } else { available };
+        Self { available: clamped }
+    }
+
+    /// Open slots remaining (`0..=CAPACITY`).
+    pub const fn available(self) -> u16 {
+        self.available
+    }
+
+    /// Unacknowledged frames currently in flight (`CAPACITY - available`).
+    pub const fn in_flight(self) -> u16 {
+        Self::CAPACITY - self.available
+    }
+
+    /// True when at least one slot is open for a paced live `CELLS` frame.
+    pub const fn can_send(self) -> bool {
+        self.available > 0
+    }
+
+    /// Consumes one window slot (saturating at `0`) when a live non-`VIEW` `CELLS` frame (paced
+    /// or forced `FULL`) is sent. `VIEW` replies must not call this.
+    pub fn on_send(&mut self) {
+        self.available = self.available.saturating_sub(1);
+    }
+
+    /// Applies an accumulated `FRAME_ACK` count, saturating and capping at
+    /// [`CAPACITY`](Self::CAPACITY).
+    pub fn on_ack(&mut self, acked: u32) {
+        let count = u16::try_from(acked).unwrap_or(u16::MAX);
+        self.available = self.available.saturating_add(count).min(Self::CAPACITY);
+    }
+
+    /// Closes the window (`available = 0`) when the subscription enters the suspended state.
+    pub fn on_suspend(&mut self) {
+        self.available = 0;
+    }
+
+    /// Restores a full window (`available = CAPACITY`) when the subscription unsuspends.
+    pub fn on_unsuspend(&mut self) {
+        self.available = Self::CAPACITY;
+    }
+
+    /// Resets the window to full capacity (`available = CAPACITY`), e.g. ahead of a lag-resync
+    /// `FULL`.
+    pub fn reset(&mut self) {
+        self.available = Self::CAPACITY;
+    }
 }
 
 /// A whole `REPAINT` frame.
@@ -315,5 +398,89 @@ mod frame_ack_tests {
         assert_eq!(parse_frame_ack(&[1]), None);
         assert_eq!(parse_frame_ack(&[1, 0, 0]), None);
         assert_eq!(parse_frame_ack(&u16::MAX.to_le_bytes()), Some(u16::MAX));
+    }
+
+    #[test]
+    fn inflight_window_starts_full_and_saturates_at_zero_and_capacity() {
+        let mut w = InflightWindow::new();
+        assert_eq!(w, InflightWindow::default());
+        assert_eq!(w.available(), InflightWindow::CAPACITY);
+        assert_eq!(w.in_flight(), 0);
+        assert!(w.can_send());
+        assert_eq!(w.in_flight() + w.available(), InflightWindow::CAPACITY);
+
+        for sent in 1..=InflightWindow::CAPACITY {
+            w.on_send();
+            assert_eq!(w.in_flight(), sent);
+            assert_eq!(w.available(), InflightWindow::CAPACITY - sent);
+            assert_eq!(w.in_flight() + w.available(), InflightWindow::CAPACITY);
+            assert_eq!(w.can_send(), sent < InflightWindow::CAPACITY);
+        }
+
+        // Forced sends at zero window saturate at 0 without underflow.
+        w.on_send();
+        assert_eq!(w.available(), 0);
+        assert_eq!(w.in_flight(), InflightWindow::CAPACITY);
+        assert!(!w.can_send());
+
+        // Acks reopen slots up to CAPACITY and never exceed it.
+        w.on_ack(0);
+        assert_eq!(w.available(), 0);
+        w.on_ack(2);
+        assert_eq!(w.available(), 2);
+        assert_eq!(w.in_flight(), InflightWindow::CAPACITY - 2);
+        assert!(w.can_send());
+        w.on_ack(5);
+        assert_eq!(w.available(), InflightWindow::CAPACITY);
+        assert_eq!(w.in_flight(), 0);
+
+        // `with_available` clamps to CAPACITY and preserves the in_flight + available invariant.
+        for n in [0, 1, 2, InflightWindow::CAPACITY, InflightWindow::CAPACITY + 10, u16::MAX] {
+            let cw = InflightWindow::with_available(n);
+            assert_eq!(cw.available(), n.min(InflightWindow::CAPACITY));
+            assert_eq!(cw.in_flight() + cw.available(), InflightWindow::CAPACITY);
+            assert_eq!(cw.can_send(), cw.available() > 0);
+        }
+    }
+
+    #[test]
+    fn inflight_window_on_ack_handles_u32_max_without_overflow() {
+        for start in [InflightWindow::suspended(), InflightWindow::with_available(1), InflightWindow::new()] {
+            for acked in [u32::from(u16::MAX), u32::from(u16::MAX) + 1, u32::MAX] {
+                let mut w = start;
+                w.on_ack(acked);
+                assert_eq!(w.available(), InflightWindow::CAPACITY);
+                assert_eq!(w.in_flight(), 0);
+                assert!(w.can_send());
+                assert_eq!(w.in_flight() + w.available(), InflightWindow::CAPACITY);
+            }
+        }
+    }
+
+    #[test]
+    fn inflight_window_suspend_unsuspend_and_reset_transitions() {
+        let mut w = InflightWindow::suspended();
+        assert_eq!(w.available(), 0);
+        assert_eq!(w.in_flight(), InflightWindow::CAPACITY);
+        assert!(!w.can_send());
+        assert_eq!(w.in_flight() + w.available(), InflightWindow::CAPACITY);
+
+        w.on_unsuspend();
+        assert_eq!(w.available(), InflightWindow::CAPACITY);
+        assert_eq!(w.in_flight(), 0);
+        assert!(w.can_send());
+
+        w.on_send();
+        assert_eq!(w.available(), InflightWindow::CAPACITY - 1);
+        w.on_suspend();
+        assert_eq!(w.available(), 0);
+        assert_eq!(w.in_flight(), InflightWindow::CAPACITY);
+        assert!(!w.can_send());
+
+        w.reset();
+        assert_eq!(w.available(), InflightWindow::CAPACITY);
+        assert_eq!(w.in_flight(), 0);
+        assert!(w.can_send());
+        assert_eq!(w.in_flight() + w.available(), InflightWindow::CAPACITY);
     }
 }

@@ -165,8 +165,12 @@ pub fn decode_as(bytes: &[u8], major: u16) -> Result<Record, String> {
         return Err(format!("holder record format {maj}.{min}; this build reads {major}.x"));
     }
     let crc = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
-    let len = u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes")) as usize;
-    let body = bytes.get(HEAD..HEAD + len).ok_or("a truncated holder record")?;
+    let raw_len = u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes"));
+    let body = usize::try_from(raw_len)
+        .ok()
+        .and_then(|n| HEAD.checked_add(n))
+        .and_then(|end| bytes.get(HEAD..end))
+        .ok_or("a truncated holder record")?;
     if crc32(body) != crc {
         return Err("the holder record's CRC doesn't match: torn or corrupt".into());
     }
@@ -317,6 +321,17 @@ mod tests {
         let r11 = sample_v1_1();
         let b11 = encode(&r11);
         assert_eq!(decode(&b11).unwrap(), r11);
+    }
+
+    #[test]
+    fn crafted_overflowing_body_length_is_refused_as_truncated_without_panicking() {
+        let base = encode(&sample());
+        for bad_len in [u64::MAX, u64::MAX - 10, u64::MAX - (HEAD as u64) + 1] {
+            let mut crafted = base.clone();
+            crafted[16..24].copy_from_slice(&bad_len.to_le_bytes());
+            let err = decode(&crafted).expect_err(&format!("body length {bad_len:#x} must fail"));
+            assert!(err.contains("truncated"), "body length {bad_len:#x}: {err}");
+        }
     }
 
     fn sample_v1_1() -> Record {

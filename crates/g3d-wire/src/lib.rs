@@ -11,7 +11,7 @@ pub mod sanitize;
 
 pub use cells::*;
 pub use filter::QueryFilter;
-pub use frame::{Frame, FrameDecoder, FrameError, RepaintHead, encode_frame_ack, parse_frame_ack, ty};
+pub use frame::{Frame, FrameDecoder, FrameError, InflightWindow, RepaintHead, encode_frame_ack, parse_frame_ack, ty};
 pub use msg::*;
 pub use sanitize::{
     MAX_CLIENT_BYTES, MAX_LABEL_BYTES, is_disallowed_client_char, needs_client_sanitize, sanitize_client,
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(ev, Event::Clipboard { selection: "c".into(), text: "hi".into() });
         assert_eq!(encode_json(ty::EVENT, 7, &ev), v[11]);
 
-        // FRAME_ACK (1.14/1.15; renamed from CREDIT in 1.16)
+        // FRAME_ACK (1.14/1.15/1.16)
         let f = one_frame(&v[12]);
         assert_eq!((f.ty, f.stream), (ty::FRAME_ACK, 7));
         assert_eq!(parse_frame_ack(&f.payload), Some(1));

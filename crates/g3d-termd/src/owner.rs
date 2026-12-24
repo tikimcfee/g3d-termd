@@ -11,7 +11,7 @@ use crate::out::{ConnOut, Kind, SubShared, Wake, lossy_max};
 use crate::repaint;
 use crate::spawn;
 use crate::status::{self, Errors, SubStat, TermStats};
-use g3d_wire::frame::{self, REPAINT_FLAG_VIEW, RepaintHead, ty};
+use g3d_wire::frame::{self, InflightWindow, REPAINT_FLAG_VIEW, RepaintHead, ty};
 use g3d_wire::msg::*;
 use libghostty_vt::Terminal;
 use libghostty_vt::color::Rgb;
@@ -997,10 +997,10 @@ struct Sub {
     cells_baseline: crate::cells::CellsBaseline,
     /// (1.15/1.16) IO-level in-flight sliding window (`0..=CELLS_INFLIGHT_WINDOW`, W = 3) for a
     /// live `Mode::Cells` subscriber: starts at `CELLS_INFLIGHT_WINDOW` at subscribe, unsuspend,
-    /// and ahead of a lag-resync `FULL`; decremented via `saturating_sub(1)` on every live
-    /// non-`VIEW` `CELLS` frame sent (including forced `FULL`s); incremented by `count` capped at
-    /// `CELLS_INFLIGHT_WINDOW` on `FRAME_ACK(count)`; `VIEW` replies leave it unchanged.
-    cells_inflight_window: u16,
+    /// and ahead of a lag-resync `FULL`; decremented via `on_send` (`saturating_sub(1)`) on every
+    /// live non-`VIEW` `CELLS` frame sent (including forced `FULL`s); incremented via `on_ack`
+    /// capped at `CELLS_INFLIGHT_WINDOW` on `FRAME_ACK(count)`; `VIEW` replies leave it unchanged.
+    cells_inflight_window: InflightWindow,
     /// (1.15/1.16) Socket-accumulated `FRAME_ACK` counter (`Some` for `Mode::Cells`), drained by
     /// the owner thread via `swap(0, AcqRel)` in `drain_frame_acks`, `apply_suspend`, and
     /// `resync_drained`.
@@ -1288,13 +1288,6 @@ pub(crate) fn add_frame_ack(counter: &AtomicU32, count: u16) -> bool {
             Err(actual) => cur = actual,
         }
     }
-}
-
-/// (1.15/1.16) Applies a drained `AtomicU32` `FRAME_ACK` count to `cells_inflight_window`, capped
-/// at `CELLS_INFLIGHT_WINDOW`.
-fn apply_inflight_window(window: u16, acked: u32) -> u16 {
-    let count = u16::try_from(acked).unwrap_or(u16::MAX);
-    window.saturating_add(count).min(CELLS_INFLIGHT_WINDOW)
 }
 
 /// (1.15) Leading-edge continuous token bucket per `Mode::Cells` subscription: starts full at
@@ -1834,7 +1827,7 @@ impl Owner {
             {
                 let count = counter.swap(0, AcqRel);
                 if count > 0 && !s.is_suspended() {
-                    s.cells_inflight_window = apply_inflight_window(s.cells_inflight_window, count);
+                    s.cells_inflight_window.on_ack(count);
                     acked = true;
                 }
             }
@@ -1863,7 +1856,7 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_inflight_window > 0
+                && s.cells_inflight_window.can_send()
                 && s.cells_pace.is_ready(now)
                 && self.cells_sub_has_pending(s)
         })
@@ -1882,7 +1875,7 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_inflight_window > 0
+                && s.cells_inflight_window.can_send()
                 && self.cells_sub_has_pending(s)
                 && let Some(d) = s.cells_pace.due_in(now)
             {
@@ -1941,7 +1934,7 @@ impl Owner {
                 && s.view.is_none()
                 && !s.is_suspended()
                 && s.lag.is_none()
-                && s.cells_inflight_window > 0
+                && s.cells_inflight_window.can_send()
                 && self.cells_sub_has_pending(s)
         });
         waiting.then(|| max.saturating_sub(since.elapsed()))
@@ -2665,7 +2658,7 @@ impl Owner {
                 if let Some(counter) = &s.cells_frame_acks {
                     counter.swap(0, AcqRel);
                 }
-                s.cells_inflight_window = CELLS_INFLIGHT_WINDOW;
+                s.cells_inflight_window.reset();
                 s.cells_pace.reset(now);
                 s.cells_drop_hold = false;
             }
@@ -2888,7 +2881,7 @@ impl Owner {
             s.cells_frame_id = next_id;
             s.cells_baseline.clone_from(baseline);
             s.cells_sync_epoch = sync_epoch;
-            s.cells_inflight_window = s.cells_inflight_window.saturating_sub(1);
+            s.cells_inflight_window.on_send();
             s.cells_pace.consume_one(now);
             s.cells_drop_hold = false;
             true
@@ -2912,7 +2905,7 @@ impl Owner {
         for (i, s) in self.subs.iter().enumerate() {
             if s.mode == Mode::Cells && s.view.is_none() && !s.is_suspended() && s.lag.is_none() {
                 any_live = true;
-                if (force || (s.cells_inflight_window > 0 && s.cells_pace.is_ready(now)))
+                if (force || (s.cells_inflight_window.can_send() && s.cells_pace.is_ready(now)))
                     && self.cells_sub_has_pending(s)
                 {
                     eligible.push(i);
@@ -3303,7 +3296,7 @@ impl Owner {
             s.lag = None;
             s.cells_frame_id = 0;
             s.cells_baseline.reset();
-            s.cells_inflight_window = 0;
+            s.cells_inflight_window.on_suspend();
             s.cells_drop_hold = false;
             if let Some(counter) = &s.cells_frame_acks {
                 counter.swap(0, AcqRel);
@@ -3328,7 +3321,7 @@ impl Owner {
                     if let Some(counter) = &s.cells_frame_acks {
                         counter.swap(0, AcqRel);
                     }
-                    s.cells_inflight_window = CELLS_INFLIGHT_WINDOW;
+                    s.cells_inflight_window.on_unsuspend();
                     s.cells_pace.reset(now);
                     s.cells_drop_hold = false;
                 }
@@ -3767,9 +3760,9 @@ impl Owner {
                     cells_frame_id: 0,
                     cells_baseline: crate::cells::CellsBaseline::default(),
                     cells_inflight_window: if s.mode == Mode::Cells && !is_suspended {
-                        CELLS_INFLIGHT_WINDOW
+                        InflightWindow::new()
                     } else {
-                        0
+                        InflightWindow::suspended()
                     },
                     cells_frame_acks: frame_acks,
                     cells_pace: PaceBucket::new(pace_hz, self.pace_now()),
@@ -5814,7 +5807,7 @@ mod tests {
 
     #[test]
     fn sliding_window_frame_ack_accumulation_wakeup_edge_and_cap() {
-        use super::{CELLS_INFLIGHT_WINDOW, add_frame_ack, apply_inflight_window};
+        use super::{InflightWindow, add_frame_ack};
         use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
 
         let counter = AtomicU32::new(0);
@@ -5827,25 +5820,28 @@ mod tests {
         assert!(add_frame_ack(&counter, 2));
         assert_eq!(counter.swap(0, AcqRel), 2);
 
-        // Window math: starts at 3, saturates down to 0, adds up capped at CELLS_INFLIGHT_WINDOW (3).
-        let mut w = CELLS_INFLIGHT_WINDOW;
-        assert_eq!(w, 3);
-        w = w.saturating_sub(1);
-        w = w.saturating_sub(1);
-        w = w.saturating_sub(1);
-        assert_eq!(w, 0);
-        w = w.saturating_sub(1);
-        assert_eq!(w, 0);
-        w = apply_inflight_window(w, 2);
-        assert_eq!(w, 2);
-        w = apply_inflight_window(w, 5);
-        assert_eq!(w, CELLS_INFLIGHT_WINDOW);
+        // Window math: starts at 3, saturates down to 0, adds up capped at CAPACITY (3).
+        let mut w = InflightWindow::new();
+        assert_eq!(w.available(), 3);
+        w.on_send();
+        w.on_send();
+        w.on_send();
+        assert_eq!(w.available(), 0);
+        assert!(!w.can_send());
+        w.on_send();
+        assert_eq!(w.available(), 0);
+        w.on_ack(2);
+        assert_eq!(w.available(), 2);
+        w.on_ack(5);
+        assert_eq!(w.available(), InflightWindow::CAPACITY);
 
         // Saturating u32 protection: near-MAX counter never wraps to 0 on huge FRAME_ACK flood.
         let flood = AtomicU32::new(u32::MAX - 10);
         assert!(!add_frame_ack(&flood, u16::MAX));
         assert_eq!(flood.swap(0, AcqRel), u32::MAX);
-        assert_eq!(apply_inflight_window(0, u32::MAX), CELLS_INFLIGHT_WINDOW);
+        let mut drained = InflightWindow::suspended();
+        drained.on_ack(u32::MAX);
+        assert_eq!(drained.available(), InflightWindow::CAPACITY);
     }
 
     #[test]
@@ -5872,7 +5868,7 @@ mod tests {
         configure(&mut term, &fx, &meta, 80, 24, true).unwrap();
 
         let now = Instant::now();
-        let make_cells_sub = |conn: ConnId, window: u16, drop_hold: bool| Sub {
+        let make_cells_sub = |conn: ConnId, window: InflightWindow, drop_hold: bool| Sub {
             conn,
             client: format!("c{conn}"),
             out: ConnOut::new(),
@@ -5913,9 +5909,9 @@ mod tests {
             seq: 0,
             subs: vec![
                 // Sub A: previously dropped an oversized frame and is currently window-gated.
-                make_cells_sub(1, 0, true),
+                make_cells_sub(1, InflightWindow::suspended(), true),
                 // Sub B: open window and ready to flush immediately.
-                make_cells_sub(2, CELLS_INFLIGHT_WINDOW, false),
+                make_cells_sub(2, InflightWindow::new(), false),
             ],
             input: Vec::new(),
             modes: Modes::default(),
@@ -5979,7 +5975,7 @@ mod tests {
         );
 
         // Once Sub A receives FRAME_ACK (window opens), flushing delivers its frame.
-        owner.subs[0].cells_inflight_window = 1;
+        owner.subs[0].cells_inflight_window.on_ack(1);
         owner.flush_cells(false);
         assert_eq!(owner.subs[0].cells_frame_id, 1, "Sub A must recover once FRAME_ACK opens its window");
         assert!(!owner.cells_sub_has_pending(&owner.subs[0]));

@@ -598,8 +598,8 @@ impl Client {
         self.sock.write_all(&frame::encode(ty::INPUT, handle, bytes))
     }
 
-    /// (1.14; renamed from `credit` in 1.16) Sends `FRAME_ACK` for `handle`, acknowledging `count`
-    /// screen frames (`count >= 1`) to free slots in its in-flight sliding window.
+    /// (1.14/1.16) Sends `FRAME_ACK` for `handle`, acknowledging `count` screen frames
+    /// (`count >= 1`) to free slots in its in-flight sliding window.
     pub fn frame_ack(&mut self, handle: u32, count: u16) -> io::Result<()> {
         debug_assert!(count >= 1, "FRAME_ACK count must be >= 1");
         self.sock.write_all(&frame::encode_frame_ack(handle, count))

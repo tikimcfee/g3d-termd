@@ -1800,12 +1800,14 @@ the terminal's **owner thread**, and it does everything that touches the termina
      a saturating atomic add of `count as u32` and wakes the owner thread only on a `0 -> >0` edge
      (zero command allocation, zero channel traffic, and zero `publish_subs()` work even under a
      `FRAME_ACK` flood). Each `(terminal, cells subscriber)` tracks `cells_inflight_window`
-     (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`; initialized to `3` at subscribe, and reset to `3` after
-     draining `AtomicU32` on unsuspend and ahead of a lag-resync `FULL`). Incoming `FRAME_ACK(count)`
-     is drained via `swap(0, AcqRel)` before `flush_cells` and before `poll()` and adds into
-     `cells_inflight_window` capped at `3`. Every live non-`VIEW` `CELLS` frame sent — paced or
-     forced (`subscribe`, `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, final
-     screen before `exit`/`closed`) — decrements `cells_inflight_window` via `saturating_sub(1)`,
+     through `g3d_wire::InflightWindow` (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`; initialized to `3`
+     at subscribe via `InflightWindow::new()`, closed via `on_suspend()` / `empty()`, and restored
+     to `3` via `on_unsuspend()` / `reset()` after draining `AtomicU32` on unsuspend and ahead of
+     a lag-resync `FULL`). Incoming `FRAME_ACK(count)` is drained via `swap(0, AcqRel)` before
+     `flush_cells` and before `poll()` and applied via `InflightWindow::on_ack` (saturating and
+     capped at `3`). Every live non-`VIEW` `CELLS` frame sent — paced or forced (`subscribe`,
+     `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, final screen before
+     `exit`/`closed`) — consumes one slot via `InflightWindow::on_send` (saturating at `0`),
      while `VIEW` replies leave it unchanged.
   2. **Leading-edge token bucket (`pace_hz`, feature `pace`, 1.15):** each `mode: "cells"`
      subscription holds a continuous token bucket (`CELLS_BURST = 3.0`, starts full at `3.0`,

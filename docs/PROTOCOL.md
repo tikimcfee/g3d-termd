@@ -48,19 +48,18 @@ What is marked **(1.13)** is new in 1.13: a terminal's label, the display name p
 give it apart from its fixed `id` and its program's `title` (`set_label`, `create`'s `label`, `label`
 in `list`, the status document and `terminals_follow`, the `labeled` change, feature `label`).
 What is marked **(1.14)** is new in 1.14: client-driven frame-ack pacing for `mode: "cells"`
-(`FRAME_ACK` frame `0x04`, 0/1 slot per cells subscription,
-latest-wins flow refusing `flow: "block"`,
+(frame `0x04`, 0/1 slot per cells subscription, latest-wins flow refusing `flow: "block"`,
 per-subscriber delta baselines from one change record, daemon-side `DECSET 2026` hold bounded to
 1 s, and `unsupported` refusal for pre-1.14 `mode: "cells"` subscribes).
-What is marked **(1.15)** is new in 1.15: IO-level sliding-window `FRAME_ACK` (`W = 3`, up to three
-unacknowledged live `CELLS` frames in flight), leading-edge per-subscription `pace_hz` token-bucket
-pacing (`subscribe.pace_hz` `1..=1000`, default `60`, burst `3.0`, zero idle wakeups), and
-dynamic rate updates (`set_pace`, feature `pace`), keeping the `[1, 14]` minimum handshake gate for
-zero-downtime daemon-first rollout.
-What is marked **(1.16)** is new in 1.16: standardizes frame `0x04` as `FRAME_ACK`
-(`u16 count >= 1`, bit-identical on the wire) and aligns sliding-window naming on
-`CELLS_INFLIGHT_WINDOW` (`W = 3`) across the protocol spec and Rust crates, keeping the
-`[1, 14]` minimum handshake gate for zero-downtime compatibility with 1.15 peers.
+What is marked **(1.15)** is new in 1.15: IO-level sliding-window pacing on frame `0x04` (`W = 3`,
+up to three unacknowledged live `CELLS` frames in flight), leading-edge per-subscription `pace_hz`
+token-bucket pacing (`subscribe.pace_hz` `1..=1000`, default `60`, burst `3.0`, zero idle wakeups),
+and dynamic rate updates (`set_pace`, feature `pace`), keeping the `[1, 14]` minimum handshake gate
+for zero-downtime daemon-first rollout.
+What is marked **(1.16)** is new in 1.16: renames frame `0x04` (`u16 count >= 1`, identical wire
+bytes) to `FRAME_ACK` and aligns the sliding-window constant on `CELLS_INFLIGHT_WINDOW` (`W = 3`;
+see [Versions](#versions) for the pre-1.16 names), keeping the `[1, 14]` minimum handshake gate for
+zero-downtime compatibility with 1.14–1.15 peers.
 The daemon speaks all of 1.16 and announces `proto` `[1, 16]`.
 
 ## At a glance
@@ -1662,18 +1661,19 @@ No reply is sent. A payload whose length is not 2 bytes or whose `count` is `0` 
 `mode: "cells"` on this connection (unknown, unsubscribed, `raw`, or `none`) is silently ignored.
 
 Pacing rule (1.14; extended in 1.15 with IO sliding window `W = 3` and leading-edge `pace_hz`
-token bucket, feature `pace`; standardized in 1.16 as `FRAME_ACK` / `CELLS_INFLIGHT_WINDOW`):
+token bucket, feature `pace`):
 
 - **IO sliding window (`W = 3`, 1.15/1.16):** each `(terminal, cells subscriber)` tracks its open
-  in-flight window slots `cells_inflight_window` (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`), starting
-  at `3` at `subscribe`, and reset to `3` (after discarding any stale queued `FRAME_ACK` counts) on
-  unsuspend and ahead of a lag-resync `FULL`. Incoming `FRAME_ACK(count)` adds `count` into
-  `cells_inflight_window` capped at `3` (`cells_inflight_window.saturating_add(count).min(3)`).
-  Every live non-`VIEW` `CELLS` frame sent — paced deltas/FULLs and forced FULLs alike (`subscribe`,
-  `repaint`, `view` back to live, `resize`, lag resync, `unsuspend`, and the final screen before
-  `exit`/`closed`) — decrements `cells_inflight_window` via `saturating_sub(1)`. Forced frames do
-  not *wait* for window room or tokens, but they still consume both; `VIEW` (`FULL | VIEW`) replies
-  leave both `cells_inflight_window` and the token bucket untouched.
+  in-flight window slots `cells_inflight_window` (`0..=3`, `CELLS_INFLIGHT_WINDOW = 3`, owned by
+  `g3d_wire::InflightWindow`), starting at `3` at `subscribe`, and reset to `3` (after discarding
+  any stale queued `FRAME_ACK` counts) on unsuspend and ahead of a lag-resync `FULL`. Incoming
+  `FRAME_ACK(count)` adds `count` into `cells_inflight_window` capped at `3`
+  (`InflightWindow::on_ack`). Every live non-`VIEW` `CELLS` frame sent — paced deltas/FULLs and
+  forced FULLs alike (`subscribe`, `repaint`, `view` back to live, `resize`, lag resync,
+  `unsuspend`, and the final screen before `exit`/`closed`) — consumes one slot via
+  `InflightWindow::on_send` (saturating at `0`). Forced frames do not *wait* for window room or
+  tokens, but they still consume both; `VIEW` (`FULL | VIEW`) replies leave both
+  `cells_inflight_window` and the token bucket untouched.
 - **Leading-edge token bucket (`pace_hz`, 1.15):** each `mode: "cells"` subscription holds a
   continuous token bucket with burst capacity `3.0` (starting full at `3.0`, reset to `3.0` on
   unsuspend and lag resync), refilling continuously at `pace_hz` tokens/sec (`1..=1000`, default
@@ -2187,23 +2187,23 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
-- **1.16**: standardizes frame `0x04` as `FRAME_ACK` (`u16 count >= 1`, bit-identical on the
-  wire) and aligns the sliding-window constant/state on `CELLS_INFLIGHT_WINDOW` (`W = 3`) /
-  `cells_inflight_window` for uniform sliding-window ack terminology. Keeps the `[1, 14]`
-  minimum handshake gate for `mode: "cells"` so 1.15 and 1.16 peers interoperate with zero
-  downtime during rollout.
-- **1.15**: IO-level sliding-window `FRAME_ACK` (`W = 3`) and leading-edge `pace_hz` token-bucket
+- **1.16**: renames frame `0x04` from `CREDIT` to `FRAME_ACK` (`u16 count >= 1`, identical wire
+  bytes) and renames the sliding-window constant `CELLS_WINDOW_MAX` to `CELLS_INFLIGHT_WINDOW`
+  (`W = 3`) for uniform sliding-window ack terminology. Keeps the `[1, 14]` minimum handshake gate
+  for `mode: "cells"` so 1.14–1.16 peers interoperate with zero downtime during rollout.
+- **1.15**: IO-level sliding-window pacing (`W = 3`) and leading-edge `pace_hz` token-bucket
   pacing for `mode: "cells"` (feature `pace`, `set_pace` op, `subscribe.pace_hz` optional `1..=1000`
   default `60`; `0` or `> 1000` refused `bad_request` directing callers to `suspend` for `0 Hz`).
-  Upgrades per-subscription ack pacing from 0/1 to a `0..=3` sliding window (`CELLS_INFLIGHT_WINDOW = 3`)
-  accumulated atomically on `FRAME_ACK(count)` and decremented on every live non-`VIEW` `CELLS` frame
-  (forced `FULL`s included; `VIEW` untouched; reset to `3` after discarding stale queued acks on
-  unsuspend and lag resync), paired with a continuous token bucket (`CELLS_BURST = 3.0`) refilling
-  at `pace_hz` so idle keystrokes and 3-frame bursts send at `0 ms` while sustained floods coalesce
-  at `pace_hz` with zero idle wakeups. Keeps the `[1, 14]` minimum handshake check for `mode: "cells"`
-  for zero-downtime daemon-first rollout.
-- **1.14**: client-driven frame-ack pacing for `mode: "cells"` (`FRAME_ACK` frame `0x04`,
-  announced by `proto: [1, 14]`, no new `features` token):
+  Upgrades per-subscription ack pacing on frame `0x04` from 0/1 to a `0..=3` sliding window
+  (`W = 3`, `CELLS_INFLIGHT_WINDOW = 3` from 1.16) accumulated atomically on `FRAME_ACK(count)` and
+  decremented on every live non-`VIEW` `CELLS` frame (forced `FULL`s included; `VIEW` untouched;
+  reset to `3` after discarding stale queued acks on unsuspend and lag resync), paired with a
+  continuous token bucket (`CELLS_BURST = 3.0`) refilling at `pace_hz` so idle keystrokes and
+  3-frame bursts send at `0 ms` while sustained floods coalesce at `pace_hz` with zero idle
+  wakeups. Keeps the `[1, 14]` minimum handshake check for `mode: "cells"` for zero-downtime
+  daemon-first rollout.
+- **1.14**: client-driven frame-ack pacing for `mode: "cells"` (frame `0x04`, named `FRAME_ACK`
+  from 1.16, announced by `proto: [1, 14]`, no new `features` token):
   0/1 window slot per `(terminal, cells subscriber)` starting at `1` on subscribe, unsuspend, and
   ahead of a lag-resync `FULL`, set to `1` by `FRAME_ACK` (`u16 count >= 1`; bad length or `0` is
   `ERROR bad_frame`; non-cells/unknown handles ignored), and cleared to `0` by every live `CELLS`

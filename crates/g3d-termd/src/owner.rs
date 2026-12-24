@@ -2861,10 +2861,10 @@ impl Owner {
     }
 
     /// Single sender for live `CELLS` frames: queues the frame, updates `cells_frame_id`,
-    /// `cells_baseline`, and `cells_sync_epoch`, decrements `cells_inflight_window` via
-    /// `saturating_sub(1)`, and deducts `1.0` token floored at `0.0` (protocol 1.15/1.16: every
-    /// live non-`VIEW` `CELLS` frame sent — paced or forced `FULL` — consumes one window slot and
-    /// one pace token).
+    /// `cells_baseline`, and `cells_sync_epoch`, consumes one slot via
+    /// `cells_inflight_window.on_send()` (saturating at `0`), and deducts `1.0` token floored at
+    /// `0.0` (protocol 1.15/1.16: every live non-`VIEW` `CELLS` frame sent — paced or forced
+    /// `FULL` — consumes one window slot and one pace token).
     fn send_live_cells_frame(
         &mut self,
         i: usize,
@@ -3762,7 +3762,7 @@ impl Owner {
                     cells_inflight_window: if s.mode == Mode::Cells && !is_suspended {
                         InflightWindow::new()
                     } else {
-                        InflightWindow::suspended()
+                        InflightWindow::empty()
                     },
                     cells_frame_acks: frame_acks,
                     cells_pace: PaceBucket::new(pace_hz, self.pace_now()),
@@ -5807,7 +5807,7 @@ mod tests {
 
     #[test]
     fn sliding_window_frame_ack_accumulation_wakeup_edge_and_cap() {
-        use super::{InflightWindow, add_frame_ack};
+        use super::add_frame_ack;
         use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
 
         let counter = AtomicU32::new(0);
@@ -5820,28 +5820,10 @@ mod tests {
         assert!(add_frame_ack(&counter, 2));
         assert_eq!(counter.swap(0, AcqRel), 2);
 
-        // Window math: starts at 3, saturates down to 0, adds up capped at CAPACITY (3).
-        let mut w = InflightWindow::new();
-        assert_eq!(w.available(), 3);
-        w.on_send();
-        w.on_send();
-        w.on_send();
-        assert_eq!(w.available(), 0);
-        assert!(!w.can_send());
-        w.on_send();
-        assert_eq!(w.available(), 0);
-        w.on_ack(2);
-        assert_eq!(w.available(), 2);
-        w.on_ack(5);
-        assert_eq!(w.available(), InflightWindow::CAPACITY);
-
         // Saturating u32 protection: near-MAX counter never wraps to 0 on huge FRAME_ACK flood.
         let flood = AtomicU32::new(u32::MAX - 10);
         assert!(!add_frame_ack(&flood, u16::MAX));
         assert_eq!(flood.swap(0, AcqRel), u32::MAX);
-        let mut drained = InflightWindow::suspended();
-        drained.on_ack(u32::MAX);
-        assert_eq!(drained.available(), InflightWindow::CAPACITY);
     }
 
     #[test]
@@ -5909,7 +5891,7 @@ mod tests {
             seq: 0,
             subs: vec![
                 // Sub A: previously dropped an oversized frame and is currently window-gated.
-                make_cells_sub(1, InflightWindow::suspended(), true),
+                make_cells_sub(1, InflightWindow::empty(), true),
                 // Sub B: open window and ready to flush immediately.
                 make_cells_sub(2, InflightWindow::new(), false),
             ],

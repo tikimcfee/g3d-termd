@@ -298,9 +298,9 @@ impl InflightWindow {
         Self { available: Self::CAPACITY }
     }
 
-    /// Creates a closed window (`available == 0`), as used for a suspended or non-`cells`
-    /// subscription.
-    pub const fn suspended() -> Self {
+    /// Creates a zero-available window (`available == 0`), as used for non-`cells` subscriptions,
+    /// suspended subscriptions, or exhausted test fixtures.
+    pub const fn empty() -> Self {
         Self { available: 0 }
     }
 
@@ -445,7 +445,7 @@ mod frame_ack_tests {
 
     #[test]
     fn inflight_window_on_ack_handles_u32_max_without_overflow() {
-        for start in [InflightWindow::suspended(), InflightWindow::with_available(1), InflightWindow::new()] {
+        for start in [InflightWindow::empty(), InflightWindow::with_available(1), InflightWindow::new()] {
             for acked in [u32::from(u16::MAX), u32::from(u16::MAX) + 1, u32::MAX] {
                 let mut w = start;
                 w.on_ack(acked);
@@ -459,7 +459,7 @@ mod frame_ack_tests {
 
     #[test]
     fn inflight_window_suspend_unsuspend_and_reset_transitions() {
-        let mut w = InflightWindow::suspended();
+        let mut w = InflightWindow::empty();
         assert_eq!(w.available(), 0);
         assert_eq!(w.in_flight(), InflightWindow::CAPACITY);
         assert!(!w.can_send());

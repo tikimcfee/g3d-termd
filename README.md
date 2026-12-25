@@ -21,7 +21,7 @@ Needs Rust 1.96 or newer and `make` — 100% pure Rust, zero C or Zig toolchain.
 ```
 make                            # build g3d-termd + g3d, install into $G3D_BIN_DIR ($HOME/.local/bin)
 G3D_BIN_DIR=$PWD/bin make       # install somewhere else (a checkout that must not replace yours)
-make check                      # fmt, clippy (with and without test hooks), cargo test
+make check                      # xtask check: fmt, clippy (with and without test hooks), doc-refs, cargo test
 ```
 
 Installing copies each binary beside the old one and renames it over, so a running daemon keeps
@@ -80,7 +80,7 @@ crates/
   g3d-hold/       the holder: PTY fds, spawning, reaping, the screen store, brain supervision
   g3d-termd/      the daemon binary: the holder's entry and the brain
   g3d/            the client binary and library
-  xtask/          what `make` runs: the release build and install, and the third-party notices
+  xtask/          workspace automation (`make` targets & tooling): check, doc-refs, bench, verify-deep, release, notices
 ```
 
 ## Licence

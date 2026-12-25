@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "This repository's release build, install, and third-party notices (the Makefile's targets)"
+description = "This repository's workspace checks, doc-ref audits, benchmarks, deep fuzz, release builds, and third-party notices"
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

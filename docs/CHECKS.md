@@ -3,14 +3,30 @@
 Every check runs from the repository root. The full gate, in order:
 
 ```
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-targets --features g3d-termd/test-hooks -- -D warnings
-cargo test --workspace --features g3d-termd/test-hooks
+cargo run -p xtask -- check        # fmt, clippy x2, doc-refs, cargo test (--clean adds git check)
 G3D_BIN_DIR=$PWD/bin make          # a release build, installed into ./bin (not your PATH)
 ```
 
-`make check` runs the first four. A test daemon never shares a namespace or socket with a live
+`make check` invokes `cargo run -q --locked -p xtask -- check`, which runs in order:
+
+1. `cargo fmt --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo clippy --workspace --all-targets --features g3d-termd/test-hooks -- -D warnings`
+4. `xtask doc-refs` (verifies backticked repo paths in `README.md`, `AGENTS.md`, and `docs/*.md`,
+   `docs/PROTOCOL.md` `ENGINE`/`PROTO` parity, and verbatim embedded NOTICE/licence files)
+5. `cargo test --workspace --features g3d-termd/test-hooks` (defaulting `RUST_TEST_THREADS=4` when unset)
+
+Additional `xtask` verification tools:
+
+- `cargo run -p xtask -- doc-refs` — run the documentation and embedded NOTICE audit standalone.
+- `cargo run -p xtask -- bench [--save FILE] [--compare BASELINE]` — run `g3d-vt` `baseline_bench`,
+  `g3d-termd` `bench_extract_cells`, and release binary size measurements, failing loud on any
+  steady-state VT allocation (`allocs/MB > 0`) or binary growth past `--max-binary-growth-pct`.
+- `cargo run -p xtask -- verify-deep --seeds N` — run `g3d-vt`'s release `frozen_goldens` fuzz
+  suites (snapshot restore, `format_rows` VT repaint, and `resize_tracking_rows` anchors) with
+  `G3D_VT_FUZZ_SEEDS=N`.
+
+A test daemon never shares a namespace or socket with a live
 one: each test starts its own on a private socket under `CARGO_TARGET_TMPDIR`. A daemon you start
 by hand for a test gets a scratch directory and namespace of its own:
 `G3D_TERMD_DIR=/tmp/<short> g3d-termd --ns <name> …` (or `g3d --ns <name> …` with the same

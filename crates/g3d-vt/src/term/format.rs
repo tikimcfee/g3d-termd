@@ -291,11 +291,11 @@ fn format_row_vt(
     // row, omit that trailing spacer so the next row's wide character naturally triggers autowrap
     // at the margin.
     let mut end = cells.len();
-    if opts.drop_trailing_spacer
+    let dropped_spacer = opts.drop_trailing_spacer
         && end > 0
         && cells[end - 1].wide_tag() == WideTag::WideSpacerHead
-        && cells[end - 1].style_id == 0
-    {
+        && cells[end - 1].style_id == 0;
+    if dropped_spacer {
         end -= 1;
     } else if opts.trim {
         while end > 0 {
@@ -361,7 +361,7 @@ fn format_row_vt(
                     }
                 }
                 let run = run_end - x;
-                let need_margin_space = opts.will_soft_wrap && run_end == end;
+                let need_margin_space = opts.will_soft_wrap && !dropped_spacer && run_end == end;
                 let cuf_len = if need_margin_space { run - 1 } else { run };
                 if x == 0 && opts.entered_pending_wrap && cuf_len > 0 {
                     materialize_pending_wrap(cur_style, cur_link, true, out);
@@ -394,7 +394,7 @@ fn format_row_vt(
                     }
                 }
                 let run = run_end - x;
-                let need_margin_space = opts.will_soft_wrap && run_end == end;
+                let need_margin_space = opts.will_soft_wrap && !dropped_spacer && run_end == end;
                 let ech_len = if need_margin_space { run - 1 } else { run };
                 if x == 0 && opts.entered_pending_wrap && ech_len > 0 {
                     materialize_pending_wrap(cur_style, cur_link, false, out);
@@ -409,7 +409,7 @@ fn format_row_vt(
                 }
                 if ech_len > 0 {
                     push_ech(ech_len, out);
-                    if run_end < end || need_margin_space {
+                    if run_end < end || need_margin_space || dropped_spacer {
                         push_cuf(ech_len, out);
                     }
                 }

@@ -2550,7 +2550,7 @@ ours.
 ## Build and vendoring
 
 - **100% pure Rust, zero second toolchain.** `g3d-termd` uses the workspace's own `#![forbid(unsafe_code)]`
-  `crates/g3d-vt` and `crates/glyph-unicode` crates — no Zig, no C FFI, no `vendor/` download step,
+  `crates/g3d-vt` and `crates/glyph-unicode` crates — no Zig, no C FFI, no vendored download step,
   and zero git dependencies (`deny.toml` sets `allow-git = []`).
 - **`git clone && make` needs no setup step.** `make` builds `g3d-termd` and `g3d` (release, no
   test hooks, machine-path remapping verified by `crates/xtask/src/release.rs`) and installs them
@@ -2596,24 +2596,30 @@ A build could need only Rust, no Zig and no libghostty source, by linking a pinn
 ## Workspace layout
 
 ```
-Cargo.toml              workspace: members crates/*, shared versions, libghostty pin
-Makefile                `make`: build g3d-termd + g3d, install into G3D_BIN_DIR
+Cargo.toml              workspace: members crates/*, shared versions, pure-Rust dependencies
+Makefile                `make`: build g3d-termd + g3d, install into G3D_BIN_DIR; `make check`
 docs/                   PROTOCOL.md, DESIGN.md, MACOS.md, CHECKS.md
+notices/                verbatim third-party licence texts (Ghostty MIT, Hoehrmann MIT, Unicode-3.0)
 crates/
-  g3d-wire/             the protocol: frame codec, op/event types, the query filter.
-                        No I/O, no libghostty. Packed-cell types would join it.
-  g3d-hold/             the holder: PTY fds, spawning, reaping, the fd store, brain
-                        supervision. rustix, libc, g3d-wire's frame codec, serde_json.
-  g3d-termd/            the binary: holder entry (g3d-hold), and the brain (owner
-                        threads, libghostty, the socket server, status)
-  g3d/                  the client library and binary: attach, watch, ls, new, send, key,
+  glyph-unicode/        zero-dependency Unicode 15.1.0 display-width & UAX #29 grapheme tables
+  g3d-vt/               pure-Rust, zero-I/O VT emulator core (`#![forbid(unsafe_code)]`): parser,
+                        8 B cell PageRing, engine row_id/row_gen, modes, SGR, OSC, reflow,
+                        formatter, binary snapshot codec, frozen goldens, and baseline bench
+  g3d-wire/             the protocol: frame codec, op/event types, packed-cell types, and query
+                        filter. No I/O, no g3d-vt.
+  g3d-hold/             the holder: PTY fds, spawning, reaping, the fd store, brain supervision.
+                        rustix, libc, g3d-wire's frame codec, serde_json.
+  g3d-termd/            the binary: holder entry (g3d-hold), and the brain (owner threads,
+                        g3d-vt, packed-cells encoder, the socket server, status)
+  g3d/                  the client library and binary: attach, watch, ls, new, rename, send, key,
                         paste, mouse, capture, kill, status, upgrade, stop
-  xtask/                what `make` runs: vendor/ (libghostty-vt + Zig, verified), the release
-                        build and install, the third-party notices
+  xtask/                workspace automation (`make` targets and dev tooling): check, doc-refs,
+                        bench, verify-deep, release build/install, arm64 cross-build, and notices
 ```
 
-Clients in other repositories depend on `g3d` and `g3d-wire` by git rev. A packed-cells encoder
-would go in `g3d-termd` and its types in `g3d-wire`.
+Clients in other repositories depend on `g3d` and `g3d-wire` by git rev. The packed-cells encoder
+lives in `g3d-termd` (`crates/g3d-termd/src/cells.rs`) and its wire types live in `g3d-wire`
+(`crates/g3d-wire/src/cells.rs`).
 
 ## S1 gates
 

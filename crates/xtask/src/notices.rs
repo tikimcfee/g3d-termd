@@ -18,7 +18,7 @@ const THIN_RULE: &str = "-------------------------------------------------------
 
 /// Embedded pure-Rust third-party notice entries bundled into every release:
 /// `(heading, relative paths from repo root)`.
-const EMBEDDED_NOTICES: &[(&str, &[&str])] = &[
+pub(crate) const EMBEDDED_NOTICES: &[(&str, &[&str])] = &[
     (
         "g3d-vt (Ghostty & Makepad MIT-licensed VT algorithms; Hoehrmann UTF-8 DFA)",
         &["crates/g3d-vt/NOTICE", "notices/ghostty/LICENSE", "notices/uucode/LICENSE_Bjoern_Hoehrmann"],

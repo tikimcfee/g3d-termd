@@ -27,8 +27,9 @@ crates/
                       the socket server, status, env, keys, paste, mouse, cells, repaint)
     tests/            integration tests, each against a private daemon (tests/common/)
   g3d/                client library (client, start, paths) + the `g3d` binary
-  xtask/              what the Makefile's targets run: release build and install, and the
-                      third-party notices. Tooling here is Rust: no shell scripts
+  xtask/              workspace automation (`make` targets & dev tools): check, doc-refs, bench,
+                      verify-deep, release build/install, arm64 cross-build, third-party notices.
+                      Tooling here is Rust: no shell scripts
 notices/              verbatim third-party licence texts (Ghostty MIT, Hoehrmann MIT, Unicode-3.0)
 about.toml, about.hbs the licences `make notices` accepts, and the notices' template
 deny.toml             what `make audit` holds the locked graph to (zero git dependencies)
@@ -45,6 +46,16 @@ to the wire or to those crates' public API is a change for them too.
 ## How to test
 
 From the repository root (`docs/CHECKS.md` has what each suite covers):
+
+```
+make check                         # runs `xtask check` (fmt, clippy x2, doc-refs, test)
+cargo run -p xtask -- check --clean
+cargo run -p xtask -- doc-refs
+cargo run -p xtask -- bench --save /tmp/bench.json
+cargo run -p xtask -- verify-deep --seeds 2000
+```
+
+Or run the individual cargo gates directly:
 
 ```
 cargo fmt --check

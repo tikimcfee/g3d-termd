@@ -402,9 +402,46 @@ fn frozen_goldens_match_all_53_libghostty_certified_cases() {
     assert_eq!(checked, 53, "expected all 53 frozen goldens");
 }
 
+fn fuzz_seeds(default: u64) -> u64 {
+    match std::env::var("G3D_VT_FUZZ_SEEDS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            assert!(!trimmed.is_empty(), "G3D_VT_FUZZ_SEEDS must be a positive integer, got empty string");
+            let n: u64 =
+                trimmed.parse().unwrap_or_else(|e| panic!("G3D_VT_FUZZ_SEEDS={trimmed:?} is not a valid u64: {e}"));
+            assert!(n > 0, "G3D_VT_FUZZ_SEEDS must be >= 1");
+            n
+        }
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => panic!("G3D_VT_FUZZ_SEEDS is not valid UTF-8: {e}"),
+    }
+}
+
+struct FuzzRng(u64);
+
+impl FuzzRng {
+    fn from_seed(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
 /// Live-vs-restored snapshot differential suite (`V1`, `V2`, `V8`): proves restored screens match
 /// live screens across all erase ops (`2J/K/J/2K/1K/22J`), scroll recycling (`sb=0` & `sb>0`),
-/// wide-char overwrites, `REP` (`CSI n b`), and 200 randomized continued-feeding + resize seeds.
+/// wide-char overwrites, `REP` (`CSI n b`), and randomized continued-feeding + resize seeds
+/// (default 200; overridable via `G3D_VT_FUZZ_SEEDS` / `xtask verify-deep --seeds N`).
 #[test]
 fn snapshot_restore_matches_live_across_erases_scroll_wide_rep_and_resize_fuzz() {
     let mk = |cols: usize, rows: usize, sb: usize, bytes: &[u8]| {
@@ -464,21 +501,7 @@ fn snapshot_restore_matches_live_across_erases_scroll_wide_rep_and_resize_fuzz()
         assert_eq!(snapshot_g3d(&b, 20, 2), snapshot_g3d(&a, 20, 2), "REP after restore");
     }
 
-    // 4. 200-seed randomized live-vs-restored continued feeding + resize + ED 22 fuzz (V1/V2/V8).
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
-        }
-    }
+    // 4. Randomized live-vs-restored continued feeding + resize + ED 22 fuzz (V1/V2/V8).
     let ops: &[&[u8]] = &[
         b"abc",
         b"0123456789",
@@ -503,8 +526,9 @@ fn snapshot_restore_matches_live_across_erases_scroll_wide_rep_and_resize_fuzz()
         b"\x1b[?2027h",
         b"\x1b]8;;https://ex.test/1\x07L\x1b]8;;\x07",
     ];
-    for seed in 1..=200u64 {
-        let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let seeds = fuzz_seeds(200);
+    for seed in 1..=seeds {
+        let mut r = FuzzRng::from_seed(seed);
         let cols = 3 + r.below(24);
         let rows = 2 + r.below(8);
         let sbk = [0usize, 5, 40][r.below(3)];
@@ -537,6 +561,7 @@ fn snapshot_restore_matches_live_across_erases_scroll_wide_rep_and_resize_fuzz()
             "post-restore resize mismatch on seed {seed}"
         );
     }
+    println!("snapshot_restore_fuzz: verified {seeds} seeds");
 }
 
 /// Crafted snapshot validation (`V3`): rejects oversized cell counts (OOM amplification),
@@ -826,6 +851,20 @@ fn format_rows_vt_preserves_unwritten_empty_cells_and_bce_and_soft_wraps() {
     assert_eq!(r5.cells()[0].content, u32::from('你'));
     assert_eq!(dst.primary.cursor.x, 2);
     assert_eq!(dst.primary.cursor.y, 5);
+
+    // Dropped trailing `WideSpacerHead` preceded by an unwritten cell (both default and BCE):
+    // col `cols - 2` must stay `content == 0` instead of becoming a literal `0x20` margin space.
+    for input in ["abc\x1b[C\u{6F22}".as_bytes(), "abc\x1b[44m\x1b[X\x1b[C\x1b[0m\u{6F22}".as_bytes()] {
+        let mut s_term = Terminal::with_scrollback(5, 2, 0);
+        Stream::new().process(input, &mut s_term);
+        let vt = format_rows(&s_term, 0, 1, FormatOptions::vt(false, true, FormatExtras::ALL));
+        let mut d_term = Terminal::with_scrollback(5, 2, 0);
+        Stream::new().process(&vt, &mut d_term);
+        assert_eq!(snapshot_g3d(&d_term, 5, 2), snapshot_g3d(&s_term, 5, 2));
+        assert_eq!(d_term.primary.viewport_row(0).cells()[3].content, 0);
+        assert!(d_term.primary.viewport_row(0).wrapped());
+        assert_eq!(d_term.primary.viewport_row(1).cells()[0].content, u32::from('漢'));
+    }
 }
 
 /// Regression (`D1`): when a soft-wrapped row leaves the viewer in `pending_wrap`, a continuation
@@ -931,4 +970,254 @@ fn byte_budget_clamped_widen_and_zero_cap_prunes_scrollback_for_snapshot_decode(
         let (decoded, _) = decode_snapshot(&snap, 4096).expect("zero-cap snapshot must decode");
         assert_eq!(snapshot_g3d(&decoded, 200, 10), snapshot_g3d(&term, 200, 10));
     }
+}
+
+/// Seeded `format_rows` VT repaint roundtrip fuzz (default 50 seeds; scaled by `G3D_VT_FUZZ_SEEDS`
+/// / `xtask verify-deep --seeds N`): proves that formatting any randomized active screen with
+/// `FormatOptions::vt(false, true, FormatExtras::ALL)` and replaying into a fresh viewer reproduces
+/// cells, styles, hyperlinks, soft-wrap flags, unwritten empty cells (`content == 0`), cursor,
+/// modes, mouse tracking/format, and OSC 7 pwd identically.
+#[test]
+fn format_rows_vt_repaint_roundtrip_fuzz() {
+    let base_ops: &[&[u8]] = &[
+        b"abc",
+        b" ",
+        b"0123456789xyz",
+        "漢字".as_bytes(),
+        "你".as_bytes(),
+        "e\u{0301}".as_bytes(),
+        b"\r\n",
+        b"\r",
+        b"\x08",
+        b"\x1b[H",
+        b"\x1b[2C",
+        b"\x1b[3C",
+        b"\x1b[2;3H",
+        b"\x1b[1;31mR\x1b[0m",
+        b"\x1b[3;4:3;38;2;200;100;50;58:5:9mU\x1b[0m",
+        b"\x1b[44m\x1b[2X\x1b[0m",
+        b"\x1b[42m\x1b[K\x1b[0m",
+        b"\x1b[K",
+        b"\x1b[1K",
+        b"\x1b[2K",
+        b"\x1b[2J",
+        b"\x1b[J",
+        b"\x1b[1L",
+        b"\x1b[1M",
+        b"\x1b[2@",
+        b"\x1b[2P",
+        b"\x1b]8;;https://ex.test/a\x07L\x1b]8;;\x07",
+        b"\x1b]7;file://host/work\x1b\\",
+        b"\x1b[?2004h",
+        b"\x1b[?2004l",
+        b"\x1b[?1h",
+        b"\x1b[?1l",
+        b"\x1b[?25l",
+        b"\x1b[?25h",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"\x1b[?7l",
+        b"\x1b[?7h",
+        b"\x1b[?1000h",
+        b"\x1b[?1002h",
+        b"\x1b[?1003h",
+        b"\x1b[?1006h",
+        b"\x1b[?1000l",
+        b"\x1b[>5u",
+        b"\x1b[<u",
+        b"\x1b[>4;2m",
+        b"\x1b[4 q",
+        b"\x1b[2 q",
+    ];
+    let zwj_op: &[u8] = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".as_bytes();
+
+    let seeds = fuzz_seeds(50);
+    for seed in 1..=seeds {
+        let mut r = FuzzRng::from_seed(seed ^ 0x5A5A_A5A5_1234_5678);
+        let cols = 4 + r.below(28);
+        let rows = 2 + r.below(10);
+        let sbk = [0usize, 10, 40][r.below(3)];
+        let grapheme_mode = r.below(2) == 1;
+
+        let mut src = Terminal::with_scrollback(cols, rows, sbk);
+        let mut stream = Stream::new();
+        if grapheme_mode {
+            stream.process(b"\x1b[?2027h", &mut src);
+        }
+        let mut payload = Vec::new();
+        let steps = 25 + r.below(35);
+        for _ in 0..steps {
+            if grapheme_mode && r.below(12) == 0 {
+                payload.extend_from_slice(zwj_op);
+            } else {
+                payload.extend_from_slice(base_ops[r.below(base_ops.len())]);
+            }
+        }
+        stream.process(&payload, &mut src);
+
+        let total = src.screen().total_rows();
+        let vt = format_rows(&src, total - src.rows(), total - 1, FormatOptions::vt(false, true, FormatExtras::ALL));
+        let mut dst = Terminal::with_scrollback(cols, rows, sbk);
+        Stream::new().process(&vt, &mut dst);
+
+        dst.primary.assert_invariants();
+        dst.alternate.assert_invariants();
+        assert_eq!(
+            snapshot_g3d(&dst, cols as u16, rows as u16),
+            snapshot_g3d(&src, cols as u16, rows as u16),
+            "format_rows VT repaint mismatch on seed {seed} ({cols}x{rows}, sb={sbk}, 2027={grapheme_mode})"
+        );
+        assert_eq!(dst.mouse_tracking, src.mouse_tracking, "mouse_tracking mismatch on seed {seed}");
+        assert_eq!(dst.mouse_format, src.mouse_format, "mouse_format mismatch on seed {seed}");
+        assert_eq!(dst.pwd, src.pwd, "pwd mismatch on seed {seed}");
+
+        // Verify unwritten empty cells (`content == 0`, default or bg-only style, no hyperlink)
+        // remain unwritten on every viewport row, except the rightmost column of a soft-wrapped
+        // non-last row where VT replay must print a margin space to arm `pending_wrap`.
+        for y in 0..rows {
+            let sr = src.screen().viewport_row(y);
+            let dr = dst.screen().viewport_row(y);
+            for x in 0..cols {
+                let sc = sr.cells()[x];
+                let margin_wrap = sr.wrapped() && y + 1 < rows && x + 1 == cols;
+                let st = sr.style(sc.style_id);
+                let default_or_bg_only = sc.style_id == 0
+                    || (st.fg_color == StyleColor::None
+                        && st.underline_color == StyleColor::None
+                        && st.flags == StyleFlags(0)
+                        && st.bg_color != StyleColor::None);
+                if sc.wide_tag() == WideTag::Narrow
+                    && sc.content == 0
+                    && !sc.has_hyperlink()
+                    && default_or_bg_only
+                    && !margin_wrap
+                {
+                    assert_eq!(
+                        dr.cells()[x].content,
+                        0,
+                        "seed {seed} row {y} col {x} ({cols}x{rows}, wrapped={}) turned unwritten cell into 0x{:x}",
+                        sr.wrapped(),
+                        dr.cells()[x].content
+                    );
+                }
+            }
+        }
+    }
+    println!("format_rows_vt_repaint_roundtrip_fuzz: verified {seeds} seeds");
+}
+
+/// Seeded `resize_tracking_rows` anchor fuzz (default 50 seeds; scaled by `G3D_VT_FUZZ_SEEDS` /
+/// `xtask verify-deep --seeds N`): exercises fixed-row and byte-budget scrollback, reflow (`?7h`)
+/// and clamped (`?7l`) resizes, multi-step shrink/widen sequences, null/bogus anchors, monotonic
+/// surviving-anchor ordering, scrollback cap invariants, and post-resize snapshot roundtrips.
+#[test]
+fn resize_tracking_rows_anchor_fuzz() {
+    let seeds = fuzz_seeds(50);
+    for seed in 1..=seeds {
+        let mut r = FuzzRng::from_seed(seed ^ 0xA1B2_C3D4_E5F6_0718);
+        let cols = 4 + r.below(32);
+        let rows = 2 + r.below(10);
+        let use_byte_budget = r.below(2) == 1;
+        let mut term = if use_byte_budget {
+            let mut t = Terminal::new(cols, rows);
+            let budget = [512usize, 2_048, 8_192, 32_768][r.below(4)];
+            t.set_scrollback_max_bytes(budget);
+            t
+        } else {
+            let sbk = [0usize, 5, 25, 100][r.below(4)];
+            Terminal::with_scrollback(cols, rows, sbk)
+        };
+        let mut stream = Stream::new();
+
+        let lines = 15 + r.below(50);
+        for i in 0..lines {
+            let extra = r.below(45);
+            let mut line = format!("\x1b[3{}mL{i:03}:", (i % 7) + 1);
+            for j in 0..extra {
+                if j % 9 == 4 {
+                    line.push('漢');
+                } else {
+                    line.push((b'a' + ((i + j) % 26) as u8) as char);
+                }
+            }
+            line.push_str("\x1b[0m\r\n");
+            stream.process(line.as_bytes(), &mut term);
+        }
+
+        if r.below(3) == 0 {
+            stream.process(b"\x1b[?7l", &mut term);
+        }
+        if r.below(4) == 0 {
+            stream.process(b"\x1b[?1049hALT\r\n", &mut term);
+        }
+
+        let total = term.primary.total_rows();
+        let mut indices: Vec<usize> = [0, total / 4, total / 2, (total * 3) / 4, total.saturating_sub(rows), total - 1]
+            .into_iter()
+            .map(|idx| idx.min(total - 1))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut anchors = vec![0u64, u64::MAX - 1];
+        for &idx in &indices {
+            anchors.push(term.primary.screen_row(idx).row_id());
+        }
+
+        let mut cur_c = cols;
+        let mut cur_r = rows;
+        let mut resized_once = false;
+        for step in 0..3 {
+            let nc = 2 + r.below(46);
+            let nr = 1 + r.below(16);
+            if step == 1 && r.below(2) == 0 {
+                stream.process(b"\x1b[?7h", &mut term);
+            }
+            let changed = nc != cur_c || nr != cur_r;
+            term.resize_tracking_rows(nc, nr, &mut anchors);
+            cur_c = nc;
+            cur_r = nr;
+            resized_once |= changed;
+
+            term.primary.assert_invariants();
+            term.alternate.assert_invariants();
+            assert!(
+                term.primary.scrollback_len() <= term.primary.max_scrollback,
+                "seed {seed} step {step}: scrollback {} > max {}",
+                term.primary.scrollback_len(),
+                term.primary.max_scrollback
+            );
+            assert_eq!(anchors[0], 0, "seed {seed} step {step}: null anchor must stay 0");
+            if resized_once {
+                assert_eq!(anchors[1], 0, "seed {seed} step {step}: bogus anchor must resolve to 0");
+            }
+
+            let mut last_pos: Option<usize> = None;
+            for (k, &id) in anchors[2..].iter().enumerate() {
+                if id == 0 {
+                    continue;
+                }
+                let pos = term
+                    .primary
+                    .find_row_id(id)
+                    .unwrap_or_else(|| panic!("seed {seed} step {step} anchor[{k}]={id} missing from primary screen"));
+                if let Some(prev) = last_pos {
+                    assert!(
+                        pos >= prev,
+                        "seed {seed} step {step}: anchor order inverted ({prev} -> {pos}) for anchor[{k}]={id}"
+                    );
+                }
+                last_pos = Some(pos);
+            }
+        }
+
+        let snap = encode_snapshot(&term, &stream);
+        let (decoded, _) = decode_snapshot(&snap, 4096)
+            .unwrap_or_else(|e| panic!("seed {seed}: post-resize snapshot decode failed: {e}"));
+        assert_eq!(
+            snapshot_g3d(&decoded, cur_c as u16, cur_r as u16),
+            snapshot_g3d(&term, cur_c as u16, cur_r as u16),
+            "seed {seed}: post-resize snapshot mismatch"
+        );
+    }
+    println!("resize_tracking_rows_anchor_fuzz: verified {seeds} seeds");
 }

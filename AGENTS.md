@@ -2,7 +2,8 @@
 
 termd is a terminal multiplexer daemon: `g3d-termd` holds PTYs, process trees and one
 pure-Rust `g3d-vt` emulator per terminal; `g3d` is its client; `docs/PROTOCOL.md` is the public
-wire. 100% pure Rust (zero Zig/C toolchain), Linux and macOS. Read `docs/DESIGN.md` before
+wire. Native builds are 100% pure Rust (zero Zig/C toolchain) on Linux and macOS (`make arm64`
+optionally uses `cargo-zigbuild` for static Linux arm64 cross-builds). Read `docs/DESIGN.md` before
 changing a subsystem; it names the section each part is designed in.
 
 ## Layout
@@ -32,7 +33,8 @@ notices/              verbatim third-party licence texts (Ghostty MIT, Hoehrmann
 about.toml, about.hbs the licences `make notices` accepts, and the notices' template
 deny.toml             what `make audit` holds the locked graph to (zero git dependencies)
 docs/                 PROTOCOL.md (public), DESIGN.md, MACOS.md, CHECKS.md
-Makefile              `make` = release build + install into G3D_BIN_DIR; `make check`;
+Makefile              `make` = release build + install into G3D_BIN_DIR; `make arm64` = static
+                      Linux arm64 cross-build into bin/linux-arm64; `make check`;
                       `make notices`; `make audit`
 ```
 

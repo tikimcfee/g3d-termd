@@ -109,6 +109,7 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
 
     let mut cur_style = Style::default();
     let mut cur_link: u32 = 0;
+    let mut in_pending_wrap = false;
 
     screen.for_each_screen_row(start_y, end_y, |sy, row| {
         let is_last = sy == end_y;
@@ -133,9 +134,12 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
                 format_row_vt(
                     term,
                     &row,
-                    trim_row,
-                    will_soft_wrap,
-                    drop_trailing_spacer,
+                    RowVtOpts {
+                        trim: trim_row,
+                        entered_pending_wrap: in_pending_wrap,
+                        will_soft_wrap,
+                        drop_trailing_spacer,
+                    },
                     &mut cur_style,
                     &mut cur_link,
                     &mut out,
@@ -152,6 +156,7 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
                     }
                     out.push_str("\r\n");
                 }
+                in_pending_wrap = will_soft_wrap;
             }
         }
     });
@@ -229,13 +234,53 @@ fn push_cuf(n: usize, out: &mut String) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct RowVtOpts {
+    trim: bool,
+    /// The previous row ended via soft autowrap (`will_soft_wrap`), leaving the viewer's cursor
+    /// parked at `(cols - 1, prev_row)` with `pending_wrap = true`.
+    entered_pending_wrap: bool,
+    /// This row is soft-wrapped into the next emitted row (`opts.unwrap && soft_wrap && !is_last`),
+    /// so the caller will not emit `\r\n` after it; this row must finish at `(cols - 1)` with
+    /// `pending_wrap = true`.
+    will_soft_wrap: bool,
+    /// Drop a trailing default-styled `WideSpacerHead` because the next emitted row starts with
+    /// a `WideTag::Wide` cell that will naturally trigger autowrap at the margin.
+    drop_trailing_spacer: bool,
+}
+
+fn push_ech(n: usize, out: &mut String) {
+    if n == 1 {
+        out.push_str("\x1b[X");
+    } else if n > 1 {
+        let _ = write!(out, "\x1b[{n}X");
+    }
+}
+
+/// When the viewer enters a row in `pending_wrap` from the previous soft-wrapped row, CUF/ECH/CRLF
+/// would clear `pending_wrap` without advancing onto the continuation row (clobbering the previous
+/// row's last cell or shifting all subsequent rows up by one). Printing one default-styled space
+/// fires autowrap onto `(0, cur_row)` while preserving `prev_row.wrapped = true`, `\r` returns to
+/// col 0, and `erase_col0` (`CSI X`) restores col 0 to unwritten `content == 0`.
+fn materialize_pending_wrap(cur_style: &mut Style, cur_link: &mut u32, erase_col0: bool, out: &mut String) {
+    if *cur_link != 0 {
+        out.push_str("\x1b]8;;\x1b\\");
+        *cur_link = 0;
+    }
+    if !cur_style.is_default() {
+        out.push_str("\x1b[0m");
+        *cur_style = Style::default();
+    }
+    out.push_str(" \r");
+    if erase_col0 {
+        out.push_str("\x1b[X");
+    }
+}
+
 fn format_row_vt(
     term: &Terminal,
     row: &RowView<'_>,
-    trim: bool,
-    will_soft_wrap: bool,
-    drop_trailing_spacer: bool,
+    opts: RowVtOpts,
     cur_style: &mut Style,
     cur_link: &mut u32,
     out: &mut String,
@@ -246,13 +291,13 @@ fn format_row_vt(
     // row, omit that trailing spacer so the next row's wide character naturally triggers autowrap
     // at the margin.
     let mut end = cells.len();
-    if drop_trailing_spacer
+    if opts.drop_trailing_spacer
         && end > 0
         && cells[end - 1].wide_tag() == WideTag::WideSpacerHead
         && cells[end - 1].style_id == 0
     {
         end -= 1;
-    } else if trim {
+    } else if opts.trim {
         while end > 0 {
             let x = end - 1;
             let c = cells[x];
@@ -267,7 +312,7 @@ fn format_row_vt(
                 break;
             }
         }
-    } else if !will_soft_wrap {
+    } else if !opts.will_soft_wrap {
         // Even when `trim == false` (live/view VT repaint), omit trailing unwritten empty cells
         // (`content == 0`, default style, no hyperlink) so a blank freshly-cleared screen stays
         // `content == 0` instead of filling every empty column with literal 0x20 spaces.
@@ -281,6 +326,13 @@ fn format_row_vt(
         }
     }
 
+    if end == 0 {
+        if opts.entered_pending_wrap {
+            materialize_pending_wrap(cur_style, cur_link, true, out);
+        }
+        return;
+    }
+
     let mut x = 0usize;
     while x < end {
         let cell = cells[x];
@@ -292,9 +344,11 @@ fn format_row_vt(
         // Preserve unwritten empty cells (`content == 0`) without turning them into literal `' '`:
         // - Default-styled, unlinked empty runs advance the cursor with `CSI n C` (CUF).
         // - BCE background-only empty runs erase with `CSI n X` (ECH) + `CSI n C` (CUF).
-        // When `will_soft_wrap` is true and a run reaches the right margin (`run_end == end`),
-        // fall through to spaces so printing at the margin still sets `pending_wrap` for the next
-        // row.
+        // If this run starts at col 0 while the viewer is parked in `pending_wrap` from the
+        // previous soft-wrapped row, materialize the wrap onto this row before emitting CUF/ECH.
+        // If `will_soft_wrap` and the run reaches the right margin (`run_end == end`), leave the
+        // preceding `run - 1` cells unwritten and print one space at the margin cell so it sets
+        // `pending_wrap` for the next row.
         if cell.wide_tag() == WideTag::Narrow && cell.content == 0 && !cell.has_hyperlink() {
             if cell.style_id == 0 {
                 let mut run_end = x;
@@ -306,47 +360,64 @@ fn format_row_vt(
                         break;
                     }
                 }
-                if !will_soft_wrap || run_end < end {
-                    push_cuf(run_end - x, out);
-                    x = run_end;
-                    continue;
+                let run = run_end - x;
+                let need_margin_space = opts.will_soft_wrap && run_end == end;
+                let cuf_len = if need_margin_space { run - 1 } else { run };
+                if x == 0 && opts.entered_pending_wrap && cuf_len > 0 {
+                    materialize_pending_wrap(cur_style, cur_link, true, out);
                 }
-            } else {
-                let st = row.style(cell.style_id);
-                if is_bg_only_style(st) {
-                    let sid = cell.style_id;
-                    let mut run_end = x;
-                    while run_end < end {
-                        let c = cells[run_end];
-                        if c.wide_tag() == WideTag::Narrow && c.content == 0 && c.style_id == sid && !c.has_hyperlink()
-                        {
-                            run_end += 1;
-                        } else {
-                            break;
-                        }
+                push_cuf(cuf_len, out);
+                if need_margin_space {
+                    if *cur_link != 0 {
+                        out.push_str("\x1b]8;;\x1b\\");
+                        *cur_link = 0;
                     }
-                    if !will_soft_wrap || run_end < end {
-                        if *cur_link != 0 {
-                            out.push_str("\x1b]8;;\x1b\\");
-                            *cur_link = 0;
-                        }
-                        if st != *cur_style {
-                            write_sgr(st, out);
-                            *cur_style = st;
-                        }
-                        let run = run_end - x;
-                        if run == 1 {
-                            out.push_str("\x1b[X");
-                        } else {
-                            let _ = write!(out, "\x1b[{run}X");
-                        }
-                        if run_end < end {
-                            push_cuf(run, out);
-                        }
-                        x = run_end;
-                        continue;
+                    if !cur_style.is_default() {
+                        out.push_str("\x1b[0m");
+                        *cur_style = Style::default();
+                    }
+                    out.push(' ');
+                }
+                x = run_end;
+                continue;
+            }
+            let st = row.style(cell.style_id);
+            if is_bg_only_style(st) {
+                let sid = cell.style_id;
+                let mut run_end = x;
+                while run_end < end {
+                    let c = cells[run_end];
+                    if c.wide_tag() == WideTag::Narrow && c.content == 0 && c.style_id == sid && !c.has_hyperlink() {
+                        run_end += 1;
+                    } else {
+                        break;
                     }
                 }
+                let run = run_end - x;
+                let need_margin_space = opts.will_soft_wrap && run_end == end;
+                let ech_len = if need_margin_space { run - 1 } else { run };
+                if x == 0 && opts.entered_pending_wrap && ech_len > 0 {
+                    materialize_pending_wrap(cur_style, cur_link, false, out);
+                }
+                if *cur_link != 0 {
+                    out.push_str("\x1b]8;;\x1b\\");
+                    *cur_link = 0;
+                }
+                if st != *cur_style {
+                    write_sgr(st, out);
+                    *cur_style = st;
+                }
+                if ech_len > 0 {
+                    push_ech(ech_len, out);
+                    if run_end < end || need_margin_space {
+                        push_cuf(ech_len, out);
+                    }
+                }
+                if need_margin_space {
+                    out.push(' ');
+                }
+                x = run_end;
+                continue;
             }
         }
 

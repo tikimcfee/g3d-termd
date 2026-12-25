@@ -828,6 +828,54 @@ fn format_rows_vt_preserves_unwritten_empty_cells_and_bce_and_soft_wraps() {
     assert_eq!(dst.primary.cursor.y, 5);
 }
 
+/// Regression (`D1`): when a soft-wrapped row leaves the viewer in `pending_wrap`, a continuation
+/// row that starts unwritten (all-blank, leading CUF gap, leading BCE ECH, or trailing
+/// `WideSpacerHead` followed by an erased continuation) must still advance onto the continuation
+/// row without clobbering the wrapped row's last cell or shifting later rows up by one.
+#[test]
+fn format_rows_vt_preserves_pending_wrap_when_continuation_row_starts_unwritten() {
+    let cases: &[(&str, &[u8])] = &[
+        ("A_leading_cuf", b"0123456789K\r\x1b[X\x1b[CZ\r\nnext"),
+        ("B_blank_continuation", b"0123456789K\r\x1b[K\r\nnext\r\nlast"),
+        ("C_bce_full_continuation", b"0123456789K\r\x1b[44m\x1b[K\x1b[0m\r\nnext"),
+        ("D_bce_partial_plus_cuf", b"0123456789K\r\x1b[44m\x1b[2X\x1b[0m\x1b[2CZ\r\nnext"),
+        ("E_backspace_el", b"0123456789K\x08\x1b[K\r\nnext"),
+        ("H_blank_last_row", b"0123456789K\x08\x1b[K"),
+        ("J_spacer_head_erased_continuation", "012345678你\r\x1b[K\r\nnext".as_bytes()),
+    ];
+    for &(name, input) in cases {
+        for trim in [false, true] {
+            let mut src = Terminal::with_scrollback(10, 5, 20);
+            let mut s = Stream::new();
+            s.process(input, &mut src);
+
+            let vt = format_rows(&src, 0, src.rows() - 1, FormatOptions::vt(trim, true, FormatExtras::ALL));
+            let mut dst = Terminal::with_scrollback(10, 5, 20);
+            let mut ds = Stream::new();
+            ds.process(&vt, &mut dst);
+
+            assert_eq!(
+                snapshot_g3d(&dst, 10, 5),
+                snapshot_g3d(&src, 10, 5),
+                "pending-wrap continuation mismatch on {name} (trim={trim}), vt={:?}",
+                String::from_utf8_lossy(&vt),
+            );
+            // Also verify col 0 of row 1 kept content == 0 on every case where src had content == 0.
+            let src_r1 = src.primary.viewport_row(1);
+            let dst_r1 = dst.primary.viewport_row(1);
+            for col in 0..10 {
+                if src_r1.cells()[col].content == 0 {
+                    assert_eq!(
+                        dst_r1.cells()[col].content,
+                        0,
+                        "{name} (trim={trim}) row 1 col {col} turned unwritten cell into space"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Regression (`C1`): byte-budget widening under `?7l` (`resize_clamped`) lowers
 /// `primary.max_scrollback`, and MUST prune excess scrollback rows (including down to
 /// `max_scrollback == 0`) so `encode_snapshot` / `decode_snapshot` always round-trip cleanly.

@@ -1659,6 +1659,9 @@ impl UpgradeError {
     }
 }
 
+const UPGRADE_ALL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const UPGRADE_ALL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn upgrade_all(binary: Option<PathBuf>, holder: bool) {
     let binary = binary.map(|b| std::fs::canonicalize(&b).unwrap_or_else(|e| die(format!("{}: {e}", b.display()))));
     let dir = g3d::paths::socket_dir();
@@ -1671,7 +1674,7 @@ fn upgrade_all(binary: Option<PathBuf>, holder: bool) {
     let mut failures = 0usize;
     for sock in sockets {
         let name = sock.file_name().map_or_else(|| sock.display().to_string(), |n| n.to_string_lossy().into_owned());
-        match try_upgrade(&Target::Socket(sock), binary.clone(), holder) {
+        match try_upgrade(&Target::Socket(sock), binary.clone(), holder, Some(UPGRADE_ALL_PROBE_TIMEOUT)) {
             Ok(msg) => println!("{name}: {msg}"),
             Err(UpgradeError::NotRunning(_)) => println!("{name}: skipped (not listening)"),
             Err(UpgradeError::Failed(msg)) => {
@@ -1691,15 +1694,37 @@ fn upgrade(target: &Target, binary: Option<PathBuf>, holder: bool, rescue: bool)
         return;
     }
     let binary = binary.map(|b| std::fs::canonicalize(&b).unwrap_or_else(|e| die(format!("{}: {e}", b.display()))));
-    match try_upgrade(target, binary, holder) {
+    match try_upgrade(target, binary, holder, None) {
         Ok(msg) => println!("{msg}"),
         Err(e) => die(e.message()),
     }
 }
 
-fn try_upgrade(target: &Target, binary: Option<PathBuf>, holder: bool) -> Result<String, UpgradeError> {
+fn retry_failed_brain(target: &Target, err: &str) -> Result<String, UpgradeError> {
+    let lock = format!("{}.lock", target.socket().display());
+    let pid: i32 = std::fs::read_to_string(&lock)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| UpgradeError::Failed(format!("the brain is failed and {lock} names no holder pid")))?;
+    eprintln!(
+        "g3d: {}: the brain is failed ({err}); retrying it now (SIGHUP to holder pid {pid})",
+        target.socket().display()
+    );
+    let raw_pid = rustix::process::Pid::from_raw(pid).ok_or_else(|| UpgradeError::Failed("bad pid".into()))?;
+    let _ = rustix::process::kill_process(raw_pid, rustix::process::Signal::HUP);
+    let c = try_wait_brain(target, None, 0).map_err(UpgradeError::Failed)?;
+    Ok(format!("brain generation {} (pid {}) serves", c.welcome.generation.unwrap_or(0), c.welcome.pid.unwrap_or(0)))
+}
+
+fn try_upgrade(
+    target: &Target,
+    binary: Option<PathBuf>,
+    holder: bool,
+    probe_timeout: Option<Duration>,
+) -> Result<String, UpgradeError> {
     let mut c = if holder {
-        match start::probe(target, "g3d", Duration::from_secs(15)) {
+        let timeout = probe_timeout.unwrap_or(Duration::from_secs(15));
+        match start::probe(target, "g3d", timeout) {
             Probe::Connected(c) => *c,
             Probe::BrainFailed(e) => {
                 return Err(UpgradeError::Failed(match start::check_holder_rescue(&target.socket()) {
@@ -1729,32 +1754,29 @@ fn try_upgrade(target: &Target, binary: Option<PathBuf>, holder: bool) -> Result
             }
             Probe::Error(e) => return Err(UpgradeError::Failed(format!("{}: {e}", target.socket().display()))),
         }
+    } else if let Some(timeout) = probe_timeout {
+        match start::probe(target, "g3d", timeout) {
+            Probe::Connected(c) => *c,
+            Probe::BrainFailed(e) => return retry_failed_brain(target, &e.to_string()),
+            Probe::Unanswered(reason) => return Err(UpgradeError::Failed(reason)),
+            Probe::NotRunning(e) => {
+                return Err(UpgradeError::NotRunning(format!("{}: {e}", target.socket().display())));
+            }
+            Probe::Error(e) => return Err(UpgradeError::Failed(format!("{}: {e}", target.socket().display()))),
+        }
     } else {
         match start::connect(target, "g3d") {
             Ok(c) => c,
-            Err(e) if e.code() == Some(code::BRAIN_FAILED) => {
-                let lock = format!("{}.lock", target.socket().display());
-                let pid: i32 =
-                    std::fs::read_to_string(&lock).ok().and_then(|s| s.trim().parse().ok()).ok_or_else(|| {
-                        UpgradeError::Failed(format!("the brain is failed and {lock} names no holder pid"))
-                    })?;
-                eprintln!("g3d: the brain is failed ({e}); retrying it now (SIGHUP to holder pid {pid})");
-                let raw_pid =
-                    rustix::process::Pid::from_raw(pid).ok_or_else(|| UpgradeError::Failed("bad pid".into()))?;
-                let _ = rustix::process::kill_process(raw_pid, rustix::process::Signal::HUP);
-                let c = try_wait_brain(target, None, 0).map_err(UpgradeError::Failed)?;
-                return Ok(format!(
-                    "brain generation {} (pid {}) serves",
-                    c.welcome.generation.unwrap_or(0),
-                    c.welcome.pid.unwrap_or(0)
-                ));
-            }
+            Err(e) if e.code() == Some(code::BRAIN_FAILED) => return retry_failed_brain(target, &e.to_string()),
             Err(e) if start::not_running(&e) => {
                 return Err(UpgradeError::NotRunning(format!("{}: {e}", target.socket().display())));
             }
             Err(e) => return Err(UpgradeError::Failed(format!("{}: {e}", target.socket().display()))),
         }
     };
+    if probe_timeout.is_some() {
+        let _ = c.set_read_timeout(Some(UPGRADE_ALL_IO_TIMEOUT));
+    }
     if !c.welcome.features.iter().any(|f| f == "upgrade") {
         return Err(UpgradeError::Failed(format!(
             "{} cannot upgrade itself (no feature `upgrade`); stop it and start the new one",
@@ -2320,24 +2342,21 @@ mod tests {
         let parsed = Cli::try_parse_from(["g3d", "upgrade", "--all", "--binary", "/tmp/g3d-termd"]).unwrap();
         assert!(validate_upgrade_all_args(parsed.ns.is_some(), parsed.socket.is_some(), parsed.fd.is_some()).is_ok());
         assert!(matches!(parsed.cmd, Cmd::Upgrade { all: true, binary: Some(_), holder: false, rescue: false }));
-        let reject_ns = Cli::try_parse_from(["g3d", "--ns", "agents", "upgrade", "--all"]);
-        assert!(
-            reject_ns
-                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
-                .unwrap_or(true)
-        );
-        let reject_sock = Cli::try_parse_from(["g3d", "--socket", "/tmp/a.sock", "upgrade", "--all"]);
-        assert!(
-            reject_sock
-                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
-                .unwrap_or(true)
-        );
-        let reject_fd = Cli::try_parse_from(["g3d", "--fd", "3", "upgrade", "--all"]);
-        assert!(
-            reject_fd
-                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
-                .unwrap_or(true)
-        );
+
+        // Post-subcommand conflicts are rejected directly by clap.
+        assert!(Cli::try_parse_from(["g3d", "upgrade", "--all", "--ns", "agents"]).is_err());
+        assert!(Cli::try_parse_from(["g3d", "upgrade", "--all", "--socket", "/tmp/a.sock"]).is_err());
         assert!(Cli::try_parse_from(["g3d", "upgrade", "--all", "--holder", "--rescue"]).is_err());
+
+        // Pre-subcommand global flags bypass clap subcommand conflict checks and are rejected by
+        // `validate_upgrade_all_args`.
+        let pre_ns = Cli::try_parse_from(["g3d", "--ns", "agents", "upgrade", "--all"]).unwrap();
+        assert!(validate_upgrade_all_args(pre_ns.ns.is_some(), pre_ns.socket.is_some(), pre_ns.fd.is_some()).is_err());
+        let pre_sock = Cli::try_parse_from(["g3d", "--socket", "/tmp/a.sock", "upgrade", "--all"]).unwrap();
+        assert!(
+            validate_upgrade_all_args(pre_sock.ns.is_some(), pre_sock.socket.is_some(), pre_sock.fd.is_some()).is_err()
+        );
+        let pre_fd = Cli::try_parse_from(["g3d", "--fd", "3", "upgrade", "--all"]).unwrap();
+        assert!(validate_upgrade_all_args(pre_fd.ns.is_some(), pre_fd.socket.is_some(), pre_fd.fd.is_some()).is_err());
     }
 }

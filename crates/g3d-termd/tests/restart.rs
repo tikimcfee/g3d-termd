@@ -629,7 +629,7 @@ fn a_stop_after_write_epipe_still_reads_exit_namespace_and_ends_the_namespace() 
     }
 
     fn wait_pidfd(fd: Option<OwnedFd>, timeout_ms: i32, what: &str) {
-        let Some(fd) = fd else { return };
+        let fd = fd.expect("pidfd_open failed");
         let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         loop {
             // SAFETY: poll(2) on one valid pollfd outliving the call.

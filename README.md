@@ -48,7 +48,7 @@ g3d send work 'make test'           # type bytes as given; then: g3d key work en
 g3d paste work < notes.txt          # paste (bracketed when the program asked for it)
 g3d rename work builder             # label it: shown beside its id everywhere (inside one: g3d rename builder)
 g3d status --follow                 # the daemon's status document, as it changes
-g3d upgrade                         # hand every terminal to the installed g3d-termd
+g3d upgrade                         # hand every terminal to the installed g3d-termd (`--all`: every running daemon)
 g3d kill work                       # end a terminal and its process tree
 g3d stop                            # end the namespace: every shell in it
 ```

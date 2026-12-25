@@ -2133,14 +2133,18 @@ impl Holder {
             // it), and what it wrote before the signal landed, read after, doesn't undo that or
             // turn its end into a crash.
             p.last_alive = Instant::now();
-            // Last words read after the reap: what tells the holder the end, saves a screen or
-            // gives a terminal up counts (`exit_namespace`, `snapshot`, `release`, `kill`,
-            // `upgrade_abort`, ...); what would start something for a process that is gone does
+            // Last words read after the reap or after a write-side disconnect (`Peer::lost`):
+            // what tells the holder the end, saves a screen or gives a terminal up counts
+            // (`exit_namespace`, `snapshot`, `release`, `kill`, `upgrade_abort`, ...); what would
+            // start something or mark liveness for a process that is gone or being killed does
             // not: a `ready` would commit an upgrade to a dead candidate (the running brain hands
             // over to nobody), a `hello` welcome it, an `upgrade` start a candidate for a dead
-            // brain, a `spawn` start a program whose asker is gone.
-            if p.reaped && matches!(name.as_str(), "hello" | "ready" | "upgrade" | "spawn") {
-                log(&format!("pid {} said {name:?} and exited before it was read; not acted on", p.pid));
+            // brain, a `spawn` start a program whose asker is gone, an `alive` reset failure state.
+            if (p.reaped || p.write_closed)
+                && matches!(name.as_str(), "hello" | "ready" | "upgrade" | "spawn" | "alive")
+            {
+                let why = if p.reaped { "exited" } else { "lost its write link" };
+                log(&format!("pid {} said {name:?} and {why} before it was read; not acted on", p.pid));
                 return;
             }
         }

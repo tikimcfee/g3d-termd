@@ -4430,23 +4430,19 @@ fn upgrade_all_upgrades_every_running_daemon_in_socket_dir_and_handles_empty_dir
     );
     let _ = std::fs::remove_dir_all(&empty_dir);
 
-    // 2. Two live daemons in one G3D_TERMD_DIR both advance brain generation on `g3d upgrade --all`.
+    // 2. Two live daemons + a stale un-listening socket in one G3D_TERMD_DIR: `g3d upgrade --all`
+    //    upgrades both live daemons and skips the stale socket (zero sleeps, zero unsafe).
     struct ManagedDaemon {
         socket: PathBuf,
-        child: Child,
     }
     impl Drop for ManagedDaemon {
         fn drop(&mut self) {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-            let until = Instant::now() + Duration::from_secs(5);
-            while self.child.try_wait().unwrap().is_none() {
-                if Instant::now() > until {
-                    let _ = self.child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            if let Ok(mut c) = g3d::client::Client::connect(&self.socket, "cleanup") {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = c.request::<Empty>(Op::Stop);
+                // Wait for the daemon to close the socket cleanly (no polling sleep).
+                while c.next_frame().is_ok() {}
             }
-            let _ = self.child.wait();
         }
     }
 
@@ -4460,20 +4456,16 @@ fn upgrade_all_upgrades_every_running_daemon_in_socket_dir_and_handles_empty_dir
 
     let start_in = |ns: &str| {
         let socket = dir.join(format!("termd-{ns}.sock"));
-        let child = Command::new(&termd_bin)
-            .arg("--socket")
-            .arg(&socket)
-            .args(["--idle-exit", "0", "--config"])
-            .arg(dir.join(format!("{ns}.toml")))
-            .stderr(std::fs::File::create(dir.join(format!("{ns}.log"))).unwrap())
-            .spawn()
-            .unwrap();
-        let until = Instant::now() + Duration::from_secs(5);
-        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-            assert!(Instant::now() < until, "daemon {ns} did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        ManagedDaemon { socket, child }
+        let target = g3d::start::Target::Socket(socket.clone());
+        let extra = [
+            std::ffi::OsString::from("--idle-exit"),
+            std::ffi::OsString::from("60"),
+            std::ffi::OsString::from("--config"),
+            dir.join(format!("{ns}.toml")).into_os_string(),
+        ];
+        g3d::start::start_daemon_only_with(&target, Some(&termd_bin), &extra, Some(&dir), Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("start daemon {ns}: {e}"));
+        ManagedDaemon { socket }
     };
 
     let d1 = start_in("alpha");
@@ -4501,6 +4493,24 @@ fn upgrade_all_upgrades_every_running_daemon_in_socket_dir_and_handles_empty_dir
     assert!(g1_after > g1_before, "alpha gen did not advance ({g1_before} -> {g1_after})");
     assert!(g2_after > g2_before, "beta gen did not advance ({g2_before} -> {g2_after})");
 
+    // 3. Regression (D2): an accepting-but-silent listener sorted BEFORE live daemons must time
+    //    out boundedly, record a failure (non-zero exit), and still upgrade the remaining live
+    //    daemons instead of hanging the sweep.
+    let _mute = std::os::unix::net::UnixListener::bind(dir.join("termd-0mute.sock")).unwrap();
+    let mut cmd_mute = Command::new(&g3d_bin);
+    scrub_attach_env(&mut cmd_mute);
+    cmd_mute.env("G3D_TERMD_DIR", &dir);
+    let out_mute =
+        cmd_mute.args(["upgrade", "--all", "--binary"]).arg(&termd_bin).stdin(Stdio::null()).output().unwrap();
+    let stdout_mute = String::from_utf8_lossy(&out_mute.stdout);
+    let stderr_mute = String::from_utf8_lossy(&out_mute.stderr);
+    assert!(!out_mute.status.success(), "expected non-zero exit when one daemon is mute:\n{stdout_mute}");
+    assert!(stderr_mute.contains("termd-0mute.sock:"), "expected mute failure on stderr:\n{stderr_mute}");
+    assert!(stdout_mute.contains("termd-beta.sock:"), "expected beta still upgraded:\n{stdout_mute}");
+    let g2_after_mute = g3d::client::Client::connect(&d2.socket, "test").unwrap().welcome.generation.unwrap_or(0);
+    assert!(g2_after_mute > g2_after, "beta gen did not advance past mute listener ({g2_after} -> {g2_after_mute})");
+
+    drop(_mute);
     drop(d1);
     drop(d2);
     let _ = std::fs::remove_dir_all(&dir);

@@ -164,26 +164,63 @@ pub fn install(root: &Path, bindir: &Path) -> Result<(), String> {
 }
 
 /// Find `zig` inside uv's `cargo-zigbuild` tool environment when `zig` is not on `PATH`.
-fn uv_zig(home: &Path) -> Option<PathBuf> {
-    let mut dirs = vec![home.join(".local/share/uv/tools/cargo-zigbuild")];
-    while let Some(dir) = dirs.pop() {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => dirs.push(path),
-                Ok(kind) if kind.is_file() && path.file_name() == Some(std::ffi::OsStr::new("zig")) => {
-                    return Some(path);
+/// Checks `$UV_TOOL_DIR`, `$XDG_DATA_HOME/uv/tools`, and `$HOME/.local/share/uv/tools` in order,
+/// preferring `<root>/cargo-zigbuild/bin/zig` and then deterministic sorted traversal.
+fn uv_zig_in(uv_tool_dir: Option<&Path>, xdg_data_home: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(d) = uv_tool_dir.filter(|p| !p.as_os_str().is_empty()) {
+        roots.push(d.join("cargo-zigbuild"));
+    }
+    if let Some(d) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        roots.push(d.join("uv/tools/cargo-zigbuild"));
+    }
+    roots.push(home.join(".local/share/uv/tools/cargo-zigbuild"));
+
+    for root in roots {
+        let direct = root.join("bin/zig");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            let mut subdirs = Vec::new();
+            let mut files = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => subdirs.push(path),
+                    Ok(kind) if kind.is_file() && path.file_name() == Some(std::ffi::OsStr::new("zig")) => {
+                        files.push(path);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            files.sort();
+            if let Some(found) = files.into_iter().next() {
+                return Some(found);
+            }
+            subdirs.sort();
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
             }
         }
     }
     None
 }
 
+fn uv_zig(home: &Path) -> Option<PathBuf> {
+    let uv_tool_dir = std::env::var_os("UV_TOOL_DIR").map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    uv_zig_in(uv_tool_dir.as_deref(), xdg_data_home.as_deref(), home)
+}
+
+fn on_path_in(path_env: Option<&std::ffi::OsStr>, program: &str) -> bool {
+    path_env.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(program).is_file()))
+}
+
 fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+    on_path_in(std::env::var_os("PATH").as_deref(), program)
 }
 
 /// Builds static Linux arm64 (`aarch64-unknown-linux-musl`) `g3d-termd` and `g3d` via
@@ -265,6 +302,45 @@ mod tests {
         assert_eq!(rust_id("commit-hash: 88d9e12ae\nrelease: 1.98.0"), Some("88d9e12ae"));
         assert_eq!(rust_id("commit-hash: unknown\nrelease: 1.98.0"), Some("1.98.0"));
         assert_eq!(rust_id(""), None);
+    }
+
+    #[test]
+    fn uv_zig_and_on_path_locate_binaries_deterministically() {
+        let base = std::env::temp_dir().join(format!("xtask-uv-zig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let xdg = base.join("xdg");
+        let uv_dir = base.join("uv-tools");
+        let path_dir = base.join("bin");
+        fs::create_dir_all(&path_dir).unwrap();
+
+        assert_eq!(uv_zig_in(None, None, &home), None);
+        assert!(!on_path_in(Some(path_dir.as_os_str()), "zig"));
+
+        // Falls back to $HOME/.local/share/uv/tools/cargo-zigbuild nested layout.
+        let home_zig = home.join(".local/share/uv/tools/cargo-zigbuild/lib/ziglang/zig");
+        fs::create_dir_all(home_zig.parent().unwrap()).unwrap();
+        fs::write(&home_zig, b"").unwrap();
+        assert_eq!(uv_zig_in(None, None, &home), Some(home_zig.clone()));
+
+        // XDG_DATA_HOME outranks $HOME/.local/share.
+        let xdg_zig = xdg.join("uv/tools/cargo-zigbuild/bin/zig");
+        fs::create_dir_all(xdg_zig.parent().unwrap()).unwrap();
+        fs::write(&xdg_zig, b"").unwrap();
+        assert_eq!(uv_zig_in(None, Some(&xdg), &home), Some(xdg_zig.clone()));
+
+        // UV_TOOL_DIR outranks XDG_DATA_HOME and $HOME.
+        let uv_zig_path = uv_dir.join("cargo-zigbuild/bin/zig");
+        fs::create_dir_all(uv_zig_path.parent().unwrap()).unwrap();
+        fs::write(&uv_zig_path, b"").unwrap();
+        assert_eq!(uv_zig_in(Some(&uv_dir), Some(&xdg), &home), Some(uv_zig_path));
+
+        // on_path_in detects a file in PATH directories.
+        let bin_zig = path_dir.join("zig");
+        fs::write(&bin_zig, b"").unwrap();
+        assert!(on_path_in(Some(path_dir.as_os_str()), "zig"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

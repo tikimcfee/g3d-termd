@@ -1,7 +1,7 @@
 # The termd wire, version 1.16
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
-process and a libghostty-vt emulator holding the terminal's screen and scrollback.
+process and a pure-Rust `g3d-vt` emulator holding the terminal's screen and scrollback.
 Clients connect over a Unix socket to create terminals, type into them and watch them.
 `g3d attach` is one client, a program built on the `g3d` crates is another, and anything you
 write from this page is a third. This page is the whole contract. If the daemon and this page
@@ -229,7 +229,7 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 16], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 16], "daemon": "g3d-termd/0.2.0", "engine": "g3d-vt/0.1.0",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"}, "conn": 12,
  "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream", "capture_grid", "terminals_follow", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync", "owner_meta", "writer_meta", "mouse_grab", "state_table", "suspend", "cells", "clipboard", "label", "pace"], "max_frame": 16777216}
@@ -963,7 +963,7 @@ cell the engine can't read answers `engine_failed`, and the terminal carries on.
 Feature `key`. One key event, which termd encodes for the program as a terminal's keyboard would,
 in the terminal's modes at that moment: the Kitty keyboard flags the program pushed (`CSI > u`),
 xterm's modifyOtherKeys (`CSI > 4 ; 2 m`), application cursor and keypad keys (DECCKM, DECKPAM),
-alt-sends-escape and backarrow (modes 1036, 67). The encoder is libghostty's, Ghostty's own, so a
+alt-sends-escape and backarrow (modes 1036, 67). The encoder is a pure-Rust port of Ghostty's, so a
 key reaches a program through termd exactly as it would through Ghostty. Use it when the client
 has key events but no terminal of its own that tracks those modes (a browser); a real terminal
 attached to termd sees the program's mode changes in the raw output and encodes its own keys, so
@@ -1061,7 +1061,7 @@ each line break sent as `\r`, the Enter key (a `\r\n` is one `\r`, as WezTerm's
 one line per line, not an empty one between). Either way the control characters xterm strips from
 pasted text become spaces: NUL, BS, ENQ, EOT, ESC, DEL, and the ones a tty acts on (Ctrl+C, \, U,
 Z, Q, S, W, V, R, O). So a paste never carries its own escape sequences, and can't end its bracket
-early. This is Ghostty's paste encoding, run by libghostty.
+early. This is Ghostty's paste encoding, implemented in pure Rust.
 
 ```json
 {"req": 18, "op": "paste", "handle": 7, "text": "one\ntwo", "allow_unsafe": false}
@@ -1127,7 +1127,7 @@ Feature `mouse`. One pointer event on the terminal's cells, which termd encodes 
 a terminal's mouse reporting would, in the modes the program has asked for at that moment: the
 tracking (`CSI ? 9 h` X10, `1000` normal, `1002` button-event, `1003` any-event) and the format
 (the default, `1005` UTF-8, `1006` SGR, `1015` urxvt, `1016` SGR-pixels). The encoder is
-libghostty's, Ghostty's own (src/input/mouse_encode.zig), so a click reaches a program through
+a pure-Rust port of Ghostty's (`mouse_encode.zig`), so a click reaches a program through
 termd exactly as it would through Ghostty. Use it when the client has a pointer but no terminal of
 its own that tracks those modes (a browser); a terminal attached to termd encodes its own mouse
 and sends `INPUT`.
@@ -1273,7 +1273,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 16],
+   "version": "g3d-termd/0.2.0", "engine": "g3d-vt/0.1.0", "proto": [1, 16],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1680,7 +1680,7 @@ token bucket, feature `pace`):
   `60`, adjustable live via [`set_pace`](#set_pace-115)) capped at `3.0`. Every live non-`VIEW`
   `CELLS` frame sent deducts `1.0` token floored at `0.0`. Idle keystrokes and rapid bursts up to
   three updates flush immediately at `0 ms` with zero extra round trip; sustained output floods are
-  capped cleanly at `pace_hz`, coalescing intermediate VT mutations inside `libghostty-vt`.
+  capped cleanly at `pace_hz`, coalescing intermediate VT mutations inside `g3d-vt`.
 - **Flush eligibility and zero idle wakeups:** a paced live `CELLS` frame flushes when
   `!suspended && has_pending && cells_inflight_window > 0 && pace_tokens >= 1.0 && !sync_holding`.
   When `cells_inflight_window == 0` or `pace_tokens < 1.0`, changes accumulate in the terminal's

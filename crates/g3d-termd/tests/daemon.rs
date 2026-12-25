@@ -571,6 +571,63 @@ fn view_scrolls_back_and_stays_anchored() {
     assert!(plain(&live).contains("M3"));
 }
 
+/// Scrolled-back `Op::View` anchor stays pinned to its history row across suspend + new output +
+/// unsuspend, and cleanly resets to live on `Op::Resize` (matching `PROTOCOL.md` / `owner.rs`).
+#[test]
+fn view_anchor_survives_suspend_output_and_resets_on_resize() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    create(
+        &mut c,
+        "t",
+        &[
+            "sh",
+            "-c",
+            r#"stty -opost; i=0; while [ $i -lt 80 ]; do printf 'LINE-%03d-body\r\n' $i; i=$((i+1)); done; printf READY; read x; printf 'EXTRA1\r\nEXTRA2\r\nEXTRA3\r\nDONE'; exec sleep 100"#,
+        ],
+        20,
+        5,
+    );
+    let mut own = d.client();
+    let os = subscribe(&mut own, "t", Role::Own, None);
+    let mut oseen = Seen::default();
+    read_until(&mut own, &mut oseen, 5, |s| contains(&s.bytes, b"READY"));
+
+    let s = subscribe(&mut c, "t", Role::Watch, None);
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 5, |s| !s.repaints.is_empty());
+
+    // Scroll back 30 rows into history.
+    let v: ViewReply = c.request(Op::View(View { handle: s.handle, delta: Some(30), live: None })).unwrap();
+    assert_eq!(v.offset, 30);
+    read_until(&mut c, &mut seen, 5, |s| s.repaints.len() >= 2);
+    let before_top =
+        plain(&viewer(20, 5, &seen.repaints.last().unwrap().1)).lines().next().unwrap_or("").trim_end().to_owned();
+    assert!(before_top.starts_with("LINE-04"), "unexpected initial view top: {before_top:?}");
+
+    // Suspend while scrolled back, emit new output, then unsuspend: view repaint must still be
+    // anchored on the exact same history row (not jumped to row 0 or live).
+    let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(s.handle), all: None, suspended: true })).unwrap();
+    own.input(os.handle, b"\r").unwrap();
+    read_until(&mut own, &mut oseen, 5, |s| contains(&s.bytes, b"DONE"));
+
+    let repaints_before = seen.repaints.len();
+    let _: Empty = c.request(Op::Suspend(Suspend { handle: Some(s.handle), all: None, suspended: false })).unwrap();
+    read_until(&mut c, &mut seen, 5, |s| s.repaints.len() > repaints_before);
+    let (h, vt) = seen.repaints.last().unwrap().clone();
+    assert_eq!(h.flags, frame::REPAINT_FLAG_VIEW);
+    let after_unsuspend = plain(&viewer(20, 5, &vt)).lines().next().unwrap_or("").trim_end().to_owned();
+    assert_eq!(after_unsuspend, before_top, "view anchor drifted across suspend+output+unsuspend");
+
+    // Explicit resize clears views and repaints live cleanly.
+    let repaints_before = seen.repaints.len();
+    let _: Empty = own.request(Op::Resize(Resize { handle: os.handle, cols: 14, rows: 5 })).unwrap();
+    read_until(&mut c, &mut seen, 5, |s| s.repaints.len() > repaints_before);
+    let (h, vt) = seen.repaints.last().unwrap().clone();
+    assert_eq!(h.flags, 0, "resize must return scrolled-back view to live");
+    assert!(plain(&viewer(14, 5, &vt)).contains("DONE"));
+}
+
 #[test]
 fn history_rows_land_in_the_viewers_scrollback() {
     let d = Daemon::start();

@@ -445,7 +445,8 @@ impl Screen {
     pub(crate) fn reset_for_snapshot(&mut self, cols: usize, rows: usize, max_scrollback: usize) {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let cap_rows = if max_scrollback == 0 { rows } else { default_page_rows(cols).max(rows) };
+        let page_cap_rows = choose_page_cap(cols, rows, max_scrollback);
+        let cap_rows = if max_scrollback == 0 { rows } else { page_cap_rows };
         let mut page = Page::new(cols, cap_rows);
         page.len_rows = 0;
         self.pages.clear();
@@ -456,19 +457,23 @@ impl Screen {
         self.total_rows = 0;
         self.cols = cols;
         self.rows = rows;
+        self.page_cap_rows = page_cap_rows;
         self.max_scrollback = max_scrollback;
         self.style_cache.valid = false;
         self.pending_scroll = PendingScroll { margin_moved_cols: vec![(0, 0); rows], ..Default::default() };
     }
 
     /// Append one decoded snapshot row (`row_idx` in `0..total`) into `self`, populating
-    /// scrollback + active rows in exact linear order.
+    /// scrollback + active rows in exact linear order and preserving exact [`RowFlags`]
+    /// (`BLANK`, `HAS_WIDE`, `HAS_STYLES`, `HAS_CLUSTERS`, `HAS_HYPERLINKS`, `WRAPPED`,
+    /// `WRAP_CONTINUATION`) so post-restore erase, scroll recycle, wide repair, and reflow
+    /// match a live screen bit-for-bit (`V1`/`V2`).
     pub(crate) fn write_snapshot_row(
         &mut self,
         row_idx: usize,
         total: usize,
         row_id: u64,
-        wrap_flags: u8,
+        saved_flags: u8,
         semantic: SemanticPrompt,
         cells: &[(Cell, Style, Option<String>, u32)],
     ) {
@@ -485,7 +490,7 @@ impl Screen {
                 .back()
                 .is_none_or(|p| usize::from(p.start_row) + usize::from(p.len_rows) >= usize::from(p.cap_rows));
             if need_new {
-                let cap_rows = default_page_rows(self.cols).max(self.rows);
+                let cap_rows = self.page_cap_rows.max(self.rows);
                 self.pages.push_back(Page::new(self.cols, cap_rows));
             }
             let pidx = self.pages.len() - 1;
@@ -500,6 +505,8 @@ impl Screen {
         let mut has_styles = false;
         let mut has_clusters = false;
         let mut has_links = false;
+        let mut has_wide = false;
+        let mut has_non_default = false;
         // Arm flags before writing cells (`D2`).
         p.meta_mut(phys).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
 
@@ -523,10 +530,17 @@ impl Screen {
             } else {
                 cell.content
             };
-            let meta = (cell.wide_tag() as u16)
+            let wide = cell.wide_tag();
+            if wide != WideTag::Narrow {
+                has_wide = true;
+            }
+            let meta = (wide as u16)
                 | if *lid != 0 { Cell::HAS_HYPERLINK } else { 0 }
                 | if cell.is_protected() { Cell::PROTECTED } else { 0 };
             let c = Cell { content, style_id: sid, meta };
+            if !c.is_default() {
+                has_non_default = true;
+            }
             if *lid != 0 {
                 p.set_hyperlink(phys, x as u16, *lid);
                 has_links = true;
@@ -535,8 +549,13 @@ impl Screen {
         }
         let m = p.meta_mut(phys);
         m.row_id = row_id;
-        m.flags.set(RowFlags::WRAPPED, (wrap_flags & RowFlags::WRAPPED) != 0);
-        m.flags.set(RowFlags::WRAP_CONTINUATION, (wrap_flags & RowFlags::WRAP_CONTINUATION) != 0);
+        m.flags.set(RowFlags::WRAPPED, (saved_flags & RowFlags::WRAPPED) != 0);
+        m.flags.set(RowFlags::WRAP_CONTINUATION, (saved_flags & RowFlags::WRAP_CONTINUATION) != 0);
+        // Any non-default cell clears `BLANK` unconditionally; for empty rows, preserve the
+        // exact serialized `BLANK` flag so `ED 22` (`last_used_row`) matches live state.
+        let is_blank = !has_non_default && (saved_flags & RowFlags::BLANK) != 0;
+        m.flags.set(RowFlags::BLANK, is_blank);
+        m.flags.set(RowFlags::HAS_WIDE, has_wide);
         m.flags.set(RowFlags::HAS_STYLES, has_styles);
         m.flags.set(RowFlags::HAS_CLUSTERS, has_clusters);
         m.flags.set(RowFlags::HAS_HYPERLINKS, has_links);
@@ -1275,6 +1294,12 @@ impl Screen {
     /// Resize without reflow matching Ghostty `PageList.resizeWithoutReflow` +
     /// `Screen.cursorReload` (used for alternate screen and `?7l` primary).
     pub fn resize_clamped(&mut self, cols: usize, rows: usize) {
+        self.resize_clamped_with_anchors(cols, rows, &mut []);
+    }
+
+    /// Like [`Self::resize_clamped`], updating any tracked `anchor_row_id` whose row received a
+    /// fresh `row_id` due to column truncation (`V4`).
+    pub fn resize_clamped_with_anchors(&mut self, cols: usize, rows: usize, anchors: &mut [u64]) {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let pull_on_grow = self.cursor.y >= self.rows - 1;
@@ -1326,7 +1351,13 @@ impl Screen {
                     && (src_cells[cols..old_cols].iter().any(|c| !c.is_default())
                         || src_cells[cols - 1].is_wide_head());
                 if truncated_content {
+                    let old_id = sm.row_id;
                     sm.row_id = self.alloc_row_id();
+                    for a in anchors.iter_mut() {
+                        if *a == old_id {
+                            *a = sm.row_id;
+                        }
+                    }
                 }
 
                 let mut any_style = false;
@@ -1420,6 +1451,13 @@ impl Screen {
     /// - Shrinking columns: resize rows first (preserving pins and, for `max_scrollback == 0`
     ///   `R1`, keeping evicted rows through reflow), then reflow columns and reload pins.
     pub fn resize_reflow(&mut self, cols: usize, rows: usize) {
+        self.resize_reflow_with_anchors(cols, rows, &mut []);
+    }
+
+    /// Like [`Self::resize_reflow`], while updating each tracked scrollback/screen `row_id` in
+    /// `anchors` to the new `row_id` that holds that row's leading column after reflow (`V4`).
+    /// Evicted or unknown anchors are set to `0`.
+    pub fn resize_reflow_with_anchors(&mut self, cols: usize, rows: usize, anchors: &mut [u64]) {
         use std::cmp::Ordering;
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -1435,7 +1473,7 @@ impl Screen {
                 let sb = self.scrollback_len();
                 let cur_pin = Some((sb + self.cursor.y, self.cursor.x));
                 let saved_pin = self.saved_cursor.as_ref().map(|s| (sb + s.y, s.x));
-                self.reflow_cols_only(cols, cur_pin, saved_pin);
+                self.reflow_cols_only(cols, cur_pin, saved_pin, anchors);
                 let _ = self.resize_rows_inner(rows, pull_on_grow, false, false);
                 self.apply_pending_wrap_advance(cols);
                 self.bump_all_active_gens();
@@ -1445,7 +1483,7 @@ impl Screen {
                 // row shrink until after column reflow finishes (matching Ghostty's page-backed
                 // reflow before `eraseHistory`).
                 let (cur_pin, saved_pin) = self.resize_rows_inner(rows, pull_on_grow, true, true);
-                self.reflow_cols_only(cols, cur_pin, saved_pin);
+                self.reflow_cols_only(cols, cur_pin, saved_pin, anchors);
                 self.apply_pending_wrap_advance(cols);
                 self.bump_all_active_gens();
             }
@@ -1482,7 +1520,12 @@ impl Screen {
 
     /// Bulk-run, pin-tracked column reflow into a fresh `PageRing` at `new_cols`
     /// (matching Ghostty `PageList.resizeCols` + `ReflowCursor` + `Screen.cursorReload`).
-    fn reflow_cols_only(&mut self, new_cols: usize, cursor_pin: ResizePin, saved_pin: ResizePin) {
+    fn reflow_cols_only(&mut self, new_cols: usize, cursor_pin: ResizePin, saved_pin: ResizePin, anchors: &mut [u64]) {
+        // Resolve tracked view-anchor row_ids to virtual screen row indices before replacing `pages`.
+        let anchor_virts: Vec<Option<usize>> =
+            anchors.iter().map(|&id| if id == 0 { None } else { self.find_row_id(id) }).collect();
+        let mut mapped_anchors: Vec<Option<usize>> = vec![None; anchors.len()];
+
         let old_sb_len = self.scrollback_len();
         let cursor_in_active = cursor_pin.and_then(|(vy, _)| vy.checked_sub(old_sb_len));
         let (remaining_rows, wrapped_before) = if let Some(cy) = cursor_in_active {
@@ -1602,6 +1645,18 @@ impl Screen {
             }
 
             if cols_len == 0 {
+                if !anchor_virts.is_empty() {
+                    let row_slot = if !src_wrap_continuation {
+                        dst_total_rows - 1 + deferred_new_rows
+                    } else {
+                        dst_total_rows - 1
+                    };
+                    for (ai, &av) in anchor_virts.iter().enumerate() {
+                        if av == Some(virt_idx) {
+                            mapped_anchors[ai] = Some(row_slot);
+                        }
+                    }
+                }
                 if !src_wrap_continuation {
                     deferred_new_rows += 1;
                 }
@@ -1621,6 +1676,16 @@ impl Screen {
                 dx = 0;
                 pending_wrap = false;
                 deferred_new_rows -= 1;
+            }
+
+            // Record destination row for any tracked anchor pinned to `virt_idx` (`V4`).
+            if !anchor_virts.is_empty() {
+                let target_dst = if pending_wrap { dst_total_rows } else { dst_total_rows - 1 };
+                for (ai, &av) in anchor_virts.iter().enumerate() {
+                    if av == Some(virt_idx) {
+                        mapped_anchors[ai] = Some(target_dst);
+                    }
+                }
             }
 
             {
@@ -1963,6 +2028,7 @@ impl Screen {
         self.pages = dst_pages;
         self.total_rows = dst_total_rows;
 
+        let pre_prune_total = self.total_rows;
         if self.max_scrollback == 0 {
             // Compact the tail `self.rows` into a single `cap_rows = self.rows` ring page so
             // `sb=0` stays strictly 1-page O(1) ring mode.
@@ -1983,6 +2049,24 @@ impl Screen {
         } else {
             self.rebuild_active_map();
             self.prune_scrollback_excess();
+        }
+
+        // Write updated `row_id`s back for tracked view anchors (`V4`), adjusting for any top
+        // rows pruned by scrollback cap.
+        if !anchors.is_empty() {
+            let pruned = pre_prune_total.saturating_sub(self.total_rows);
+            for (ai, slot) in anchors.iter_mut().enumerate() {
+                if let Some(raw_y) = mapped_anchors[ai] {
+                    if let Some(adj) = raw_y.checked_sub(pruned) {
+                        let y = adj.min(self.total_rows.saturating_sub(1));
+                        *slot = self.screen_row(y).row_id();
+                    } else {
+                        *slot = 0;
+                    }
+                } else {
+                    *slot = 0;
+                }
+            }
         }
 
         // Reload `cursor` and `saved_cursor` pins (`Screen.cursorReload` + `R2`!).
@@ -2266,8 +2350,7 @@ impl Screen {
         0
     }
 
-    /// Debug/test integrity verifier for `S4` invariants across every active & history row.
-    #[cfg(test)]
+    /// Integrity verifier for `S4` invariants across every active & history row.
     pub fn assert_invariants(&self) {
         assert_eq!(self.active_map.len(), self.rows);
         assert_eq!(self.active_row_gen.len(), self.rows);

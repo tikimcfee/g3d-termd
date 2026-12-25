@@ -2,23 +2,17 @@
 
 What macOS does differently from Linux under termd, and how termd meets it. darwin-arm64 builds
 natively and passes every termd gate: `cargo test --workspace --features g3d-termd/test-hooks`
-and clippy (CHECKS.md). Measured on an Apple Silicon Mac, macOS 27.2, Rust 1.98.0 (Homebrew),
-Zig 0.17.0, libghostty-vt 1.0.1. The platform seams are listed in DESIGN.md, "Linux and macOS";
+and clippy (CHECKS.md). Originally measured on an Apple Silicon Mac, macOS 27.2, Rust 1.98.0
+(Homebrew); `g3d-termd` now builds 100% pure Rust (`g3d-vt`, zero Zig/C toolchain). The platform
+seams are listed in DESIGN.md, "Linux and macOS";
 this file has the why and the measurements behind them.
 
 ## Building
 
-- `make` fills `vendor/` itself (`crates/xtask`): the macOS Zig
-  (`zig-aarch64-macos-0.17.0`) and the same libghostty tarballs, downloaded once per user into
-  `$HOME/Library/Caches/termd/vendor/` (`$XDG_CACHE_HOME/termd/vendor/` when that is
-  set). Every file is checked on every unpack against a pinned SHA-256 (Zig's are pinned per
-  host, from ziglang.org's `index.json`) **and** its minisign signature, by the workspace's own
-  `crates/xtask`: nothing to install from Homebrew.
-- `make` builds `g3d-termd` and `g3d` natively. A cold build takes about
-  2 minutes, mostly libghostty's Zig build. `g3d-termd` links only libSystem and libiconv.
-- **darwin-amd64 is not built.** `make` on an Intel Mac would build it natively (untried).
-  Homebrew's Rust has no other targets; rustup's `x86_64-apple-darwin` (Zig can cross-compile
-  libghostty to x86_64-macos) would do it on an arm64 Mac, and isn't wired.
+- `make` builds `g3d-termd` and `g3d` natively in pure Rust with no vendor step, no Zig, and no
+  external C libraries (`g3d-termd` links only libSystem).
+- **darwin-amd64 is not built.** `make` on an Intel Mac builds natively; cross-compiling
+  `x86_64-apple-darwin` from arm64 macOS needs only the rustup target.
 
 ## What macOS does differently
 
@@ -156,7 +150,7 @@ is not) and the GUI terminals' locale.
 
 ## Keys and paste
 
-termd encodes the `key` op with libghostty's encoder against the program's live modes (DESIGN.md,
+termd encodes the `key` op with its pure-Rust Ghostty-lineage key encoder against `g3d-vt`'s live modes (DESIGN.md,
 "Keys and paste"). Measured on macOS with `g3d key` and `g3d paste`:
 
 | Into | Shift+Enter | Enter | Alt+A | Ctrl+C |
@@ -196,8 +190,7 @@ Linux browser) is Alt:
 
 `option_as_alt: true` makes Option Alt (Option+A is the Alt+A column: Emacs and readline
 Meta keys), `false` makes every Alt a character modifier (even Alt+A types `a`), per key event
-(`g3d key --option-as-alt`). libghostty reads its own option only in a macOS build, so termd makes
-`false` itself and a Linux daemon serving a Mac client encodes the same bytes (DESIGN.md, "Option as Alt"). Unit tests: `keys::tests::
+(`g3d key --option-as-alt`). termd honors `option_as_alt` identically on both Linux and macOS, so a Linux daemon serving a Mac client encodes the same bytes (DESIGN.md, "Option as Alt"). Unit tests: `keys::tests::
 a_macos_option_character_is_its_text_and_alt_as_alt_is_alt` and the forced `true` / `false` ones.
 
 ## Testing without `/proc`

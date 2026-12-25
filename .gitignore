@@ -2,9 +2,6 @@
 /target/
 /bin/
 
-# libghostty-vt + Zig, filled by `make vendor` from the per-user cache
-/vendor/
-
 # OS / editors
 .DS_Store
 *.swp

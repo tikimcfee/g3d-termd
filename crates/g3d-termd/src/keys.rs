@@ -865,7 +865,7 @@ struct KittyEntry {
     modifier: bool,
 }
 
-/// Functional key table for the Kitty keyboard protocol (`vendor/ghostty/src/input/kitty.zig`).
+/// Functional key table for the Kitty keyboard protocol (Ghostty `src/input/kitty.zig`).
 const fn kitty_entry(k: Key) -> Option<KittyEntry> {
     use Key::*;
     let (code, final_byte, modifier) = match k {
@@ -979,7 +979,7 @@ fn push_decimal(out: &mut Vec<u8>, mut n: u32) {
     out.extend_from_slice(&buf[i..]);
 }
 
-/// Kitty keyboard protocol encoding (`vendor/ghostty/src/input/key_encode.zig`, `kitty`).
+/// Kitty keyboard protocol encoding (Ghostty `src/input/key_encode.zig`, `kitty`).
 fn encode_kitty(out: &mut Vec<u8>, s: &Spec, opts: KeyEncodeOptions) {
     let report_events = (opts.kitty_flags & KITTY_REPORT_EVENTS) != 0;
     let report_alternates = (opts.kitty_flags & KITTY_REPORT_ALTERNATES) != 0;
@@ -1165,7 +1165,7 @@ fn encode_kitty(out: &mut Vec<u8>, s: &Spec, opts: KeyEncodeOptions) {
 }
 
 /// Legacy encoding: PC-style function keys, xterm `modifyOtherKeys` mode 2, C0 control chords,
-/// fixterms CSI u, and Alt ESC prefixing (`vendor/ghostty/src/input/key_encode.zig`, `legacy`).
+/// fixterms CSI u, and Alt ESC prefixing (Ghostty `src/input/key_encode.zig`, `legacy`).
 fn encode_legacy(out: &mut Vec<u8>, s: &Spec, opts: KeyEncodeOptions) {
     if !matches!(s.action, Action::Press | Action::Repeat) {
         return;
@@ -1273,7 +1273,7 @@ fn legacy_alt_prefix(out: &mut Vec<u8>, s: &Spec, binding_mods: Mods, opts: KeyE
     false
 }
 
-/// xterm PC-style function keys (`vendor/ghostty/src/input/function_keys.zig` + `key_encode.zig`).
+/// xterm PC-style function keys (Ghostty `src/input/function_keys.zig` + `key_encode.zig`).
 fn pc_style_function_key(key: Key, mods: Mods, opts: KeyEncodeOptions) -> Option<Vec<u8>> {
     use Key::*;
 
@@ -1433,7 +1433,7 @@ fn pc_style_function_key(key: Key, mods: Mods, opts: KeyEncodeOptions) -> Option
     }
 }
 
-/// C0 control byte translation (`vendor/ghostty/src/input/key_encode.zig`, `ctrlSeq`).
+/// C0 control byte translation (Ghostty `src/input/key_encode.zig`, `ctrlSeq`).
 fn ctrl_seq(logical_key: Key, utf8: &str, unshifted_codepoint: Option<char>, mods: Mods) -> Option<u8> {
     if !mods.contains(Mods::CTRL) {
         return None;
@@ -1932,5 +1932,32 @@ mod tests {
             assert_eq!(enc(b"", &w("Enter", "Enter", &[meta], "")), b"\r");
             assert_eq!(enc(b"", &w("ArrowLeft", "ArrowLeft", &[meta], "")), b"\x1b[1;9D");
         }
+    }
+
+    #[test]
+    fn xtmodkeys_resets_and_kitty_stack_edges_match_ghostty() {
+        for setup in [
+            &b"\x1b[>4;2m\x1b[>m"[..],
+            b"\x1b[>4;2m\x1b[>0m",
+            b"\x1b[>4;2m\x1b[>1m",
+            b"\x1b[>4;2m\x1b[>2m",
+            b"\x1b[>4;2m\x1b[>4n",
+            b"\x1b[>4;2m\x1b[>n",
+            b"\x1b[>4;3m",
+            b"\x1b[>4;2;1m",
+        ] {
+            assert_eq!(
+                enc(setup, &w("KeyC", "c", &["Control"], "c")),
+                b"\x03",
+                "XTMODKEYS reset {:?} should leave modifyOtherKeys off",
+                String::from_utf8_lossy(setup)
+            );
+        }
+        let up = |s: &[u8]| enc(s, &w("ArrowUp", "ArrowUp", &["Shift"], ""));
+        assert_eq!(up(b"\x1b[>3u\x1b[<0u"), b"\x1b[1;2:1A");
+        assert_eq!(up(b"\x1b[>32u"), b"\x1b[1;2A");
+        assert_eq!(up(b"\x1b[=32u"), b"\x1b[1;2A");
+        assert_eq!(up(b"\x1b[>3;2u"), b"\x1b[1;2A");
+        assert_eq!(up(b"\x1b[=3;0u"), b"\x1b[1;2A");
     }
 }

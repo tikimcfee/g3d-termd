@@ -68,7 +68,7 @@ pub const TEST_NO_OWNER_ID: &str = "g3d-termd-test-no-owner";
 #[cfg(feature = "test-hooks")]
 pub const TEST_FULL_TABLE_ID: &str = "g3d-termd-test-full-table";
 /// With test hooks on, a resize to this size fails as one the emulator could not allocate
-/// would (libghostty refuses no size a request can ask for but by running out of memory).
+/// would (g3d-vt refuses no size a request can ask for).
 #[cfg(feature = "test-hooks")]
 pub const TEST_RESIZE_FAILS: (u16, u16) = (4093, 4091);
 
@@ -84,7 +84,7 @@ pub struct Config {
     /// Zero: no crash snapshots.
     pub snapshot_interval: Duration,
     pub kill_grace: Duration,
-    /// The engine a snapshot restores into: libghostty's version and its snapshot format.
+    /// The engine a snapshot restores into: `g3d-vt` version and snapshot format.
     pub engine: String,
     /// Input a program hasn't read yet, per terminal (`--input-buffer`).
     pub input_max: usize,
@@ -491,8 +491,8 @@ pub enum TermOp {
         seq: u64,
         kept: bool,
     },
-    /// An upgrade's cut: stop reading the PTY and hand the terminal over in a blob, made a
-    /// libghostty snapshot when the candidate's engine is ours, else a VT repaint.
+    /// An upgrade's cut: stop reading the PTY and hand the terminal over in a blob, made an
+    /// engine binary snapshot when the candidate's engine is ours, else a VT repaint.
     Cut {
         snapshot: bool,
     },
@@ -3422,7 +3422,20 @@ impl Owner {
             ));
         }
         self.term.set_cell_pixel_size(cw, ch);
-        self.term.resize(usize::from(cols), usize::from(rows));
+        let mut view_subs: Vec<usize> = Vec::new();
+        let mut anchors: Vec<u64> = Vec::new();
+        for (idx, s) in self.subs.iter().enumerate() {
+            if let Some(v) = &s.view {
+                view_subs.push(idx);
+                anchors.push(v.anchor_row_id);
+            }
+        }
+        self.term.resize_tracking_rows(usize::from(cols), usize::from(rows), &mut anchors);
+        for (idx, new_anchor) in view_subs.into_iter().zip(anchors) {
+            if let Some(v) = &mut self.subs[idx].view {
+                v.anchor_row_id = new_anchor;
+            }
+        }
         self.cells_dirty = false;
         if let Some(c) = &mut self.cells {
             c.invalidate();
@@ -5222,7 +5235,7 @@ impl Owner {
     }
 
     /// After a panic: ask the holder to run the close rule, wait for it to reap the program, tell
-    /// subscribers, leave the registry. The libghostty terminal is not touched again; `finish`
+    /// subscribers, leave the registry. The terminal emulator is not touched again; `finish`
     /// drops our copy of the master once the program has exited (and the holder keeps its own dup
     /// until reap).
     fn abandon(&mut self) {

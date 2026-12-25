@@ -21,6 +21,9 @@ const MAGIC: &[u8; 8] = b"G3DSNAP1";
 const VERSION: u16 = 1;
 const MAX_DIM: usize = 16_384;
 const MAX_ROWS_PER_SCREEN: usize = 2_000_000;
+/// Cap total grid cells per screen (`cols * total <= 32M` -> ~256 MiB max slab), preventing
+/// crafted tiny snapshots from triggering multi-GiB allocation amplification (`V3`).
+const MAX_TOTAL_CELLS: usize = 32_000_000;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_LINKS: usize = 65_536;
 const MAX_KITTY_STACK: usize = 64;
@@ -287,6 +290,9 @@ fn write_screen(w: &mut Writer, s: &Screen) {
             if rv.wrap_continuation() {
                 rflags |= RowFlags::WRAP_CONTINUATION;
             }
+            if rv.is_blank() {
+                rflags |= RowFlags::BLANK;
+            }
             w.u8(rflags);
             w.u8(rv.semantic() as u8);
             let cells = rv.cells();
@@ -342,12 +348,27 @@ fn write_screen(w: &mut Writer, s: &Screen) {
     }
 }
 
-fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result<u64, SnapshotError> {
+fn read_screen(
+    r: &mut Reader<'_>,
+    dst: &mut Screen,
+    max_link_id: u32,
+    expected_dims: Option<(usize, usize)>,
+    expected_cols: usize,
+    seen_row_ids: &mut std::collections::HashSet<u64>,
+) -> Result<(usize, usize, u64), SnapshotError> {
     let cols = r.u32()? as usize;
     let rows = r.u32()? as usize;
     let max_sb = r.u32()? as usize;
     if cols == 0 || rows == 0 || cols > MAX_DIM || rows > MAX_DIM {
         return Err(err("snapshot screen dimensions out of range"));
+    }
+    if cols != expected_cols {
+        return Err(err("snapshot screen width does not match tabstops width"));
+    }
+    if let Some((ec, er)) = expected_dims
+        && (cols != ec || rows != er)
+    {
+        return Err(err("snapshot alternate screen dimensions do not match primary"));
     }
     let cx = (r.u32()? as usize).min(cols - 1);
     let cy = (r.u32()? as usize).min(rows - 1);
@@ -382,8 +403,11 @@ fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result
     }
 
     let total = r.u32()? as usize;
-    if total < rows || total > MAX_ROWS_PER_SCREEN {
+    if total < rows || total > MAX_ROWS_PER_SCREEN || total > rows.saturating_add(max_sb) {
         return Err(err("snapshot row count out of range"));
+    }
+    if cols.checked_mul(total).is_none_or(|cells| cells > MAX_TOTAL_CELLS) {
+        return Err(err("snapshot total cell count exceeds memory limit"));
     }
 
     // Reinitialize `dst` with exact dimensions & scrollback capacity.
@@ -391,9 +415,15 @@ fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result
     let mut max_row_id: u64 = 1;
 
     for row_idx in 0..total {
-        let row_id = r.u64()?.max(1);
+        let row_id = r.u64()?;
+        if row_id == 0 || row_id == u64::MAX {
+            return Err(err("snapshot row_id out of valid range"));
+        }
+        if !seen_row_ids.insert(row_id) {
+            return Err(err("snapshot contains duplicate row_id"));
+        }
         max_row_id = max_row_id.max(row_id);
-        let rflags = r.u8()? & (RowFlags::WRAPPED | RowFlags::WRAP_CONTINUATION);
+        let rflags = r.u8()? & (RowFlags::WRAPPED | RowFlags::WRAP_CONTINUATION | RowFlags::BLANK);
         let semantic = match r.u8()? {
             0 => SemanticPrompt::Output,
             1 => SemanticPrompt::Prompt,
@@ -406,7 +436,7 @@ fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result
             return Err(err("snapshot row live cells > cols"));
         }
         let mut decoded_cells: Vec<(Cell, Style, Option<String>, u32)> = Vec::with_capacity(live);
-        for _ in 0..live {
+        for x in 0..live {
             let flags = r.u8()?;
             let wide = match flags & 0x3 {
                 0 => WideTag::Narrow,
@@ -441,11 +471,29 @@ fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result
             } else {
                 0
             };
+            if wide == WideTag::Wide && x + 1 >= cols {
+                return Err(err("snapshot Wide cell in last column"));
+            }
+            if wide == WideTag::WideTail {
+                let prev_wide = decoded_cells.last().is_some_and(|(c, _, _, _)| c.wide_tag() == WideTag::Wide);
+                if !prev_wide {
+                    return Err(err("snapshot orphan WideTail cell"));
+                }
+            }
             let meta = (wide as u16)
                 | if lid != 0 { Cell::HAS_HYPERLINK } else { 0 }
                 | if protected { Cell::PROTECTED } else { 0 };
             let cell = Cell { content: if cluster.is_some() { 0 } else { content }, style_id: 0, meta };
             decoded_cells.push((cell, st, cluster, lid));
+        }
+        // Verify every Wide head is immediately followed by a WideTail (`V3`).
+        for x in 0..decoded_cells.len() {
+            if decoded_cells[x].0.wide_tag() == WideTag::Wide {
+                let next_tail = decoded_cells.get(x + 1).is_some_and(|(c, _, _, _)| c.wide_tag() == WideTag::WideTail);
+                if !next_tail {
+                    return Err(err("snapshot Wide head without WideTail"));
+                }
+            }
         }
         dst.write_snapshot_row(row_idx, total, row_id, rflags, semantic, &decoded_cells);
     }
@@ -457,7 +505,7 @@ fn read_screen(r: &mut Reader<'_>, dst: &mut Screen, max_link_id: u32) -> Result
     dst.scroll_bottom = scroll_bottom;
     dst.left_margin = left_margin;
     dst.right_margin = right_margin;
-    Ok(max_row_id)
+    Ok((cols, rows, max_row_id))
 }
 
 /// Encode `term` and `stream` (including unfinished continuation bytes) into a binary snapshot.
@@ -531,6 +579,14 @@ pub fn encode_snapshot(term: &Terminal, stream: &Stream) -> Vec<u8> {
         w.str(uri);
     }
     w.u32(term.current_hyperlink_id());
+    // REP state (`CSI n b`, `V8`)
+    match term.previous_printed_codepoint() {
+        None => w.u8(0),
+        Some(cp) => {
+            w.u8(1);
+            w.u32(cp);
+        }
+    }
 
     // Screens
     write_screen(&mut w, &term.primary);
@@ -642,12 +698,30 @@ pub fn decode_snapshot(data: &[u8], continuation_max: usize) -> Result<(Terminal
     term.rebuild_hyperlink_index();
     let cur_link = r.u32()?;
     term.set_current_hyperlink_id(cur_link);
+    let prev_printed = match r.u8()? {
+        0 => None,
+        1 => Some(r.u32()?),
+        _ => return Err(err("invalid previous_printed tag")),
+    };
+    term.set_previous_printed_codepoint(prev_printed);
 
-    let max_id_p = read_screen(&mut r, &mut term.primary, link_count as u32)?;
-    let max_id_a = read_screen(&mut r, &mut term.alternate, link_count as u32)?;
+    let mut seen_row_ids = std::collections::HashSet::new();
+    let (p_cols, p_rows, max_id_p) =
+        read_screen(&mut r, &mut term.primary, link_count as u32, None, ts_cols, &mut seen_row_ids)?;
+    let (_, _, max_id_a) = read_screen(
+        &mut r,
+        &mut term.alternate,
+        link_count as u32,
+        Some((p_cols, p_rows)),
+        ts_cols,
+        &mut seen_row_ids,
+    )?;
     term.advance_row_counters(max_id_p.max(max_id_a).saturating_add(1), 2);
 
     let cont = r.bytes(MAX_STRING_BYTES)?;
+    if r.pos != r.data.len() {
+        return Err(err("trailing bytes in snapshot"));
+    }
     let mut stream = Stream::new();
     stream.set_continuation_max_bytes(continuation_max);
     if !cont.is_empty() {

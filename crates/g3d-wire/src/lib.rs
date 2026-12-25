@@ -1,5 +1,5 @@
 //! The termd wire protocol (docs/PROTOCOL.md): the frame codec, the JSON payload
-//! types and the terminal-query filter. No I/O and no libghostty, so any client can use it.
+//! types and the terminal-query filter. No I/O and no VT emulator, so any client can use it.
 
 pub mod cells;
 pub mod chord;

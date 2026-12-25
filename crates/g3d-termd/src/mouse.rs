@@ -130,17 +130,19 @@ const MODES: [VtMode; 8] = [
 /// One terminal's mouse encoder state, on its owner thread.
 #[derive(Debug, Default)]
 pub struct Mouse {
-    /// What the encoder was last set to: the modes (one bit each of [`MODES`]), the active
-    /// tracking/format selections, and the geometry. The cell last reported is cleared whenever
-    /// any of these change.
-    set: Option<(u8, MouseTracking, MouseFormat, Geometry)>,
+    /// What the encoder was last set to: the 8 mode bits of [`MODES`] and the geometry. Matching
+    /// base `libghostty-vt` encoder caching, cached `(tracking, format)` and `last_cell` are
+    /// refreshed only when the mode bitmask or geometry changes.
+    set: Option<(u8, Geometry)>,
+    tracking: MouseTracking,
+    format: MouseFormat,
     /// Last reported viewport cell for motion deduplication (Ghostty's `last_cell`).
     last_cell: Option<(u32, u32)>,
 }
 
 impl Mouse {
     pub fn new() -> Result<Self, String> {
-        Ok(Self { set: None, last_cell: None })
+        Ok(Self { set: None, tracking: MouseTracking::Off, format: MouseFormat::X10, last_cell: None })
     }
 
     /// The bytes `s` is in `term`'s current mouse modes (empty: the program didn't ask for it).
@@ -155,12 +157,14 @@ impl Mouse {
             return Err(format!("mouse geometry {g:?}: cell width and height must be non-zero"));
         }
         let modes = MODES.iter().enumerate().fold(0u8, |m, (i, &v)| m | (u8::from(term.modes.get(v)) << i));
-        let tracking = term.mouse_tracking;
-        let format = term.mouse_format;
-        if self.set != Some((modes, tracking, format, g)) {
+        if self.set != Some((modes, g)) {
+            self.tracking = term.mouse_tracking;
+            self.format = term.mouse_format;
             self.last_cell = None;
-            self.set = Some((modes, tracking, format, g));
+            self.set = Some((modes, g));
         }
+        let tracking = self.tracking;
+        let format = self.format;
         if !should_report(s.action, s.button, tracking) {
             return Ok(Vec::new());
         }
@@ -313,7 +317,7 @@ fn alternate_scroll(term: &Terminal, up: bool) -> Vec<u8> {
     if app { vec![0x1b, b'O', dir] } else { vec![0x1b, b'[', dir] }
 }
 
-/// Matches Ghostty's `Parser.MAX_PARAMS` (`vendor/ghostty/src/terminal/Parser.zig`): a CSI with
+/// Matches Ghostty's `Parser.MAX_PARAMS` (Ghostty `src/terminal/Parser.zig`): a CSI with
 /// `params_idx >= 24` (24 or more `;` separators) is dropped without dispatch.
 const MAX_CSI_PARAMS: u8 = 24;
 
@@ -1309,6 +1313,28 @@ mod tests {
             }
         }
         assert!(off_cases >= 2_000, "fuzzer should hit many real tracking-off cases (got {off_cases})");
+    }
+
+    /// Ghostty 1.0.1 (`V5`): DECRST of any tracking mode turns reporting off on a fresh encoder;
+    /// DECRST of any format mode resets encoding format to X10.
+    #[test]
+    fn decrst_of_sibling_mouse_mode_resets_tracking_and_format_matching_ghostty() {
+        let press = |setup: &[u8]| {
+            let g = Geometry { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
+            let mut t = Terminal::new(80, 24);
+            g3d_vt::Stream::new().process(setup, &mut t);
+            let s = Spec { action: Action::Press, button: Some(Button::Left), mods: Mods::empty(), col: 2.0, row: 3.0 };
+            Mouse::new().unwrap().encode(&t, g, &s).unwrap()
+        };
+        for (setup, want) in [
+            (&b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1002l"[..], &b""[..]),
+            (b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1000l\x1b[?1006l", b""),
+            (b"\x1b[?1002h\x1b[?1003l", b""),
+            (b"\x1b[?1003h\x1b[?1006h\x1b[?1015h\x1b[?1015l", b"\x1b[M #$"),
+            (b"\x1b[?1003h\x1b[?1006h\x1b[?1005l", b"\x1b[M #$"),
+        ] {
+            assert_eq!(press(setup), want, "setup {:?}", String::from_utf8_lossy(setup));
+        }
     }
 
     /// A table cell as bytes: `ESC`/`CSI` spelled out, `·` a space, `—` nothing.

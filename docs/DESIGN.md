@@ -1,7 +1,7 @@
 # g3d-termd: design
 
 `g3d-termd` is a terminal multiplexer daemon. It owns every terminal's PTY and process tree plus
-one libghostty-vt `Terminal` per terminal, so it holds the canonical screen and exact scrollback,
+one pure-Rust `g3d-vt` `Terminal` per terminal, so it holds the canonical screen and exact scrollback,
 and it outlives every client that drives it. Clients reach it over the public socket protocol in
 [PROTOCOL.md](./PROTOCOL.md): `g3d` (this repository's client: attach from any real terminal,
 watch, create, type, paste), and programs built on the protocol, such as rmuxai's `agent-termd`
@@ -28,8 +28,7 @@ What the first daemon had, and where it departs from the plan below:
   builds have none), armed by `G3D_TERMD_TEST_HOOKS=1`: an `INPUT`
   of one magic string panics that terminal's owner thread (the panic-boundary test), another stops
   the brain's heartbeat (the watchdog test); a resize to one magic size fails as a size the emulator
-  could not make room for (the refused-resize test: libghostty refuses no size in range but by
-  running out of memory); a `create` of one magic id gets no owner thread, as when the brain has no
+  could not make room for (the refused-resize test: `g3d-vt` refuses no size in range); a `create` of one magic id gets no owner thread, as when the brain has no
   descriptor or thread left for one (the orphaned-create test), and one of another is asked of the
   holder while every descriptor the brain may have is taken (the lost-PTY test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_BRAIN_HANG_FILE` parks a
@@ -193,11 +192,11 @@ send it: the label is that brain's only, and the log says so.
 **Saving and restoring screens.**
 
 - Each owner thread saves a blob (`crates/g3d-termd/src/blob.rs`) every `--snapshot-interval-ms`
-  (2,000) while its `seq` has moved: a libghostty snapshot, LZ4-compressed (`lz4_flex`), in a new
-  memfd sealed against writes, growth and shrinking (macOS: `shm_open` + `shm_unlink`). The header
-  carries a magic, kind (snapshot, or VT repaint), the handoff flag, `seq`, the engine
-  (`libghostty-vt/1.0.1 snapshot/1`), the terminal's id, the lengths and a CRC-32 (IEEE, from
-  `crc32fast`; the design said CRC32C, and any CRC that catches a torn or wrong blob does). The
+  (2,000) while its `seq` has moved: a binary `g3d-vt` snapshot (`G3DSNAP1`), LZ4-compressed
+  (`lz4_flex`), in a new memfd sealed against writes, growth and shrinking (macOS: `shm_open` +
+  `shm_unlink`). The header carries a magic, kind (snapshot, or VT repaint), the handoff flag,
+  `seq`, the engine (`g3d-vt/0.1.0 snapshot/1`), the terminal's id, the lengths and a CRC-32 (IEEE,
+  from `crc32fast`; the design said CRC32C, and any CRC that catches a torn or wrong blob does). The
   format is frozen; `tests/fixtures/blob-v1-vt.bin` is its first fixture.
 - **Departure: the holder creates `seq_marks` once**, at its start (8 bytes × `--max-terminals`
   8,192 = 64 KiB), and hands the same page to every brain, so a new brain reads the dead one's
@@ -407,13 +406,9 @@ gates the magic `INPUT`s, the failing brain, the named engine and the user-manag
 saying so when it is missing, and the hook-driven tests are gated on it). `make`'s release
 binary was checked to hold none of the hooks' strings.
 
-**`make`** builds `g3d-termd` and `g3d` (release, no test hooks) and installs them into
-`G3D_BIN_DIR`, copy then rename, so a running daemon keeps its inode. It fills `vendor/` first
-(`crates/xtask`, from the per-user download cache; [Build and
-vendoring](#build-and-vendoring)). A bare `cargo build` before any `make` (no `vendor/` yet)
-fails inside libghostty-vt-sys's build script ("GHOSTTY_SOURCE_DIR does not contain
-build.zig"), whose message we don't control; `.cargo/config.toml` says to run `make` (or
-`make vendor`) once.
+**`make`** builds `g3d-termd` and `g3d` (release, no test hooks) in 100% pure Rust (zero Zig/C
+toolchain, no vendor step) and installs them into `G3D_BIN_DIR`, copy then rename, so a running
+daemon keeps its inode ([Build and vendoring](#build-and-vendoring)).
 
 **Gates** (all on private sockets and a scratch `--config`, `--env-source daemon` unless the test is
 about the source): `src/env.rs`'s unit tests (the composition: each layer winning over the one
@@ -911,13 +906,13 @@ ended every shell. termd is now two processes per namespace:
       each program  │   (frames + SCM_RIGHTS)         │  the brain
             ▼       │                                 ▼
      shells, each   └────────────────────▶ g3d-termd --brain  (the BRAIN)
-     on its own PTY                        libghostty, the owner threads, the
+     on its own PTY                        g3d-vt, the owner threads, the
                                            public protocol, clients, status
 ```
 
 - The **holder** is the shells' parent and keeps a copy of every PTY master fd. It is small and
-  changes rarely: no libghostty, no tokio, one thread, a `poll` loop. It does not read the PTYs.
-- The **brain** is everything else: one libghostty `Terminal` per terminal on its owner thread,
+  changes rarely: no VT emulator, no tokio, one thread, a `poll` loop. It does not read the PTYs.
+- The **brain** is everything else: one pure-Rust `g3d-vt` `Terminal` per terminal on its owner thread,
   the public protocol, the clients, the status stream, the environment policy. It reads and writes
   its own copy of each master fd. It can crash, be killed, or be replaced, and no shell notices.
 - The brain gets its fds from the holder over `SCM_RIGHTS`: the listening socket, every PTY master,
@@ -926,7 +921,7 @@ ended every shell. termd is now two processes per namespace:
 Both run from the one `g3d-termd` binary: `g3d-termd --ns <ns>` is the holder, which starts
 `g3d-termd --brain` itself (the brain is never started by hand). The holder's code is its own crate,
 `g3d-hold`, which depends on `rustix`, `libc`, `g3d-wire` (the frame codec) and `serde_json` and
-nothing else, so Cargo itself keeps libghostty and tokio out of the holder. On Linux
+nothing else, so Cargo itself keeps `g3d-vt` and tokio out of the holder. On Linux
 the processes name themselves `g3d-termd` and `g3d-termd-brain` (`PR_SET_NAME`), so `ps` and the
 status window tell them apart.
 
@@ -972,18 +967,15 @@ processing. tmux behaves the same when its server is wedged.
 The brain saves each terminal while it runs, so a restarted brain can bring the screen back:
 
 - **Snapshot.** Every `snapshot_interval` (default 2 s), each terminal with new output since its
-  last save encodes a libghostty snapshot on its owner thread, compresses it with LZ4 and writes it
-  into a new anonymous shared-memory object sized to fit (Linux: a `memfd`, then sealed against
-  writes and growth; macOS: `shm_open` of a random name, `shm_unlink` at once, sized once, which is
-  all macOS allows, and written and read through a mapping). It sends that fd to the holder, which keeps the newest two per terminal and
-  closes the older. The object is complete before it is sent, so a crash mid-encode leaves the
-  previous one whole; there are no slots to tear. Its header carries a magic, the engine
-  (`libghostty-vt/1.0.1` plus the snapshot format version), the terminal's id, the `seq` the
-  snapshot is at, the length and a CRC-32. Shared memory, not a file: screens can hold what was
-  typed at a prompt, and RAM-backed objects never reach a disk (beyond swap). Measured: a 120×40 terminal with a full 2 MiB history snapshots to 489 KB in
-  0.3 ms; with a 10 MB history, 2.6 MB in 1.4 ms (decode 5 ms). LZ4 shrinks those to 37 KB and
-  205 KB on build-log text. An idle prompt is 1.2 KB in 8 µs. The cost to the owner thread is
-  well under 0.1% at a 2 s interval.
+  last save encodes a `g3d-vt` binary snapshot (`G3DSNAP1`) on its owner thread, compresses it with
+  LZ4 and writes it into a new anonymous shared-memory object sized to fit (Linux: a `memfd`, then
+  sealed against writes and growth; macOS: `shm_open` of a random name, `shm_unlink` at once, sized
+  once, which is all macOS allows, and written and read through a mapping). It sends that fd to the
+  holder, which keeps the newest two per terminal and closes the older. The object is complete
+  before it is sent, so a crash mid-encode leaves the previous one whole; there are no slots to
+  tear. Its header carries a magic, the engine (`g3d-vt/0.1.0 snapshot/1`), the terminal's id, the
+  `seq` the snapshot is at, the length and a CRC-32. Shared memory, not a file: screens can hold
+  what was typed at a prompt, and RAM-backed objects never reach a disk (beyond swap).
 - **The seq high-water mark.** One fixed-size shared page (`seq_marks`, 64 KiB: `max_terminals`
   8,192 × 8 bytes), created by the holder at its start and handed to every brain, holds each
   terminal's `seq` as one relaxed atomic store at the terminal's slot, set to cover each read
@@ -991,9 +983,9 @@ The brain saves each terminal while it runs, so a restarted brain can bring the 
   brain knows how many bytes the dead brain read after its last snapshot:
   `unseen = high-water − snapshot seq`.
 - **Restore.** The new brain decodes the newest valid slot if its engine string matches its own
-  exactly (the snapshot format is outside libghostty's ABI promise), resizes it to the PTY's
-  current size (`TIOCGWINSZ`, the kernel's truth), and resumes `seq` at the high-water mark, so
-  `seq` never repeats. With no matching snapshot the terminal starts blank.
+  exactly, resizes it to the PTY's current size (`TIOCGWINSZ`, the kernel's truth), and resumes
+  `seq` at the high-water mark, so `seq` never repeats. With no matching snapshot the terminal
+  starts blank (or replays a VT repaint blob on a cross-engine upgrade).
 - **Redraw nudge.** Then termd sends `SIGWINCH` to the PTY's foreground process group (dtach's
   `winch` method and shpool's `simple` mode). Full-screen programs redraw everything; a shell
   redraws its prompt line. Output from the unseen bytes is missing from the screen and history.
@@ -1018,7 +1010,7 @@ A planned replacement loses nothing, because the old brain hands over at an exac
    handoff formats it reads.
 3. The old brain stops accepting connections (the listening socket stays in the holder, so new
    connections wait in its backlog) and stops each owner thread at a cut between PTY reads. Each
-   terminal is encoded at its cut: a libghostty snapshot when the candidate's engine is the same,
+   terminal is encoded at its cut: a `g3d-vt` binary snapshot when the candidate's engine is the same,
    else the formatter's VT repaint with all of its history (exact screen and modes, styled-text
    history). The handoff record (per terminal: id, handle, pid, argv, cwd, created time, seq,
    title, pwd, colours, cell size, scrollback cap; plus the recent errors and counters) and the
@@ -1817,7 +1809,7 @@ the terminal's **owner thread**, and it does everything that touches the termina
      `Op::Suspend`) capped at `3.0`. Every live non-`VIEW` `CELLS` frame sent deducts `1.0` token
      floored at `0.0` (forced `FULL`s bypass token and window waits; `VIEW` leaves the bucket
      untouched). Idle keystrokes and rapid 3-frame bursts send at `0 ms`, while sustained floods
-     coalesce in `libghostty-vt` at `pace_hz`. `Owner::run` folds the earliest `cells_pace_due`
+     coalesce in `g3d-vt` at `pace_hz`. `Owner::run` folds the earliest `cells_pace_due`
      into `poll()` ONLY when an unsuspended live non-lagging cells subscriber has
      `has_pending && cells_inflight_window > 0 && pace_tokens < 1.0 && !observe_sync_output()`,
      yielding zero idle wakeups.
@@ -2162,9 +2154,10 @@ expects, and termd uses Ghostty's.
 **Keys.** A key event carries W3C `KeyboardEvent` semantics (`code`, `key`, modifiers, the text it
 typed, press/repeat/release), the model Ghostty's own apprts hand its core (`KeyEvent`: the
 physical key, mods, consumed mods, UTF-8, the unshifted codepoint, src/input/key.zig) and whose
-physical keys Ghostty names by W3C `code` values. termd builds libghostty's `KeyEvent` from it and
-encodes it with libghostty's `KeyEncoder` after `set_options_from_terminal` (Kitty flags,
-modifyOtherKeys 2, DECCKM, DECKPAM, 1035, 1036, DECBKM), in `crates/g3d-termd/src/keys.rs`. The
+physical keys Ghostty names by W3C `code` values. `crates/g3d-termd/src/keys.rs` encodes each
+event directly in pure Rust (ported from Ghostty's `key_encode.zig`, `function_keys.zig`, and
+`kitty.zig`) against `g3d-vt`'s live keyboard modes (Kitty flags, modifyOtherKeys 2, DECCKM,
+DECKPAM, 1035, 1036, DECBKM). The
 client resolves what its OS knows and termd doesn't: the layout, dead keys, the input method,
 Option-as-character (all into `text`). termd derives what the W3C event leaves implicit: the
 unshifted character (the client's `key` when it is unshifted, a shifted letter lowercased, else the
@@ -2178,13 +2171,10 @@ another character than the key's own (`å` on A) typed that character, so the ev
 Ghostty's default (`false`); any other Alt (`g3d key alt+a`, a Linux browser, Alt on an arrow) is
 Alt. `true` is Alt for every event, the key's own character in place of Option's (with Shift as a
 US key has it, as Ghostty's macOS apprt translates the key without Option): Option+A is `ESC a`.
-`false` is a character modifier for every event: even Alt+A types `a`. libghostty reads the option
-only when it is built for macOS (key_encode.zig tests the target at compile time), so `keys.rs`
-pins it true on every platform and makes `false` itself around the same encoder, the three places
-it differs: no ESC prefix for Alt (mode 1036 off for that event), modifyOtherKeys 2 reading a
-character key's modifiers without Alt (the event encoded without it, which changes nothing else on
-the way there for a key with no PC-style sequence), and Kitty's associated text (flag 16) kept with
-Alt held (`;` and the code points added to the encoder's `CSI … u`, as Ghostty writes them). For a
+`false` is a character modifier for every event: even Alt+A types `a`. `keys.rs` honors
+`option_as_alt` natively on every platform: no ESC prefix for Alt (mode 1036 off for that event),
+modifyOtherKeys 2 reading a character key's modifiers without Alt, and Kitty's associated text
+(flag 16) kept with Alt held. For a
 Mac browser's Option+A under `auto`:
 
 | program's mode | bytes (Ghostty's default) | with `true` |
@@ -2210,13 +2200,12 @@ which bash runs as `;2;13~` and python reads as junk), with Alt `ESC \r`; Ctrl+S
 letter's C0 byte (Ghostty: fixterms' `CSI 97;6u`); Ctrl+`[`, Ctrl+I and Ctrl+M are `ESC`, `TAB`, `CR`
 (Ghostty leaves them to fixterms on purpose); Ctrl+Backspace is `^W`, readline's and zsh's word
 rubout, as VS Code's terminal binds it (`deleteWordLeft`), since a browser keeps Ctrl+W for itself
-(Ghostty: `^H`). libghostty has no getter for modifyOtherKeys, so `keys.rs` asks the encoder, set
-from the terminal: Ctrl+P is `0x10` unless state 2 is on. The lock modifiers ride as Ghostty sends
+(Ghostty: `^H`). `g3d-vt` tracks `modify_other_keys` directly on `Terminal`. The lock modifiers ride as Ghostty sends
 them: its `KittyMods.fromInput` carries caps_lock and num_lock into the Kitty modifiers (bits 64 and
 128 in the Kitty spec), so Shift+Enter with NumLock on is `CSI 13;130u` to a Kitty program from a
 termd client as from Ghostty. PROTOCOL.md's table of keys is checked against the encoder by a unit test.
 
-**Paste.** A paste is framed as Ghostty frames one, by libghostty's paste encoder (Ghostty's
+**Paste.** A paste is framed as Ghostty frames one, in pure Rust (ported from Ghostty's
 `paste.zig`, `crates/g3d-termd/src/paste.rs`): bracketed in `ESC[200~`…`ESC[201~` when mode 2004 is
 on, else each `\n` as `\r` (xterm); xterm's strip list (NUL, BS, ENQ, EOT, ESC, DEL and the tty's
 control characters) made spaces in both, so pasted text can't close its bracket early or carry an
@@ -2291,17 +2280,15 @@ terminal's owner thread against the `Terminal` that has parsed every mode change
 ([`mouse`](./PROTOCOL.md#mouse-14)). A terminal attached with `g3d attach` encodes its own mouse and
 sends `INPUT`.
 
-**Encoding.** `crates/g3d-termd/src/mouse.rs` runs libghostty's mouse encoder (libghostty-rs
-`mouse::Encoder`, Ghostty's src/input/mouse_encode.zig), set from the terminal
-(`set_options_from_terminal`: the tracking 9/1000/1002/1003 and the format default/1005/1006/
-1015/1016) and given the terminal's geometry (cols × rows of `cell_px`, no padding). It is
-Ghostty's encoding byte for byte, and Ghostty's rules for what goes unreported: X10 hears presses of
-the three buttons only, normal tracking no motion, button-event no motion without a button, the
-default format nothing past cell 223, buttons 10 and 11 nothing. A move is reported once per cell
-(the encoder's `track_last_cell`, Ghostty's `last_cell`), so a client that sends every pixel still
-makes one report per cell. libghostty forgets that cell whenever its options or size are set, so
-`mouse.rs` sets them only when the program's mouse modes (read as the eight DEC modes) or the
-geometry change. The client says where the pointer is in cells, fractional (`col` 3.5 is the middle
+**Encoding.** `crates/g3d-termd/src/mouse.rs` implements a pure-Rust port of Ghostty's mouse
+encoder (`src/input/mouse_encode.zig`) against `g3d-vt`'s live mouse modes (tracking 9/1000/1002/1003
+and format default/1005/1006/1015/1016) and the terminal's geometry (cols × rows of `cell_px`, no
+padding). It is Ghostty's encoding byte for byte, and Ghostty's rules for what goes unreported: X10
+hears presses of the three buttons only, normal tracking no motion, button-event no motion without
+a button, the default format nothing past cell 223, buttons 10 and 11 nothing. A move is reported
+once per cell (Ghostty's `last_cell`), so a client that sends every pixel still makes one report
+per cell; `mouse.rs` clears `last_cell` whenever the eight DEC mouse mode bits or geometry change.
+The client says where the pointer is in cells, fractional (`col` 3.5 is the middle
 of the fourth column), never in pixels: the pixel space SGR-pixels reports in is termd's own, the
 `cell_px` that `CSI 14 t` and `CSI 16 t` answer with, which a client can't know. The position is
 clamped to the screen's last pixel, so a drag that left the window goes on reporting its edge.
@@ -2562,59 +2549,22 @@ ours.
 
 ## Build and vendoring
 
-- `libghostty-vt` comes from libghostty-rs by git rev (`cd4d497e`, which pins Ghostty
-  `vt-1.0.1`) until a 1.0-based crates.io release exists.
-- The Ghostty source and its dependencies come from the **release tarballs**
-  (`libghostty-vt-1.0.1.tar.gz` and `-deps.tar.gz` from release.files.ghostty.org),
-  never a git fetch at build time. Zig 0.17.x is required (libghostty's
-  `minimum_zig_version` is 0.17.0; any 0.17 patch works, 0.16 and 0.18 don't); the host's
-  (x86_64/aarch64 Linux, arm64/x86_64 macOS) comes from ziglang.org. `.cargo/config.toml`
-  points `GHOSTTY_SOURCE_DIR`, `GHOSTTY_ZIG_SYSTEM_DIR` and `ZIG` at `vendor/` with
-  `relative = true`, so no tracked file holds an absolute path (a `ZIG` in the environment
-  wins).
-- **`git clone && make` needs no setup step.** `make` fills `vendor/`
-  before every build (`crates/xtask/src/vendor.rs`; `make vendor` does only that):
-  - `vendor/` (gitignored) is the checkout's own: real directories `ghostty/`,
-    `ghostty-deps/`, `zig/`, and `.pins` (the pinned versions and SHA-256s it was unpacked
-    from, written last). When `.pins` matches the code's pins it returns at once,
-    needing no network; a changed pin unpacks `vendor/` anew. A `vendor/` that is a symlink
-    (the old `termd-vendor.sh DIR` layout) stops it, saying to remove the link.
-  - The downloads live once per user, in `$XDG_CACHE_HOME/termd/vendor/` (unset:
-    `$HOME/Library/Caches` on macOS, `$HOME/.cache` elsewhere), under `libghostty-vt-<version>/` and
-    `zig-<version>/` (about 65 MB for one host). A new checkout or worktree fills from it with
-    no download (about 2 s); the network is needed once per user and pin (about 25 s).
-  - **Every file is checked each time it is unpacked**, from the cache or fresh: its pinned
-    SHA-256 (Zig's from ziglang.org's `index.json`), then its minisign signature (Ghostty's
-    and Zig's published keys), whose trusted comment must name the file. A failure unpacks
-    nothing, removes the bad cached copy, and names the URL, the expected hash and how to
-    retry (run `make` again).
-  - **The verifier is ours, built with the workspace**: `crates/xtask`, on the
-    `minisign-verify` crate (no dependencies; pinned in `Cargo.lock`). Rust is what termd
-    builds with, so the signature check needs nothing installed and runs the same on every
-    host. The other options were worse: requiring `minisign`/`rsign2` is a setup step on every
-    machine (neither ships with Linux or macOS), and checking the SHA-256 pins alone when no
-    minisign is found makes the check depend on what happens to be installed. The pin is the
-    strong check for a known file (it is what the signature was checked against when it was
-    pinned); the signature makes a wrong pin, or a pin bump, fail on the publisher's key.
-  - Bumping a pin: set the version and SHA-256s in `crates/xtask/src/vendor.rs` (Zig's from
-    `index.json`; the signatures are then checked on the first fetch). libghostty-vt-sys's
-    build script reruns on its env (the `vendor/` paths), not on the files under them, so a
-    libghostty-vt bump comes with libghostty-rs's rev (`Cargo.toml`), which rebuilds it.
-- Linux amd64/arm64: native, or arm64 cross-built with cargo-zigbuild and that Zig (proven below).
-- macOS: built on the Mac. termd is unix-only: there is no Windows build (no PTYs).
-- Builds are capped (`CARGO_BUILD_JOBS=8`) and `target/` is gitignored.
-- `libghostty-vt-sys` builds `ReleaseFast` in every profile (`[profile.dev.package]`): its
-  Debug mode parses a flood slowly enough to stall the daemon's own tests.
-- **What `make` builds**: `g3d-termd` and `g3d`, natively, installed into `G3D_BIN_DIR`
-  (`$HOME/.local/bin` by default). Cross-building is not wired into the Makefile. Proven by hand on
-  2026-11-12: `aarch64-unknown-linux-musl` through cargo-zigbuild and the vendored Zig built
-  libghostty itself in about 90 s, and the arm64 daemon, run under qemu-aarch64, created a
-  terminal, answered `list` and `capture` (styles intact) and stopped cleanly. TODO, in order:
-  1. linux-arm64 on real hardware (and a glibc build if a target needs one), and a `make` target
-     for it;
-  2. macOS darwin-amd64 (darwin-arm64 is done: built natively on an Apple Silicon Mac, every gate;
-     MACOS.md): an Intel Mac, or rustup's `x86_64-apple-darwin` target on an arm64 one;
-  3. release binaries per platform.
+- **100% pure Rust, zero second toolchain.** `g3d-termd` uses the workspace's own `#![forbid(unsafe_code)]`
+  `crates/g3d-vt` and `crates/glyph-unicode` crates — no Zig, no C FFI, no `vendor/` download step,
+  and zero git dependencies (`deny.toml` sets `allow-git = []`).
+- **`git clone && make` needs no setup step.** `make` builds `g3d-termd` and `g3d` (release, no
+  test hooks, machine-path remapping verified by `crates/xtask/src/release.rs`) and installs them
+  into `G3D_BIN_DIR` (`$HOME/.local/bin` by default). `make notices` bundles cargo-about crate
+  notices plus the embedded MIT / Unicode-3.0 notices (`crates/g3d-vt/NOTICE`,
+  `crates/glyph-unicode/NOTICE`, `notices/ghostty/LICENSE`, `notices/uucode/*`).
+- `[profile.dev.package]` builds `g3d-vt`, `glyph-unicode`, and `lz4_flex` at `opt-level = 3` in
+  `dev` test builds so 300,000-line flood tests parse and snapshot at full speed.
+- Linux and macOS only (no Windows build: no PTYs). Parallel builds are capped politely
+  (`jobs = 8` in `.cargo/config.toml`), and `target/` is gitignored.
+
+*(Historical note: prior to Wave 4 Stage 3, `g3d-termd` linked `libghostty-vt 1.0.1` via Zig 0.17
+and `xtask/src/vendor.rs`. Those build probes and prebuilt-archive notes were superseded once
+`g3d-vt` reached parity and replaced `libghostty-vt`.)*
 
 ### Not built: prebuilt libghostty
 

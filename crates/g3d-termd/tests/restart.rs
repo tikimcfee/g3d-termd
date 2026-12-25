@@ -844,3 +844,38 @@ fn a_terminal_refused_to_an_upgrades_candidate_aborts_the_upgrade() {
     answers(&mut n, "a");
     answers(&mut n, "b");
 }
+
+/// End-to-end snapshot restore test (`V1`/`V2`): after a SIGKILL brain crash restores a terminal
+/// from its saved `G3DSNAP1` snapshot, `ESC[2J ESC[H AFTER` erases the pre-restore screen cleanly
+/// (never leaving stale text like `"AFTER-before-restore"`) and subsequent `Op::Resize` succeeds.
+#[test]
+fn restored_snapshot_obeys_erase_and_resize_end_to_end() {
+    let d = Daemon::start_with(&["--idle-exit", "0", "--snapshot-interval-ms", "100"]);
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    create(&mut c, "t", &["sh", "-c", "stty raw -echo; echo hello-before-restore; exec cat"], 40, 5);
+    wait_until(15, "screen saved", || {
+        let st: StatusReply = c.request(Op::Status).unwrap();
+        capture(&mut c, "t").contains("hello-before-restore")
+            && st.status.terminals.iter().any(|t| t.id == "t" && t.saved_seq.is_some_and(|s| s > 0))
+    });
+    // Wait one snapshot interval after the output settled so the snapshot covers the final seq.
+    std::thread::sleep(Duration::from_millis(250));
+    kill(c.welcome.pid.unwrap(), libc::SIGKILL);
+    c = d.reconnect(&instance);
+    let st: StatusReply = c.request(Op::Status).unwrap();
+    let t = st.status.terminals.iter().find(|t| t.id == "t").unwrap();
+    assert_eq!(t.restored.as_deref(), Some("exact"), "expected exact snapshot restore: {t:?}");
+
+    let s = subscribe(&mut c, "t", Role::Own, None);
+    c.input(s.handle, b"\x1b[2J\x1b[HAFTER").unwrap();
+    wait_until(10, "AFTER shown", || capture(&mut c, "t").contains("AFTER"));
+    let cap = capture(&mut c, "t");
+    assert_eq!(cap.trim(), "AFTER", "ESC[2J after snapshot restore left stale text: {cap:?}");
+
+    // Resizing the restored terminal after output must not panic or close it (V2).
+    let _: Empty = c.request(Op::Resize(Resize { handle: s.handle, cols: 24, rows: 8 })).unwrap();
+    let _: Empty = c.request(Op::Resize(Resize { handle: s.handle, cols: 60, rows: 6 })).unwrap();
+    c.input(s.handle, b"-OK").unwrap();
+    wait_until(10, "AFTER-OK shown after resize", || capture(&mut c, "t").contains("AFTER-OK"));
+}

@@ -320,10 +320,12 @@ fn frozen_goldens_match_all_53_libghostty_certified_cases() {
     assert!(!lines.is_empty() && lines.len().is_multiple_of(2), "malformed frozen_goldens.txt");
 
     let mut checked = 0usize;
+    let mut seen_names = std::collections::HashSet::new();
     for pair in lines.as_chunks::<2>().0 {
         let case_parts: Vec<&str> = pair[0].split_whitespace().collect();
         assert_eq!(case_parts[0], "CASE");
         let name = case_parts[1];
+        assert!(seen_names.insert(name), "duplicate golden case name `{name}`");
         let cols: u16 = case_parts[2].parse().unwrap();
         let rows: u16 = case_parts[3].parse().unwrap();
         let sb: usize = case_parts[4].parse().unwrap();
@@ -372,22 +374,304 @@ fn frozen_goldens_match_all_53_libghostty_certified_cases() {
         );
         assert_eq!(got_line, pair[1], "frozen golden mismatch on case `{name}`");
 
-        // Also check 7-byte chunked feeding matches whole-buffer feeding on every non-resize case.
-        if resizes.is_empty() {
+        // Also verify 7-byte and 1-byte chunked feeding match whole-buffer feeding (`V11`).
+        for &chunk_size in &[7usize, 1usize] {
+            if chunk_size == 1 && bytes.len() > 8192 {
+                continue;
+            }
             let mut t2 = Terminal::with_scrollback(usize::from(cols), usize::from(rows), sb);
             let mut s2 = Stream::new();
-            for chunk in bytes.chunks(7) {
+            for chunk in bytes.chunks(chunk_size) {
                 s2.process(chunk, &mut t2);
             }
             let pty2 = if name.starts_with("pty_") { t2.take_outbound() } else { Vec::new() };
+            for &(nc, nr) in &resizes {
+                t2.resize(usize::from(nc), usize::from(nr));
+            }
             let snap2 = snapshot_g3d(&t2, cur_c, cur_r);
             let sb2: Vec<String> = (0..t2.screen().scrollback_len()).map(|i| scrollback_row_text(&t2, i)).collect();
-            assert_eq!(digest_snapshot(&snap2, &pty2, &sb2), dig, "7-byte chunked feeding diverged on `{name}`");
+            assert_eq!(
+                digest_snapshot(&snap2, &pty2, &sb2),
+                dig,
+                "{chunk_size}-byte chunked feeding diverged on `{name}`"
+            );
         }
 
         checked += 1;
     }
     assert_eq!(checked, 53, "expected all 53 frozen goldens");
+}
+
+/// Live-vs-restored snapshot differential suite (`V1`, `V2`, `V8`): proves restored screens match
+/// live screens across all erase ops (`2J/K/J/2K/1K/22J`), scroll recycling (`sb=0` & `sb>0`),
+/// wide-char overwrites, `REP` (`CSI n b`), and 200 randomized continued-feeding + resize seeds.
+#[test]
+fn snapshot_restore_matches_live_across_erases_scroll_wide_rep_and_resize_fuzz() {
+    let mk = |cols: usize, rows: usize, sb: usize, bytes: &[u8]| {
+        let mut t = Terminal::with_scrollback(cols, rows, sb);
+        let mut s = Stream::new();
+        s.set_continuation_max_bytes(4096);
+        s.process(bytes, &mut t);
+        (t, s)
+    };
+    let restore = |t: &Terminal, s: &Stream| decode_snapshot(&encode_snapshot(t, s), 4096).expect("decode");
+
+    // 1. All erase sequences after restore (V1).
+    for erase in [
+        &b"\x1b[2J"[..],
+        b"\x1b[H\x1b[K",
+        b"\x1b[H\x1b[J",
+        b"\x1b[H\x1b[2K",
+        b"\x1b[H\x1b[5X",
+        b"\x1b[H\x1b[1K",
+        b"\x1b[22J",
+    ] {
+        let (mut a, mut sa) = mk(20, 4, 100, b"hello\r\nworld");
+        let (mut b, mut sb) = restore(&a, &sa);
+        sa.process(erase, &mut a);
+        sb.process(erase, &mut b);
+        assert_eq!(snapshot_g3d(&b, 20, 4), snapshot_g3d(&a, 20, 4), "erase {:?}", String::from_utf8_lossy(erase));
+        b.primary.assert_invariants();
+    }
+
+    // 2. Scroll recycling on both sb=0 and sb>0 after restore (V1/V2).
+    for sbk in [0usize, 100] {
+        let (mut a, mut sa) = mk(20, 4, sbk, b"\x1b[31mone\r\n\x1b[32mtwo\r\n\x1b[33mthree\r\n\x1b[34mfour");
+        let (mut b, mut sb) = restore(&a, &sa);
+        let post = b"\x1b[0m\r\n\r\n\r\n\r\n\r\n\r\nX";
+        sa.process(post, &mut a);
+        sb.process(post, &mut b);
+        a.resize(12, 4);
+        b.resize(12, 4);
+        assert_eq!(snapshot_g3d(&b, 12, 4), snapshot_g3d(&a, 12, 4), "scroll+resize sb={sbk}");
+        b.primary.assert_invariants();
+    }
+
+    // 3. Wide overwrite & REP (CSI n b) after restore (V1/V8).
+    {
+        let (mut a, mut sa) = mk(20, 2, 0, "漢字".as_bytes());
+        let (mut b, mut sb) = restore(&a, &sa);
+        assert!(b.screen().viewport_row(0).has_wide());
+        sa.process(b"\x1b[Ha", &mut a);
+        sb.process(b"\x1b[Ha", &mut b);
+        assert_eq!(snapshot_g3d(&b, 20, 2), snapshot_g3d(&a, 20, 2));
+        b.primary.assert_invariants();
+
+        let (mut a, mut sa) = mk(20, 2, 10, b"Z");
+        let (mut b, mut sb) = restore(&a, &sa);
+        sa.process(b"\x1b[4b", &mut a);
+        sb.process(b"\x1b[4b", &mut b);
+        assert_eq!(snapshot_g3d(&b, 20, 2), snapshot_g3d(&a, 20, 2), "REP after restore");
+    }
+
+    // 4. 200-seed randomized live-vs-restored continued feeding + resize + ED 22 fuzz (V1/V2/V8).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+    let ops: &[&[u8]] = &[
+        b"abc",
+        b"0123456789",
+        "漢字".as_bytes(),
+        b"\r\n",
+        b"\x1b[31mR\x1b[0m",
+        b"\x1b[42;1mG",
+        b"\x1b[2J",
+        b"\x1b[22J",
+        b"\x1b[H\x1b[K",
+        b"\x1b[1K",
+        b"\x1b[2K",
+        b"\x1b[J",
+        b"\x1b[2M",
+        b"\x1b[1L",
+        b"\x1b[2X",
+        b"\x1b[3b",
+        b"\x1b[H",
+        b"\x1b[2;3H",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"\x1b[?2027h",
+        b"\x1b]8;;https://ex.test/1\x07L\x1b]8;;\x07",
+    ];
+    for seed in 1..=200u64 {
+        let mut r = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let cols = 3 + r.below(24);
+        let rows = 2 + r.below(8);
+        let sbk = [0usize, 5, 40][r.below(3)];
+        let mut pre = Vec::new();
+        for _ in 0..35 {
+            pre.extend_from_slice(ops[r.below(ops.len())]);
+        }
+        let mut post = Vec::new();
+        for _ in 0..45 {
+            post.extend_from_slice(ops[r.below(ops.len())]);
+        }
+        let (c2, r2) = (2 + r.below(30), 2 + r.below(10));
+
+        let (mut live, mut sl) = mk(cols, rows, sbk, &pre);
+        let (mut rest, mut sr) = restore(&live, &sl);
+        sl.process(&post, &mut live);
+        sr.process(&post, &mut rest);
+        assert_eq!(
+            snapshot_g3d(&rest, cols as u16, rows as u16),
+            snapshot_g3d(&live, cols as u16, rows as u16),
+            "post-restore feed mismatch on seed {seed}"
+        );
+        live.resize(c2, r2);
+        rest.resize(c2, r2);
+        rest.primary.assert_invariants();
+        rest.alternate.assert_invariants();
+        assert_eq!(
+            snapshot_g3d(&rest, c2 as u16, r2 as u16),
+            snapshot_g3d(&live, c2 as u16, r2 as u16),
+            "post-restore resize mismatch on seed {seed}"
+        );
+    }
+}
+
+/// Crafted snapshot validation (`V3`): rejects oversized cell counts (OOM amplification),
+/// `max_scrollback == 0 && total > rows`, alt/primary or tabstop dimension mismatches,
+/// `row_id == u64::MAX`, duplicate `row_id`s, and malformed `Wide` / `WideTail` tags.
+#[test]
+fn decode_snapshot_rejects_crafted_oversized_and_inconsistent_blobs() {
+    fn screen_blob(cols: u32, rows: u32, max_sb: u32, total: u32, row_id: impl Fn(u32) -> u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [cols, rows, max_sb, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0, 0, 0, 0, 0]); // style
+        b.push(0); // pending wrap
+        b.push(0); // no saved cursor
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0xff]); // charsets
+        for v in [0, rows - 1, 0, cols - 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes()); // styles
+        b.extend_from_slice(&total.to_le_bytes());
+        for i in 0..total {
+            b.extend_from_slice(&row_id(i).to_le_bytes());
+            b.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        b
+    }
+
+    let base_for = |ts_cols: usize| -> Vec<u8> {
+        let t = Terminal::with_scrollback(ts_cols, 1, 0);
+        let snap = encode_snapshot(&t, &Stream::new());
+        let needle: Vec<u8> = [ts_cols as u32, 1, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pos = (1000..snap.len()).find(|&i| snap[i..].starts_with(&needle)).unwrap();
+        snap[..pos].to_vec()
+    };
+    let craft = |ts_cols: usize, p: Vec<u8>, a: Vec<u8>| {
+        let mut s = base_for(ts_cols);
+        s.extend(p);
+        s.extend(a);
+        s.extend_from_slice(&0u32.to_le_bytes()); // empty continuation
+        s
+    };
+
+    // 1. 16384x16384 OOM amplification (~2.1 GB from 198 KB blob).
+    let oom = craft(
+        16384,
+        screen_blob(16384, 16384, 0, 16384, |i| u64::from(i) + 1),
+        screen_blob(16384, 16384, 0, 16384, |i| u64::from(i) + 20000),
+    );
+    assert!(decode_snapshot(&oom, 4096).is_err(), "OOM blob must be rejected");
+
+    // 2. sb=0 with total > rows.
+    let sb0 =
+        craft(10, screen_blob(10, 3, 0, 6, |i| u64::from(i) + 1), screen_blob(10, 3, 0, 3, |i| u64::from(i) + 10));
+    assert!(decode_snapshot(&sb0, 4096).is_err(), "sb=0 total>rows must be rejected");
+
+    // 3. Alt dims != primary dims.
+    let alt_mismatch =
+        craft(80, screen_blob(80, 24, 100, 24, |i| u64::from(i) + 1), screen_blob(10, 5, 0, 5, |i| u64::from(i) + 100));
+    assert!(decode_snapshot(&alt_mismatch, 4096).is_err(), "alt!=primary dims must be rejected");
+
+    // 4. Tabstop width != screen cols.
+    let ts_mismatch = craft(
+        2,
+        screen_blob(80, 24, 100, 24, |i| u64::from(i) + 1),
+        screen_blob(80, 24, 0, 24, |i| u64::from(i) + 100),
+    );
+    assert!(decode_snapshot(&ts_mismatch, 4096).is_err(), "tabstops!=cols must be rejected");
+
+    // 5. row_id == u64::MAX (wrap-around).
+    let max_id = craft(
+        10,
+        screen_blob(10, 3, 100, 3, |i| u64::MAX - u64::from(i)),
+        screen_blob(10, 3, 0, 3, |i| u64::from(i) + 1),
+    );
+    assert!(decode_snapshot(&max_id, 4096).is_err(), "row_id u64::MAX must be rejected");
+
+    // 6. Duplicate row_ids.
+    let dup_id = craft(10, screen_blob(10, 3, 100, 3, |_| 7), screen_blob(10, 3, 0, 3, |_| 7));
+    assert!(decode_snapshot(&dup_id, 4096).is_err(), "duplicate row_ids must be rejected");
+
+    // 7. Malformed Wide cell without WideTail.
+    let mut bad_wide_p = screen_blob(4, 1, 0, 0, |_| 1);
+    let len = bad_wide_p.len();
+    bad_wide_p[len - 4..].copy_from_slice(&1u32.to_le_bytes()); // total = 1
+    bad_wide_p.extend_from_slice(&1u64.to_le_bytes()); // row_id = 1
+    bad_wide_p.extend_from_slice(&[0u8, 0u8]); // flags, semantic
+    bad_wide_p.extend_from_slice(&1u16.to_le_bytes()); // live = 1 cell
+    bad_wide_p.push(1u8 | (1 << 6)); // WideTag::Wide + scalar, with no WideTail following
+    bad_wide_p.extend_from_slice(&(u32::from('漢')).to_le_bytes());
+    let bad_wide = craft(4, bad_wide_p, screen_blob(4, 1, 0, 1, |_| 2));
+    assert!(decode_snapshot(&bad_wide, 4096).is_err(), "Wide without WideTail must be rejected");
+}
+
+/// Live VT formatter fidelity (`V7`): mode 2027 emitted before ZWJ cluster content, trailing
+/// `WideSpacerHead` kept when next row no longer starts with a wide head, and active last-DECSET
+/// mouse tracking/format reproduced accurately even when multiple mouse mode bits are set.
+#[test]
+fn format_rows_reproduces_mode_2027_zwj_overwritten_wide_wrap_and_mouse_priority() {
+    // 1. Mode 2027 + ZWJ family emoji on 10 columns + two more lines.
+    {
+        let mut src = Terminal::with_scrollback(10, 3, 50);
+        let mut s = Stream::new();
+        s.process(
+            "\x1b[?2027habcdefg\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\r\nsecond\r\nthird".as_bytes(),
+            &mut src,
+        );
+        let total = src.screen().total_rows();
+        let vt = format_rows(&src, total - src.rows(), total - 1, FormatOptions::vt(false, true, FormatExtras::ALL));
+        let mut dst = Terminal::with_scrollback(10, 3, 50);
+        Stream::new().process(&vt, &mut dst);
+        assert_eq!(snapshot_g3d(&dst, 10, 3), snapshot_g3d(&src, 10, 3));
+    }
+
+    // 2. 5 columns: `abcd漢` wraps leaving spacer head at col 4, then `ESC[2;1Hxy` overwrites row 1.
+    {
+        let mut src = Terminal::with_scrollback(5, 2, 0);
+        let mut s = Stream::new();
+        s.process("abcd\u{6F22}\x1b[2;1Hxy".as_bytes(), &mut src);
+        let vt = format_rows(&src, 0, 1, FormatOptions::vt(false, true, FormatExtras::ALL));
+        let mut dst = Terminal::with_scrollback(5, 2, 0);
+        Stream::new().process(&vt, &mut dst);
+        assert_eq!(snapshot_g3d(&dst, 5, 2), snapshot_g3d(&src, 5, 2));
+    }
+
+    // 3. Multi-bit mouse tracking & format last-DECSET-wins fidelity.
+    for seq in [&b"\x1b[?1000h\x1b[?1015h\x1b[?1006h"[..], b"\x1b[?1003h\x1b[?1000h\x1b[?1006h"] {
+        let mut src = Terminal::with_scrollback(20, 4, 0);
+        Stream::new().process(seq, &mut src);
+        let vt = format_rows(&src, 0, 3, FormatOptions::vt(false, true, FormatExtras::ALL));
+        let mut dst = Terminal::with_scrollback(20, 4, 0);
+        Stream::new().process(&vt, &mut dst);
+        assert_eq!(dst.mouse_tracking, src.mouse_tracking, "tracking mismatch for {:?}", String::from_utf8_lossy(seq));
+        assert_eq!(dst.mouse_format, src.mouse_format, "format mismatch for {:?}", String::from_utf8_lossy(seq));
+    }
 }
 
 /// Binary snapshot codec round-trips complete terminal state (scrollback, styles, clusters,

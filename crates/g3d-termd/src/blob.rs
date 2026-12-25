@@ -8,7 +8,7 @@
 //! ```text
 //! offset size
 //! 0      8    magic "G3DBLOB1"
-//! 8      1    kind: 1 = libghostty snapshot, 2 = VT repaint (any engine replays it)
+//! 8      1    kind: 1 = engine binary snapshot (`G3DSNAP1`), 2 = VT repaint (any engine replays it)
 //! 9      1    flags: bit 0 = an upgrade's handoff (exact at `seq`, carries pending input)
 //! 10     2    0
 //! 12     4    CRC-32 (IEEE) of everything after the header

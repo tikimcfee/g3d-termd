@@ -101,6 +101,11 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
     if opts.kind == FormatKind::Vt && opts.extras.screen_alt && term.active == ActiveScreen::Alternate {
         out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
     }
+    // Emit mode 2027 (grapheme clustering) BEFORE row content so multi-codepoint ZWJ clusters
+    // printed during replay occupy the same width and never spill/scroll the screen (`V7`).
+    if opts.kind == FormatKind::Vt && opts.extras.modes && term.modes.get(Mode::GraphemeCluster) {
+        out.push_str("\x1b[?2027h");
+    }
 
     let mut cur_style = Style::default();
     let mut cur_link: u32 = 0;
@@ -118,9 +123,15 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
             }
             FormatKind::Vt => {
                 // Soft-wrapped rows under `unwrap: true` rely on autowrap (enabled by caller's
-                // preamble) to wrap cleanly at `cols` without emitting a hard CRLF.
+                // preamble) to wrap cleanly at `cols` without emitting a hard CRLF. Only drop a
+                // trailing `WideSpacerHead` when the next row actually starts with a wide head
+                // so overwritten narrow continuations stay on the next row (`V7`).
                 let trim_row = opts.trim && !soft_wrap;
-                format_row_vt(term, &row, trim_row, opts.unwrap && soft_wrap, &mut cur_style, &mut cur_link, &mut out);
+                let drop_trailing_spacer = opts.unwrap
+                    && soft_wrap
+                    && !is_last
+                    && screen.screen_row(sy + 1).cells().first().is_some_and(|c| c.wide_tag() == WideTag::Wide);
+                format_row_vt(term, &row, trim_row, drop_trailing_spacer, &mut cur_style, &mut cur_link, &mut out);
                 if !is_last && !(opts.unwrap && soft_wrap) {
                     // Reset SGR/hyperlink before CRLF so BCE/links never bleed across newlines.
                     if cur_link != 0 {
@@ -396,7 +407,9 @@ fn write_extras(term: &Terminal, extras: FormatExtras, out: &mut String) {
         }
     }
 
-    // 4. Modes differing from their defaults (Origin last among positioning modes, before CUP).
+    // 4. Modes differing from their defaults (Origin last among positioning modes, before CUP;
+    //    active mouse tracking/format re-emitted last so last-DECSET-wins reproduces exact live
+    //    mouse state even when multiple mode bits are set — `V7`).
     if extras.modes {
         for &mode in &ALL_MODES {
             if matches!(
@@ -408,6 +421,7 @@ fn write_extras(term: &Terminal, extras: FormatExtras, out: &mut String) {
                     | Mode::Column132
                     | Mode::EnableLeftAndRightMargin
                     | Mode::Origin
+                    | Mode::GraphemeCluster
             ) {
                 continue;
             }
@@ -418,6 +432,54 @@ fn write_extras(term: &Terminal, extras: FormatExtras, out: &mut String) {
                 let suffix = if cur { 'h' } else { 'l' };
                 let _ = write!(out, "\x1b[{prefix}{num}{suffix}");
             }
+        }
+        // Re-assert winning last-DECSET mouse tracking & format modes (or clear if an unset
+        // sibling reset turned tracking/format off while leaving another mode bit set — `V7`).
+        match term.mouse_tracking {
+            crate::MouseTracking::Off => {
+                if term.is_mouse_tracking() {
+                    for (m, num) in [
+                        (Mode::MouseEventX10, 9u16),
+                        (Mode::MouseEventNormal, 1000),
+                        (Mode::MouseEventButton, 1002),
+                        (Mode::MouseEventAny, 1003),
+                    ] {
+                        if !term.modes.get(m) {
+                            let _ = write!(out, "\x1b[?{num}l");
+                            break;
+                        }
+                    }
+                }
+            }
+            crate::MouseTracking::X10 => out.push_str("\x1b[?9h"),
+            crate::MouseTracking::Normal => out.push_str("\x1b[?1000h"),
+            crate::MouseTracking::Button => out.push_str("\x1b[?1002h"),
+            crate::MouseTracking::Any => out.push_str("\x1b[?1003h"),
+        }
+        match term.mouse_format {
+            crate::MouseFormat::X10 => {
+                if term.modes.get(Mode::MouseFormatUtf8)
+                    || term.modes.get(Mode::MouseFormatSgr)
+                    || term.modes.get(Mode::MouseFormatUrxvt)
+                    || term.modes.get(Mode::MouseFormatSgrPixels)
+                {
+                    for (m, num) in [
+                        (Mode::MouseFormatUtf8, 1005u16),
+                        (Mode::MouseFormatSgr, 1006),
+                        (Mode::MouseFormatUrxvt, 1015),
+                        (Mode::MouseFormatSgrPixels, 1016),
+                    ] {
+                        if !term.modes.get(m) {
+                            let _ = write!(out, "\x1b[?{num}l");
+                            break;
+                        }
+                    }
+                }
+            }
+            crate::MouseFormat::Utf8 => out.push_str("\x1b[?1005h"),
+            crate::MouseFormat::Sgr => out.push_str("\x1b[?1006h"),
+            crate::MouseFormat::Urxvt => out.push_str("\x1b[?1015h"),
+            crate::MouseFormat::SgrPixels => out.push_str("\x1b[?1016h"),
         }
         // Keypad application mode (`ESC =` / `ESC >`) is covered via `?66` above, and DECOM
         // (`?6`) is set right before CUP so CUP coordinates interpret origin consistently.

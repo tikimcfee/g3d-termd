@@ -30,6 +30,7 @@ XTASK       := cargo run -q --release --locked -p xtask --
 install:
 	$(XTASK) install --bindir "$(BIN_DIR)"
 
+# Retained as a no-op while the pinned g3d-termd-check script still invokes `make vendor`.
 vendor:
 	@true
 

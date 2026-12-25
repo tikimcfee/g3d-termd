@@ -19,8 +19,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// No-op kept for Makefile/CI compatibility (g3d-termd builds 100% pure Rust with no vendor step).
-    Vendor,
     /// Build g3d-termd and g3d (release), check that they name no path on this machine, and
     /// install them.
     Install {
@@ -49,7 +47,6 @@ fn root() -> Result<PathBuf, String> {
 fn run(cmd: Cmd) -> Result<(), String> {
     let root = root()?;
     match cmd {
-        Cmd::Vendor => Ok(()),
         Cmd::Install { bindir } => release::install(&root, &bindir),
         Cmd::Notices { bindir, cargo_about } => {
             notices::write(&root, &cargo_about, &bindir.join(notices::NOTICES_FILE))

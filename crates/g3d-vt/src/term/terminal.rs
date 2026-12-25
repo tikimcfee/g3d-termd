@@ -399,6 +399,17 @@ impl Terminal {
         self.current_hyperlink = if (id as usize) <= self.hyperlinks.len() { id } else { 0 };
     }
 
+    /// Last printed codepoint used by `REP` (`CSI n b`), for snapshot serialization (`V8`).
+    #[inline]
+    pub(crate) fn previous_printed_codepoint(&self) -> Option<u32> {
+        self.previous_printed
+    }
+
+    /// Restore `previous_printed` (`REP` state) after snapshot decode (`V8`).
+    pub(crate) fn set_previous_printed_codepoint(&mut self, cp: Option<u32>) {
+        self.previous_printed = cp;
+    }
+
     /// Approximate heap bytes currently owned by this terminal's screens and hyperlink tables.
     pub fn memory_usage_bytes(&self) -> usize {
         let links: usize = self.hyperlinks.capacity() * std::mem::size_of::<String>()
@@ -426,6 +437,12 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.resize_tracking_rows(cols, rows, &mut []);
+    }
+
+    /// Resize the terminal while updating each tracked primary-screen `row_id` in `anchors`
+    /// through reflow or clamped column truncation (`V4`).
+    pub fn resize_tracking_rows(&mut self, cols: usize, rows: usize, anchors: &mut [u64]) {
         let cols = cols.max(1);
         let rows = rows.max(1);
         // Ghostty `stream_terminal.zig`: resize ends any open synchronized-output hold.
@@ -443,9 +460,9 @@ impl Terminal {
             self.primary.max_scrollback = max_rows;
         }
         if self.modes.get(Mode::Wraparound) {
-            self.primary.resize_reflow(cols, rows);
+            self.primary.resize_reflow_with_anchors(cols, rows, anchors);
         } else {
-            self.primary.resize_clamped(cols, rows);
+            self.primary.resize_clamped_with_anchors(cols, rows, anchors);
         }
         self.alternate.resize_clamped(cols, rows);
         self.tabstops.resize(cols);
@@ -1977,25 +1994,10 @@ impl Terminal {
             Mode::MouseEventAny => MouseTracking::Any,
             _ => return,
         };
-        // Ghostty keeps the 4 mouse tracking bits independent in `self.modes`
-        // (`is_mouse_tracking` is their OR). On `DECSET`, the newly enabled mode
-        // becomes active; on `DECRST`, only fall back when disabling the active
-        // mode (or recompute from remaining active bits by priority).
-        if enable {
-            self.mouse_tracking = target;
-        } else if self.mouse_tracking == target {
-            self.mouse_tracking = if self.modes.get(Mode::MouseEventAny) {
-                MouseTracking::Any
-            } else if self.modes.get(Mode::MouseEventButton) {
-                MouseTracking::Button
-            } else if self.modes.get(Mode::MouseEventNormal) {
-                MouseTracking::Normal
-            } else if self.modes.get(Mode::MouseEventX10) {
-                MouseTracking::X10
-            } else {
-                MouseTracking::Off
-            };
-        }
+        // Ghostty 1.0.1 (`stream_terminal.zig`): the 4 mouse tracking bits stay independent in
+        // `self.modes` (`is_mouse_tracking` is their OR), while `mouse_tracking` is set on DECSET
+        // and unconditionally reset to `Off` on DECRST of any tracking mode (`V5`).
+        self.mouse_tracking = if enable { target } else { MouseTracking::Off };
     }
 
     fn apply_mouse_format(&mut self, mode: Mode, enable: bool) {
@@ -2006,21 +2008,8 @@ impl Terminal {
             Mode::MouseFormatSgrPixels => MouseFormat::SgrPixels,
             _ => return,
         };
-        if enable {
-            self.mouse_format = target;
-        } else if self.mouse_format == target {
-            self.mouse_format = if self.modes.get(Mode::MouseFormatSgrPixels) {
-                MouseFormat::SgrPixels
-            } else if self.modes.get(Mode::MouseFormatSgr) {
-                MouseFormat::Sgr
-            } else if self.modes.get(Mode::MouseFormatUrxvt) {
-                MouseFormat::Urxvt
-            } else if self.modes.get(Mode::MouseFormatUtf8) {
-                MouseFormat::Utf8
-            } else {
-                MouseFormat::X10
-            };
-        }
+        // Ghostty 1.0.1 (`stream_terminal.zig`): DECRST of any format mode resets to `X10` (`V5`).
+        self.mouse_format = if enable { target } else { MouseFormat::X10 };
     }
 
     /// Low-level screen switch matching Ghostty `Terminal.switchScreen`:
@@ -2209,11 +2198,24 @@ impl Terminal {
                 }
             }
             (b'm', [b'>']) => {
-                // XTMODKEYS: CSI > Pp ; Pv m
-                if csi.get_allow_zero(0, 0) == 4 {
-                    self.modify_other_keys = csi.get_allow_zero(1, 0).min(2) as u8;
-                    self.dirty = true;
-                }
+                // XTMODKEYS (`CSI > ... m`, Ghostty `stream.zig` `V12`): only exact `>4;2m`
+                // enables modifyOtherKeys 2 (and `>4;1m` sets 1); any other valid `CSI > ... m`
+                // (including `>m`, `>0m`, `>4;3m`, `>4;2;1m`) clears it to 0.
+                self.modify_other_keys = if csi.params_len == 2 && csi.params[0] == 4 {
+                    match csi.params[1] {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                self.dirty = true;
+            }
+            (b'n', [b'>']) => {
+                // XTMODKEYS reset (`CSI > ... n`, Ghostty `stream.zig` `V12`).
+                self.modify_other_keys = 0;
+                self.dirty = true;
             }
             (b'm', [b'?']) => {
                 // XTQMODKEYS: CSI ? Pp m
@@ -2380,7 +2382,21 @@ impl Terminal {
                 }
             }
             (b'u', [b'>']) => {
-                let flags = csi.get_allow_zero(0, 0).min(31) as u8;
+                // Kitty keyboard push (`CSI > [flags] u`, Ghostty `stream.zig` `V13`):
+                // - 0 params or >= 2 params: push 0;
+                // - 1 param > 31: ignored (no push);
+                // - 1 param in 0..=31: push `flags`.
+                let flags = match csi.params_len {
+                    0 => 0u8,
+                    1 => {
+                        let v = csi.params[0];
+                        if v > 31 {
+                            return;
+                        }
+                        v as u8
+                    }
+                    _ => 0u8,
+                };
                 let stack = self.kitty_stack_mut();
                 if stack.len() >= 8 {
                     stack.remove(0);
@@ -2389,7 +2405,9 @@ impl Terminal {
                 self.dirty = true;
             }
             (b'u', [b'<']) => {
-                let n = csi.get(0, 1) as usize;
+                // Kitty keyboard pop (`CSI < [n] u`, Ghostty `stream.zig` `V13`):
+                // missing param defaults to 1, explicit `0` pops 0 (no-op).
+                let n = if csi.params_len == 0 { 1usize } else { usize::from(csi.params[0]) };
                 let stack = self.kitty_stack_mut();
                 for _ in 0..n {
                     if stack.pop().is_none() {
@@ -2399,8 +2417,14 @@ impl Terminal {
                 self.dirty = true;
             }
             (b'u', [b'=']) => {
-                let flags = csi.get_allow_zero(0, 0).min(31) as u8;
-                let mode = csi.get(1, 1);
+                // Kitty keyboard set (`CSI = flags [; mode] u`, Ghostty `stream.zig` `V13`):
+                // flags > 31 ignored; explicit mode 0 (or > 3) ignored; omitted mode defaults to 1.
+                let raw_flags = csi.get_allow_zero(0, 0);
+                if raw_flags > 31 {
+                    return;
+                }
+                let flags = raw_flags as u8;
+                let mode = if csi.params_len >= 2 { csi.params[1] } else { 1 };
                 let stack = self.kitty_stack_mut();
                 let current = stack.last().copied().unwrap_or(0);
                 let new = match mode {
@@ -3667,25 +3691,163 @@ mod tests {
         assert_eq!(st.bg_color, StyleColor::Rgb(Rgb::new(9, 9, 9)));
     }
 
-    /// Disabling an inactive mouse tracking mode (`?1000l`) while another (`?1002`) is active
-    /// must keep `mouse_tracking == Button` and `is_mouse_tracking() == true`, and disabling
-    /// `?1002l` while `?1000` is also set falls back to `Normal`.
+    /// Ghostty 1.0.1 (`V5`): DECRST of ANY mouse tracking mode clears `mouse_tracking` to `Off`
+    /// while leaving independent mode bits intact (`is_mouse_tracking` is their OR); DECRST of
+    /// ANY mouse format mode resets `mouse_format` to `X10`.
     #[test]
-    fn mouse_mode_decrst_preserves_other_active_tracking_and_format_modes() {
+    fn mouse_mode_decrst_matches_ghostty_reset_semantics() {
         let mut s = Stream::new();
         let mut t = Terminal::new(40, 10);
         feed(&mut s, &mut t, b"\x1b[?1002h\x1b[?1006h\x1b[?1000l");
-        assert!(t.is_mouse_tracking());
-        assert_eq!(t.mouse_tracking, MouseTracking::Button);
+        assert!(t.is_mouse_tracking(), "?1002 mode bit stays set");
+        assert_eq!(t.mouse_tracking, MouseTracking::Off);
         assert_eq!(t.mouse_format, MouseFormat::Sgr);
 
         feed(&mut s, &mut t, b"\x1b[?1000h\x1b[?1002h\x1b[?1002l");
-        assert!(t.is_mouse_tracking());
-        assert_eq!(t.mouse_tracking, MouseTracking::Normal);
-
-        feed(&mut s, &mut t, b"\x1b[?1000l");
-        assert!(!t.is_mouse_tracking());
+        assert!(t.is_mouse_tracking(), "?1000 mode bit stays set");
         assert_eq!(t.mouse_tracking, MouseTracking::Off);
+
+        feed(&mut s, &mut t, b"\x1b[?1003h\x1b[?1006h\x1b[?1015h\x1b[?1015l");
+        assert_eq!(t.mouse_tracking, MouseTracking::Any);
+        assert_eq!(t.mouse_format, MouseFormat::X10);
+
+        feed(&mut s, &mut t, b"\x1b[?1006h\x1b[?1005l");
+        assert_eq!(t.mouse_format, MouseFormat::X10);
+    }
+
+    /// Ghostty 1.0.1 (`V12`): XTMODKEYS clears `modify_other_keys` on any `CSI > ... m` not equal
+    /// to `>4;1m` / `>4;2m` and on `CSI > ... n`, and ignores `>4;3m` / `>4;2;1m`.
+    #[test]
+    fn xtmodkeys_parses_and_clears_matching_ghostty() {
+        for seq in [
+            &b"\x1b[>4;2m\x1b[>m"[..],
+            b"\x1b[>4;2m\x1b[>0m",
+            b"\x1b[>4;2m\x1b[>1m",
+            b"\x1b[>4;2m\x1b[>2m",
+            b"\x1b[>4;2m\x1b[>4n",
+            b"\x1b[>4;2m\x1b[>n",
+            b"\x1b[>4;3m",
+            b"\x1b[>4;2;1m",
+        ] {
+            let mut s = Stream::new();
+            let mut t = Terminal::new(40, 10);
+            feed(&mut s, &mut t, seq);
+            assert_eq!(t.modify_other_keys, 0, "seq {:?}", String::from_utf8_lossy(seq));
+        }
+        let mut s = Stream::new();
+        let mut t = Terminal::new(40, 10);
+        feed(&mut s, &mut t, b"\x1b[>4;2m");
+        assert_eq!(t.modify_other_keys, 2);
+        feed(&mut s, &mut t, b"\x1b[>4;1m");
+        assert_eq!(t.modify_other_keys, 1);
+    }
+
+    /// Ghostty 1.0.1 (`V13`): Kitty keyboard stack parse edges (`<0u` no-op, `>32u`/`=32u`
+    /// ignored, `>3;2u` pushes 0, `=3;0u` ignored).
+    #[test]
+    fn kitty_keyboard_stack_edges_match_ghostty() {
+        let run = |seq: &[u8]| {
+            let mut s = Stream::new();
+            let mut t = Terminal::new(40, 10);
+            feed(&mut s, &mut t, seq);
+            t.kitty_flags()
+        };
+        assert_eq!(run(b"\x1b[>3u\x1b[<0u"), 3, "pop 0 is a no-op");
+        assert_eq!(run(b"\x1b[>32u"), 0, "push >31 ignored");
+        assert_eq!(run(b"\x1b[=32u"), 0, "set >31 ignored");
+        assert_eq!(run(b"\x1b[>3;2u"), 0, "two-param push pushes 0");
+        assert_eq!(run(b"\x1b[=3;0u"), 0, "set mode 0 ignored");
+    }
+
+    /// Shipped `Stream::process` (`Parser::step`, `V6`): `CAN` (0x18) and `SUB` (0x1a) inside an
+    /// unfinished OSC or DCS abort without dispatching title/color changes or DCS query replies.
+    #[test]
+    fn stream_process_can_and_sub_abort_unfinished_osc_and_dcs() {
+        for abort in [0x18u8, 0x1Au8] {
+            let mut s = Stream::new();
+            let mut t = Terminal::new(40, 10);
+            let mut osc_title = b"\x1b]2;evil".to_vec();
+            osc_title.push(abort);
+            feed(&mut s, &mut t, &osc_title);
+            assert!(t.title.is_empty(), "aborted OSC 2 must not set title");
+            assert!(t.take_events().is_empty());
+
+            let orig_fg = t.default_fg;
+            let mut osc_fg = b"\x1b]10;#ff0000".to_vec();
+            osc_fg.push(abort);
+            feed(&mut s, &mut t, &osc_fg);
+            assert_eq!(t.default_fg, orig_fg, "aborted OSC 10 must not change fg");
+
+            let mut dcs = b"\x1bP$qm".to_vec();
+            dcs.push(abort);
+            feed(&mut s, &mut t, &dcs);
+            assert!(t.take_outbound().is_empty(), "aborted DCS DECRQSS must emit no reply");
+        }
+    }
+
+    /// Pinning `V4` view-anchor tracking through column shrink/grow reflow and clamped resize.
+    #[test]
+    fn resize_tracking_rows_preserves_scrollback_anchor_across_reflow() {
+        for (c2, r2) in [(20usize, 8usize), (20, 3), (15, 5), (30, 5)] {
+            let mut t = Terminal::with_scrollback(20, 5, 1000);
+            let mut s = Stream::new();
+            for i in 0..60 {
+                feed(&mut s, &mut t, format!("line number {i:02} ok\r\n").as_bytes());
+            }
+            let top = 40usize;
+            let before_id = t.screen().screen_row(top).row_id();
+            let before_txt = t.screen().screen_row(top).text();
+            let mut anchors = [before_id];
+            t.resize_tracking_rows(c2, r2, &mut anchors);
+            assert_ne!(anchors[0], 0, "anchor lost for {c2}x{r2}");
+            let found = t.screen().find_row_id(anchors[0]).expect("anchor row must exist after resize");
+            let after_txt = t.screen().screen_row(found).text();
+            assert!(
+                after_txt.starts_with(&before_txt[..before_txt.len().min(10)]),
+                "anchor drifted on {c2}x{r2}: before={before_txt:?} after={after_txt:?}"
+            );
+        }
+    }
+
+    /// Pinning the 10 mutation-test survivors noted in Stage 3 review (`V11`):
+    /// SGR resets 25/28/29/55/59, CBT count > 1, TBC 0, reverse wrap `?45`, DECSC/DECRC origin.
+    #[test]
+    fn sgr_resets_cbt_tbc_reverse_wrap_and_decsc_origin_are_pinned() {
+        let mut s = Stream::new();
+        let mut t = Terminal::new(32, 6);
+        // SGR resets 25 (blink), 28 (invisible), 29 (strike), 55 (overline), 59 (ul color).
+        feed(&mut s, &mut t, b"\x1b[5;8;9;53;4;58:5:9mA\x1b[25;28;29;55;59mB");
+        let rv = t.screen().viewport_row(0);
+        let sa = rv.style(rv.cells()[0].style_id);
+        let sb = rv.style(rv.cells()[1].style_id);
+        assert!(sa.flags.has(StyleFlags::BLINK));
+        assert!(sa.flags.has(StyleFlags::INVISIBLE));
+        assert!(sa.flags.has(StyleFlags::STRIKETHROUGH));
+        assert!(sa.flags.has(StyleFlags::OVERLINE));
+        assert_eq!(sa.underline_color, StyleColor::Palette(9));
+        assert!(!sb.flags.has(StyleFlags::BLINK));
+        assert!(!sb.flags.has(StyleFlags::INVISIBLE));
+        assert!(!sb.flags.has(StyleFlags::STRIKETHROUGH));
+        assert!(!sb.flags.has(StyleFlags::OVERLINE));
+        assert_eq!(sb.underline_color, StyleColor::None);
+
+        // CBT count > 1 & TBC 0 (clear tabstop at current column).
+        feed(&mut s, &mut t, b"\x1b[0m\x1b[2;25H\x1b[2Z");
+        assert_eq!(t.screen().cursor.x, 8, "CBT 2 from col 24 jumps back 2 tabstops to col 8");
+        feed(&mut s, &mut t, b"\x1b[0g\x1b[2;1H\t");
+        assert_eq!(t.screen().cursor.x, 16, "TBC 0 cleared tabstop at col 8 so HT jumps to 16");
+
+        // Reverse wrap (?45h): backspace at col 0 wraps to end of previous soft-wrapped row.
+        let mut t2 = Terminal::new(5, 3);
+        let mut s2 = Stream::new();
+        feed(&mut s2, &mut t2, b"\x1b[?45h123456\x08\x08Z");
+        assert_eq!(t2.screen().viewport_row(0).text(), "1234Z");
+
+        // DECSC/DECRC saves & restores DECOM (origin mode).
+        let mut t3 = Terminal::new(20, 6);
+        let mut s3 = Stream::new();
+        feed(&mut s3, &mut t3, b"\x1b[2;5r\x1b[?6h\x1b7\x1b[?6l\x1b8");
+        assert!(t3.modes.get(Mode::Origin), "DECRC must restore saved DECOM=on");
     }
 
     /// Unit contract (`D2b` + `D3`): reflowing 300 lines of 80 unique truecolor cells across

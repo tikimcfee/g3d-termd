@@ -608,6 +608,147 @@ fn a_stop_read_after_the_brains_exit_still_ends_the_namespace() {
     wait_until(5, "the terminal's program to end", || !pid_alive(t.pid));
 }
 
+/// A write-side `EPIPE` on the hold link (`Peer::lost`) right before the holder reaps a stopping
+/// brain must not stop `read_last_words` from draining `exit_namespace` buffered in the socketpair.
+///
+/// Reproduces the race deterministically with zero sleeps: a leftover child sits ahead of the
+/// generation-2 brain in the holder's child list; pausing the holder while both the leftover and
+/// the stopping brain exit forces `reap()` to process the leftover's exit first (`leftover_gone`
+/// -> `EPIPE` -> `Peer::lost`), then reap the brain and drain its buffered `exit_namespace`.
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn a_stop_after_write_epipe_still_reads_exit_namespace_and_ends_the_namespace() {
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+        // SAFETY: pidfd_open(2) on a process started by this test or its private daemon.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as libc::c_int;
+        // SAFETY: non-negative return is a fresh fd owned exclusively here.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn wait_pidfd(fd: Option<OwnedFd>, timeout_ms: i32, what: &str) {
+        let Some(fd) = fd else { return };
+        let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: poll(2) on one valid pollfd outliving the call.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(rc, 1, "timed out waiting for {what}");
+            return;
+        }
+    }
+
+    struct ResumeOnDrop(Option<u32>);
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                kill(pid, libc::SIGCONT);
+            }
+        }
+    }
+
+    // Short `--idle-exit 2` so even if the bug regresses (gen-3 restart), the holder exits on
+    // idle rather than hanging until the test runner kills it, failing the assertions below.
+    let mut d = Daemon::start_with(&["--idle-exit", "2", "--brain-restart-delay-ms", "50"]);
+    let holder_pid = d.pid();
+    let fifo = d.dir.join("go");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) on a NUL-terminated path in our private scratch directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let mut f1 = d.client();
+    assert!(f1.terminals_follow().unwrap().is_empty());
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain1 = c.welcome.pid.unwrap();
+
+    // Terminal's main shell exits at once, leaving its background reader (ignoring SIGHUP so
+    // session-leader exit doesn't kill it) as a holder leftover, reparented to the holder via
+    // PR_SET_CHILD_SUBREAPER before brain2 is forked.
+    let script = format!("trap '' HUP; (read _ < '{}') </dev/null >/dev/null 2>&1 & exit 0", fifo.display());
+    create(&mut c, "t", &["sh", "-c", &script], 40, 5);
+    loop {
+        if let g3d::SetEvent::Change(TerminalChange::Closed { id, .. }) = f1.next_set_event().unwrap()
+            && id == "t"
+        {
+            break;
+        }
+    }
+    drop(f1);
+
+    // Replace brain1 with brain2 so the leftover child precedes brain2 in waitpid(-1) order.
+    let brain1_exit = open_pidfd(brain1);
+    kill(brain1, libc::SIGKILL);
+    wait_pidfd(brain1_exit, 5_000, "brain1 to exit");
+    drop(c);
+
+    // The holder keeps the listening socket open across brain restarts; connect blocks on the
+    // backlog until brain2 accepts and answers WELCOME.
+    let mut c2 = Client::connect(&d.socket, "test").unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert_eq!(c2.welcome.instance.as_deref(), Some(instance.as_str()));
+    assert_eq!(c2.welcome.generation, Some(2));
+    let brain2 = c2.welcome.pid.unwrap();
+
+    let st: StatusReply = c2.request(Op::Status).unwrap();
+    assert!(st.status.terminals.is_empty(), "t already exited");
+    assert_eq!(st.status.daemon.leftovers.len(), 1, "expected leftover process: {:?}", st.status.daemon.leftovers);
+    let leftover_exits: Vec<OwnedFd> =
+        st.status.daemon.leftovers[0].processes.iter().filter_map(|p| open_pidfd(p.pid)).collect();
+    assert!(!leftover_exits.is_empty(), "leftover process must be running before fifo write");
+
+    let mut f2 = d.client();
+    assert!(f2.terminals_follow().unwrap().is_empty());
+    let brain2_exit = open_pidfd(brain2);
+    let holder_exit = open_pidfd(holder_pid);
+
+    // Pause holder so leftover exit + brain2 stop/exit both complete before holder reaps either.
+    kill(holder_pid, libc::SIGSTOP);
+    let mut paused = ResumeOnDrop(Some(holder_pid));
+
+    // Unblock the leftover and wait until it has exited (zombie queued to the paused holder).
+    std::fs::OpenOptions::new().write(true).open(&fifo).unwrap().write_all(b"go\n").unwrap();
+    for fd in leftover_exits {
+        wait_pidfd(Some(fd), 5_000, "leftover process to exit");
+    }
+
+    // Stop the namespace: zero live terminals, so brain2 replies, sends `exit_namespace`, and
+    // exits immediately (closing its end of the hold socketpair so holder writes get EPIPE).
+    let _: Empty = c2.request(Op::Stop).unwrap();
+    loop {
+        if let g3d::SetEvent::Leaving { exit_reason } = f2.next_set_event().unwrap() {
+            assert_eq!(exit_reason.as_deref(), Some(exit_reason::STOP));
+            break;
+        }
+    }
+    wait_pidfd(brain2_exit, 5_000, "brain2 to exit");
+
+    // Resume holder: reap() reaps the leftover first -> queues `leftover_gone` -> EPIPE ->
+    // `Peer::lost`, then reaps brain2 -> `read_last_words` must still drain `exit_namespace`.
+    kill(holder_pid, libc::SIGCONT);
+    paused.0 = None;
+
+    wait_pidfd(holder_exit, 10_000, "holder to exit after stop");
+    d.child.as_mut().unwrap().wait().unwrap();
+    d.child = None;
+
+    let log = d.log();
+    assert!(
+        log.contains("sending \"leftover_gone\": its end of the link is gone"),
+        "expected write-side EPIPE before brain2 reap:\n{log}"
+    );
+    assert!(
+        !log.contains(&format!("brain CRASHED: pid {brain2}")) && !log.contains("generation 3"),
+        "stop after write EPIPE was mistaken for a crash:\n{log}"
+    );
+    assert!(log.contains("exited: stop"), "expected clean stop exit:\n{log}");
+    assert!(!d.socket.exists(), "socket must be removed on stop");
+}
+
 /// An upgrade's candidate that says `ready` and dies, the holder reading the `ready` only after it
 /// has reaped the candidate (the hook leaves it in the socket): a dead candidate is never
 /// committed to. The upgrade fails, and the running brain serves on with its terminal.

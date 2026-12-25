@@ -423,7 +423,14 @@ struct Peer {
     sock: OwnedFd,
     rd: Reader,
     out: VecDeque<Out>,
-    eof: bool,
+    /// The read side of `sock` is done (`Fill::Eof`, read error, or framing error): stop polling
+    /// `sock` and stop calling `read_peer`.
+    read_eof: bool,
+    /// The write side of `sock` is closed (`Peer::lost`, or once `read_eof` is set): stop
+    /// queueing/flushing outbound messages and stop polling `POLLOUT`. Kept separate from
+    /// `read_eof` so a write-side `EPIPE` against an exiting brain cannot suppress draining
+    /// unread messages (such as `exit_namespace`) still buffered in the socket.
+    write_closed: bool,
     hello: bool,
     /// When this brain sent its first `alive` (meaning it finished startup and began serving).
     /// Used together with `served_clean`, `unserved_failures`, and `watchdog_kills` to decide
@@ -465,10 +472,61 @@ impl Peer {
         }
     }
 
+    /// Poll events to watch on `self.sock`, or `None` once the read side has ended (writes stop
+    /// with it, so polling further would busy-spin on `POLLHUP`).
+    fn poll_events(&self) -> Option<i16> {
+        if self.read_eof {
+            return None;
+        }
+        Some(libc::POLLIN | if self.write_closed || self.out.is_empty() { 0 } else { libc::POLLOUT })
+    }
+
+    /// Reads one chunk (up to `max` bytes) and decodes every complete message now buffered;
+    /// returns `(messages, stop)` where `stop` is true once no more bytes are ready (`Fill::Empty`)
+    /// or the read side has ended (`Fill::Eof`, read error, or framing error). `after_fill` runs
+    /// immediately after `fill_max` (used by test hooks to release a full fd table before logging).
+    fn read_some(&mut self, max: usize, after_fill: impl FnOnce()) -> (Vec<link::Msg>, bool) {
+        if self.read_eof {
+            return (Vec::new(), true);
+        }
+        let fill = self.rd.fill_max(self.sock.as_fd(), max);
+        after_fill();
+        let mut msgs = Vec::new();
+        let mut framing_err = false;
+        loop {
+            match self.rd.next_msg() {
+                Ok(Some(m)) => msgs.push(m),
+                Ok(None) => break,
+                Err(e) => {
+                    log(&format!("brain pid {}: {e}; dropping its link", self.pid));
+                    self.read_eof = true;
+                    self.write_closed = true;
+                    self.out.clear();
+                    // Its link is unusable.
+                    self.signal(libc::SIGKILL);
+                    framing_err = true;
+                    break;
+                }
+            }
+        }
+        let stop = match fill {
+            Ok(Fill::Data) => framing_err,
+            Ok(Fill::Empty) => true,
+            Ok(Fill::Eof) | Err(_) => {
+                self.read_eof = true;
+                self.write_closed = true;
+                self.out.clear();
+                true
+            }
+        };
+        (msgs, stop)
+    }
+
     fn queue(&mut self, msg: Value, fds: Vec<Kept>) {
-        // A link that is gone (`lost`, or its end read) takes nothing more: what was queued
-        // after a lost welcome or terminal would only be said and killed again, one by one.
-        if self.eof {
+        // A link whose write side is closed (`lost`, or whose read side already hit EOF) takes
+        // nothing more: what was queued after a lost welcome or terminal would only be said and
+        // killed again, one by one.
+        if self.write_closed {
             return;
         }
         let bytes = link::encode(&msg, fds.len());
@@ -481,7 +539,7 @@ impl Peer {
     /// small whole or not at all, so a refusal there means none of the message went, and it can
     /// be sent again in a lesser form (`refused`) without the brain reading half of it twice.
     fn flush(&mut self) {
-        if self.eof {
+        if self.write_closed {
             return;
         }
         // Woken by POLLOUT (`run`): the link said it had room.
@@ -613,7 +671,7 @@ impl Peer {
     fn lost(&mut self, why: &str) {
         log(&format!("hold link: brain pid {}: {why}; dropping its link and killing it", self.pid));
         self.out.clear();
-        self.eof = true;
+        self.write_closed = true;
         self.signal(libc::SIGKILL);
     }
 }
@@ -1368,9 +1426,8 @@ impl Holder {
                     continue;
                 }
                 if let Some(p) = p
-                    && !p.eof
+                    && let Some(ev) = p.poll_events()
                 {
-                    let ev = libc::POLLIN | if p.out.is_empty() { 0 } else { libc::POLLOUT };
                     fds.push(pfd(p.sock.as_fd(), ev));
                     who.push(w);
                 }
@@ -1778,7 +1835,8 @@ impl Holder {
             sock: mine,
             rd: Reader::default(),
             out: VecDeque::new(),
-            eof: false,
+            read_eof: false,
+            write_closed: false,
             hello: false,
             served_since: None,
             served_clean: false,
@@ -1902,38 +1960,17 @@ impl Holder {
             #[cfg(feature = "test-hooks")]
             let full_table = test_full_table();
             let Some(p) = self.peer(w) else { return };
-            if p.eof {
+            if p.read_eof {
                 return;
             }
             #[cfg(feature = "test-hooks")]
             let Some(max) = test_read_max(p) else { return };
             #[cfg(not(feature = "test-hooks"))]
             let max = usize::MAX;
-            let fill = p.rd.fill_max(p.sock.as_fd(), max);
-            #[cfg(feature = "test-hooks")]
-            drop(full_table);
-            let mut msgs = Vec::new();
-            loop {
-                match p.rd.next_msg() {
-                    Ok(Some(m)) => msgs.push(m),
-                    Ok(None) => break,
-                    Err(e) => {
-                        log(&format!("brain pid {}: {e}; dropping its link", p.pid));
-                        p.eof = true;
-                        // Its link is unusable.
-                        p.signal(libc::SIGKILL);
-                        break;
-                    }
-                }
-            }
-            let stop = match fill {
-                Ok(Fill::Data) => false,
-                Ok(Fill::Empty) => true,
-                Ok(Fill::Eof) | Err(_) => {
-                    p.eof = true;
-                    true
-                }
-            };
+            let (msgs, stop) = p.read_some(max, || {
+                #[cfg(feature = "test-hooks")]
+                drop(full_table);
+            });
             for m in msgs {
                 if m.lost_fds {
                     self.lost_fds(w, &m.body);
@@ -3398,12 +3435,99 @@ fn build_welcome_json(f: &WelcomeFields<'_>, hold_ver: [u64; 2], peer_minor: u64
 
 #[cfg(test)]
 mod tests {
-    use super::{Restarts, WelcomeFields, build_welcome_json, merge_meta, validate_socket_dir};
+    use super::{Peer, Restarts, WelcomeFields, build_welcome_json, merge_meta, validate_socket_dir};
+    use crate::link::{self, Reader};
     use crate::tree::Trees;
+    use rustix::fd::AsFd;
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    fn test_peer(sock: rustix::fd::OwnedFd) -> Peer {
+        rustix::fs::fcntl_setfl(&sock, rustix::fs::OFlags::NONBLOCK).unwrap();
+        Peer {
+            pid: -1,
+            leaf: None,
+            sock,
+            rd: Reader::default(),
+            out: VecDeque::new(),
+            read_eof: false,
+            write_closed: false,
+            hello: true,
+            served_since: None,
+            served_clean: false,
+            hold_minor: crate::HOLD[1],
+            engine: String::new(),
+            last_alive: Instant::now(),
+            aborted: None,
+            // Never signal a real pid from unit tests.
+            reaped: true,
+            candidate: false,
+            out_woke: false,
+            full_said: false,
+            #[cfg(feature = "test-hooks")]
+            deaf: false,
+        }
+    }
+
+    /// A write-side `EPIPE` (`Peer::lost`) stops outbound writes and `POLLOUT`, but leaves
+    /// `read_eof` false so `read_peer` / `read_last_words` still drains unread messages (such as
+    /// `exit_namespace`) buffered in the kernel socketpair before stopping poll on EOF.
+    #[test]
+    fn write_epipe_does_not_suppress_draining_buffered_exit_namespace() {
+        let (holder_sock, brain_sock) = link::pair().unwrap();
+        link::send_blocking(brain_sock.as_fd(), &json!({"m": "exit_namespace", "why": "stop"}), &[]).unwrap();
+        // Peer closes its end on exit while `exit_namespace` stays buffered for the holder.
+        drop(brain_sock);
+
+        let mut peer = test_peer(holder_sock);
+        peer.queue(json!({"m": "exited", "handle": 1}), vec![]);
+        assert!(peer.write_closed, "EPIPE marks the write side closed");
+        assert!(peer.out.is_empty(), "lost drops unsent outbound frames");
+        assert!(!peer.read_eof, "write EPIPE must not close the read side before draining");
+        assert_eq!(peer.poll_events(), Some(libc::POLLIN), "POLLOUT is off while POLLIN stays armed");
+
+        // Further writes are ignored without queueing or re-arming POLLOUT.
+        peer.queue(json!({"m": "killed", "handle": 1}), vec![]);
+        assert!(peer.out.is_empty());
+        assert_eq!(peer.poll_events(), Some(libc::POLLIN));
+
+        let mut bodies = Vec::new();
+        loop {
+            let (msgs, stop) = peer.read_some(usize::MAX, || {});
+            bodies.extend(msgs.into_iter().map(|m| m.body));
+            if stop {
+                break;
+            }
+        }
+        assert_eq!(bodies, vec![json!({"m": "exit_namespace", "why": "stop"})]);
+        assert!(peer.read_eof, "draining to EOF closes the read side");
+        assert_eq!(peer.poll_events(), None, "no further polling once read_eof is set (no POLLHUP spin)");
+    }
+
+    /// A read-side framing error closes both read and write sides and stops polling immediately.
+    #[test]
+    fn read_framing_error_closes_both_sides_and_stops_polling() {
+        let (holder_sock, brain_sock) = link::pair().unwrap();
+        // Invalid frame type (0xFF != link::MSG) with a 2-byte payload.
+        let bad = g3d_wire::frame::encode(0xff, 0, b"{}");
+        let mut off = 0;
+        while off < bad.len() {
+            off += rustix::io::write(&brain_sock, &bad[off..]).unwrap();
+        }
+        let mut peer = test_peer(holder_sock);
+        let (msgs, stop) = peer.read_some(usize::MAX, || {});
+        assert!(msgs.is_empty());
+        assert!(stop);
+        assert!(peer.read_eof);
+        assert!(peer.write_closed);
+        assert_eq!(peer.poll_events(), None);
+        peer.queue(json!({"m": "exited", "handle": 1}), vec![]);
+        assert!(peer.out.is_empty());
+        drop(brain_sock);
+    }
 
     /// (hold 2.5) A brain's `meta` replaces the keys it names and keeps the rest.
     #[test]

@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::term::charsets::CharsetState;
 use crate::term::page::{Cell, Page, RowFlags, RowView, SemanticPrompt, WideTag, default_page_rows};
@@ -111,12 +112,13 @@ impl PendingScroll {
 }
 
 /// Cached resolved `style_id` for `cursor.style` on one page so hot-path ASCII
-/// runs avoid re-interning the same style on every write.
+/// runs avoid re-interning the same style on every write. Validated by the page's
+/// monotonic `styles.epoch` (`D2d`) so compaction always invalidates stale ids.
 #[derive(Clone, Copy, Debug, Default)]
 struct StyleCache {
     style: Style,
     page_idx: u32,
-    page_style_len: usize,
+    style_epoch: u64,
     style_id: u16,
     valid: bool,
 }
@@ -146,11 +148,12 @@ pub struct Screen {
     /// Rows ever evicted off the front of scrollback.
     pub evicted: u64,
 
-    /// Engine-owned monotonic row identity counter (`S3`, starts at 1).
-    next_row_id: u64,
+    /// Engine-owned monotonic row identity counter (`S3`/`D4`, shared across
+    /// primary, alternate, and `RIS` resets inside a [`crate::Terminal`]).
+    next_row_id: Arc<AtomicU64>,
     /// Per-active-row mutation generation (`S3`, active viewport only).
     active_row_gen: Vec<u64>,
-    gen_counter: u64,
+    gen_counter: Arc<AtomicU64>,
 
     style_cache: StyleCache,
 
@@ -188,6 +191,18 @@ fn choose_page_cap(cols: usize, rows: usize, max_scrollback: usize) -> usize {
 
 impl Screen {
     pub fn new(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        Self::with_counters(cols, rows, max_scrollback, Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(1)))
+    }
+
+    /// Construct a screen sharing terminal-wide monotonic `row_id` and `row_gen`
+    /// counters (`D4`) so ids never alias across primary, alternate, or `RIS`.
+    pub(crate) fn with_counters(
+        cols: usize,
+        rows: usize,
+        max_scrollback: usize,
+        next_row_id: Arc<AtomicU64>,
+        gen_counter: Arc<AtomicU64>,
+    ) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let page_cap_rows = choose_page_cap(cols, rows, max_scrollback);
@@ -195,8 +210,7 @@ impl Screen {
         let mut pages = VecDeque::new();
         let mut active_map = Vec::with_capacity(rows);
         let mut active_row_gen = Vec::with_capacity(rows);
-        let mut next_row_id = 1u64;
-        let gen_counter = 1u64;
+        let init_gen = gen_counter.fetch_add(1, Ordering::Relaxed);
         let default_style = Style::default();
 
         let mut remaining = rows;
@@ -206,11 +220,10 @@ impl Screen {
             let pidx = pages.len() as u32;
             let take = remaining.min(cap);
             for _ in 0..take {
-                let rid = next_row_id;
-                next_row_id += 1;
+                let rid = next_row_id.fetch_add(1, Ordering::Relaxed);
                 let phys = page.push_blank_row(rid, &default_style);
                 active_map.push((pidx, phys));
-                active_row_gen.push(gen_counter);
+                active_row_gen.push(init_gen);
             }
             pages.push_back(page);
             remaining -= take;
@@ -244,16 +257,13 @@ impl Screen {
     }
 
     #[inline]
-    fn alloc_row_id(&mut self) -> u64 {
-        let id = self.next_row_id;
-        self.next_row_id += 1;
-        id
+    fn alloc_row_id(&self) -> u64 {
+        self.next_row_id.fetch_add(1, Ordering::Relaxed)
     }
 
     #[inline]
-    fn next_gen(&mut self) -> u64 {
-        self.gen_counter += 1;
-        self.gen_counter
+    fn next_gen(&self) -> u64 {
+        self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Bump active row `y`'s generation (`S3`) and mark its `RowFlags::DIRTY` bit.
@@ -384,7 +394,7 @@ impl Screen {
     }
 
     /// Intern `style` on the page holding active row `y`, using the 1-entry cache
-    /// so repeated writes in the same pen skip table lookup.
+    /// validated by `page.styles.epoch` (`D2d`) so compaction never aliases ids.
     #[inline]
     pub(crate) fn intern_style_for_row(&mut self, y: usize, style: Style) -> u16 {
         if style.is_default() {
@@ -392,17 +402,17 @@ impl Screen {
         }
         let pidx = self.active_map[y].0;
         let page = &mut self.pages[pidx as usize];
-        let cur_len = page.styles.len();
+        let epoch = page.styles.epoch;
         if self.style_cache.valid
             && self.style_cache.page_idx == pidx
-            && self.style_cache.page_style_len == cur_len
+            && self.style_cache.style_epoch == epoch
             && self.style_cache.style == style
         {
             return self.style_cache.style_id;
         }
         let sid = page.intern_style(style);
         self.style_cache =
-            StyleCache { style, page_idx: pidx, page_style_len: page.styles.len(), style_id: sid, valid: true };
+            StyleCache { style, page_idx: pidx, style_epoch: page.styles.epoch, style_id: sid, valid: true };
         sid
     }
 
@@ -559,59 +569,34 @@ impl Screen {
         if src == dst {
             return;
         }
-        let cols = self.cols;
         if src.0 == dst.0 {
-            let page = &mut self.pages[src.0 as usize];
-            let src_meta = *page.meta(src.1);
-            let dst_had_links = page.meta(dst.1).flags.has(RowFlags::HAS_HYPERLINKS);
-            if dst_had_links && !page.links.is_empty() {
-                page.clear_row_links(dst.1);
-            }
-            // Copy cell slice within same page (same style_ids & cluster_ids!).
-            let buf: Vec<Cell> = page.row_cells(src.1).to_vec();
-            page.row_cells_mut(dst.1).copy_from_slice(&buf);
-            if src_meta.flags.has(RowFlags::HAS_HYPERLINKS) && !page.links.is_empty() {
-                let mut moved_links = Vec::new();
-                for (x, cell) in buf.iter().enumerate().take(cols) {
-                    if cell.has_hyperlink() {
-                        let lid = page.get_hyperlink(src.1, x as u16);
-                        if lid != 0 {
-                            moved_links.push((x as u16, lid));
-                        }
-                    }
-                }
-                for (x, lid) in moved_links {
-                    page.set_hyperlink(dst.1, x, lid);
-                }
-            }
-            let mut m = src_meta;
-            m.flags.set(RowFlags::DIRTY, true);
-            *page.meta_mut(dst.1) = m;
+            // Same-page zero-alloc copy!
+            self.pages[src.0 as usize].copy_row_within(src.1, dst.1);
             return;
         }
 
-        // Cross-page copy: translate styles, clusters, and hyperlinks.
+        // Cross-page copy (`D2c`): arm `HAS_STYLES | HAS_CLUSTERS` on `dst` and write
+        // each translated cell straight into `dp` before translating the next cell so
+        // mid-row compaction always sees and remaps already-copied cells `0..x`.
+        let cols = self.cols;
         let src_meta = *self.pages[src.0 as usize].meta(src.1);
         let src_cells: Vec<Cell> = self.pages[src.0 as usize].row_cells(src.1).to_vec();
-        let mut src_styles: Vec<(usize, Style)> = Vec::new();
-        let mut src_clusters: Vec<(usize, String)> = Vec::new();
-        let mut src_links: Vec<(u16, u32)> = Vec::new();
+        let mut src_styles: Vec<Style> = vec![Style::default(); cols];
+        let mut src_clusters: Vec<Option<String>> = vec![None; cols];
+        let mut src_links: Vec<u32> = vec![0; cols];
         {
             let sp = &self.pages[src.0 as usize];
             for (x, &cell) in src_cells.iter().enumerate() {
                 if cell.style_id != 0 {
-                    src_styles.push((x, sp.styles.get(cell.style_id)));
+                    src_styles[x] = sp.styles.get(cell.style_id);
                 }
                 if let Some(cid) = cell.cluster_id()
                     && let Some(txt) = sp.clusters.get(cid)
                 {
-                    src_clusters.push((x, txt.to_owned()));
+                    src_clusters[x] = Some(txt.to_owned());
                 }
                 if cell.has_hyperlink() {
-                    let lid = sp.get_hyperlink(src.1, x as u16);
-                    if lid != 0 {
-                        src_links.push((x as u16, lid));
-                    }
+                    src_links[x] = sp.get_hyperlink(src.1, x as u16);
                 }
             }
         }
@@ -619,20 +604,28 @@ impl Screen {
         if dp.meta(dst.1).flags.has(RowFlags::HAS_HYPERLINKS) && !dp.links.is_empty() {
             dp.clear_row_links(dst.1);
         }
-        let mut dst_cells = src_cells;
-        for (x, st) in src_styles {
-            dst_cells[x].style_id = dp.intern_style(st);
-        }
-        for (x, txt) in src_clusters {
-            if let Some(new_cid) = dp.insert_cluster_str(&txt) {
-                dst_cells[x].content = crate::term::page::CLUSTER_BASE + new_cid;
-            } else {
-                dst_cells[x].content = 0;
+        dp.row_cells_mut(dst.1).fill(Cell::DEFAULT);
+        dp.meta_mut(dst.1).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
+        for (x, &orig) in src_cells.iter().enumerate() {
+            let mut c = orig;
+            if c.style_id != 0 {
+                c.style_id = dp.intern_style(src_styles[x]);
             }
-        }
-        dp.row_cells_mut(dst.1).copy_from_slice(&dst_cells);
-        for (x, lid) in src_links {
-            dp.set_hyperlink(dst.1, x, lid);
+            if let Some(txt) = &src_clusters[x] {
+                if let Some(new_cid) = dp.insert_cluster_str(txt) {
+                    c.content = crate::term::page::CLUSTER_BASE + new_cid;
+                } else {
+                    c.content = 0;
+                }
+            }
+            let lid = src_links[x];
+            if lid != 0 {
+                dp.set_hyperlink(dst.1, x as u16, lid);
+                c.set_hyperlink(true);
+            } else {
+                c.set_hyperlink(false);
+            }
+            dp.row_cells_mut(dst.1)[x] = c;
         }
         let mut m = src_meta;
         m.flags.set(RowFlags::DIRTY, true);
@@ -642,53 +635,66 @@ impl Screen {
 
     /// Copy column span `l..=r` from `src` row into `dst` row (used by margin-limited scroll).
     fn copy_row_span(&mut self, src: (u32, u16), dst: (u32, u16), l: usize, r: usize) {
+        let span_len = r + 1 - l;
         let src_cells: Vec<Cell> = self.pages[src.0 as usize].row_cells(src.1)[l..=r].to_vec();
         let same_page = src.0 == dst.0;
-        let mut styles_buf: Vec<(usize, Style)> = Vec::new();
-        let mut clusters_buf: Vec<(usize, String)> = Vec::new();
-        let mut links_buf: Vec<(usize, u32)> = Vec::new();
+        let mut src_styles: Vec<Style> = if same_page { Vec::new() } else { vec![Style::default(); span_len] };
+        let mut src_clusters: Vec<Option<String>> = if same_page { Vec::new() } else { vec![None; span_len] };
+        let mut src_links: Vec<u32> = vec![0; span_len];
         {
             let sp = &self.pages[src.0 as usize];
             for (i, &cell) in src_cells.iter().enumerate() {
                 if !same_page && cell.style_id != 0 {
-                    styles_buf.push((i, sp.styles.get(cell.style_id)));
+                    src_styles[i] = sp.styles.get(cell.style_id);
                 }
                 if !same_page
                     && let Some(cid) = cell.cluster_id()
                     && let Some(txt) = sp.clusters.get(cid)
                 {
-                    clusters_buf.push((i, txt.to_owned()));
+                    src_clusters[i] = Some(txt.to_owned());
                 }
                 if cell.has_hyperlink() {
-                    let lid = sp.get_hyperlink(src.1, (l + i) as u16);
-                    if lid != 0 {
-                        links_buf.push((i, lid));
-                    }
+                    src_links[i] = sp.get_hyperlink(src.1, (l + i) as u16);
                 }
             }
         }
         let dp = &mut self.pages[dst.0 as usize];
-        let mut dst_cells = src_cells;
-        if !same_page {
-            for (i, st) in styles_buf {
-                dst_cells[i].style_id = dp.intern_style(st);
-            }
-            for (i, txt) in clusters_buf {
-                if let Some(new_cid) = dp.insert_cluster_str(&txt) {
-                    dst_cells[i].content = crate::term::page::CLUSTER_BASE + new_cid;
-                } else {
-                    dst_cells[i].content = 0;
-                }
-            }
-        }
         let dst_had_links = dp.meta(dst.1).flags.has(RowFlags::HAS_HYPERLINKS);
-        let mut any_style = false;
-        let mut any_cluster = false;
+        // Arm `HAS_STYLES | HAS_CLUSTERS` BEFORE interning into `dst` so mid-span compaction
+        // marks every already-written cell as live (`D2c`).
+        if !same_page {
+            dp.meta_mut(dst.1).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
+        }
+        let mut any_style = dp.meta(dst.1).flags.has(RowFlags::HAS_STYLES);
+        let mut any_cluster = dp.meta(dst.1).flags.has(RowFlags::HAS_CLUSTERS);
         let mut any_wide = false;
         let mut any_non_default = false;
-        for (i, c) in dst_cells.into_iter().enumerate() {
+        for (i, orig) in src_cells.into_iter().enumerate() {
             let x = l + i;
+            let mut c = orig;
+            if !same_page {
+                if c.style_id != 0 {
+                    c.style_id = dp.intern_style(src_styles[i]);
+                }
+                if let Some(txt) = &src_clusters[i] {
+                    if let Some(new_cid) = dp.insert_cluster_str(txt) {
+                        c.content = crate::term::page::CLUSTER_BASE + new_cid;
+                    } else {
+                        c.content = 0;
+                    }
+                }
+            }
             let prev_had_link = dp.row_cells(dst.1)[x].has_hyperlink();
+            let lid = src_links[i];
+            if lid != 0 {
+                c.set_hyperlink(true);
+                dp.set_hyperlink(dst.1, x as u16, lid);
+            } else {
+                c.set_hyperlink(false);
+                if dst_had_links && prev_had_link {
+                    dp.set_hyperlink(dst.1, x as u16, 0);
+                }
+            }
             dp.row_cells_mut(dst.1)[x] = c;
             if c.style_id != 0 {
                 any_style = true;
@@ -702,12 +708,6 @@ impl Screen {
             if !c.is_default() {
                 any_non_default = true;
             }
-            if dst_had_links && prev_had_link && !c.has_hyperlink() {
-                dp.set_hyperlink(dst.1, x as u16, 0);
-            }
-        }
-        for (i, lid) in links_buf {
-            dp.set_hyperlink(dst.1, (l + i) as u16, lid);
         }
         let meta = dp.meta_mut(dst.1);
         meta.flags.set(RowFlags::DIRTY, true);
@@ -975,12 +975,26 @@ impl Screen {
     fn clear_row_wrap_and_spacer(&mut self, y: usize) {
         let cols = self.cols;
         let (pidx, phys) = self.active_map[y];
-        let page = &mut self.pages[pidx as usize];
-        let meta = page.meta_mut(phys);
-        meta.flags.set(RowFlags::WRAPPED, false);
-        meta.flags.set(RowFlags::WRAP_CONTINUATION, false);
-        if cols > 0 && page.row_cells(phys)[cols - 1].is_spacer_head() {
-            page.row_cells_mut(phys)[cols - 1].clear_content_keep_style();
+        let mut changed = false;
+        {
+            let page = &mut self.pages[pidx as usize];
+            let meta = page.meta_mut(phys);
+            if meta.flags.has(RowFlags::WRAPPED) {
+                meta.flags.set(RowFlags::WRAPPED, false);
+                changed = true;
+            }
+            if meta.flags.has(RowFlags::WRAP_CONTINUATION) {
+                meta.flags.set(RowFlags::WRAP_CONTINUATION, false);
+                changed = true;
+            }
+            if cols > 0 && page.row_cells(phys)[cols - 1].is_spacer_head() {
+                page.row_cells_mut(phys)[cols - 1].clear_content_keep_style();
+                changed = true;
+            }
+        }
+        // `D5`: bump `row_gen` whenever `wrapped`, `wrap_continuation`, or spacer changed.
+        if changed {
+            self.touch_row(y);
         }
     }
 
@@ -1046,22 +1060,50 @@ impl Screen {
             let mut new_pages: VecDeque<Page> = VecDeque::new();
             let mut new_active_map: Vec<(u32, u16)> = Vec::with_capacity(self.rows);
             let sb_len = self.scrollback_len();
+            let old_zero_sb = self.max_scrollback == 0 && sb_len == 0;
 
-            // Rebuild pages at `new_cols` preserving every row's `row_id` and metadata.
+            // Rebuild pages at `new_cols` sequentially in O(total_rows), arming
+            // `HAS_STYLES | HAS_CLUSTERS` before interning each row (`D2c`) and minting
+            // a fresh `row_id` if narrowing actually truncated non-default cells (`D5`).
             let mut cur_page = Page::new(cols, if self.max_scrollback == 0 { self.rows } else { new_cap });
+            let mut src_iter_pidx = 0usize;
+            let mut src_iter_off = 0usize;
             for lin_y in 0..self.total_rows {
                 if !cur_page.has_tail_capacity() {
                     new_pages.push_back(cur_page);
                     cur_page = Page::new(cols, new_cap);
                 }
-                let (spidx, sphys) = self.locate_linear_row(lin_y);
+                let (spidx, sphys) = if old_zero_sb {
+                    let (p, r) = self.active_map[lin_y];
+                    (p as usize, r)
+                } else {
+                    while src_iter_off >= self.pages[src_iter_pidx].len_rows() {
+                        src_iter_pidx += 1;
+                        src_iter_off = 0;
+                    }
+                    let phys = self.pages[src_iter_pidx].start_row + src_iter_off as u16;
+                    src_iter_off += 1;
+                    (src_iter_pidx, phys)
+                };
                 let sp = &self.pages[spidx];
                 let mut sm = *sp.meta(sphys);
                 let dst_phys = cur_page.start_row + cur_page.len_rows;
                 cur_page.len_rows += 1;
+                // Arm flags BEFORE interning cells so mid-row compaction scans `dst_phys` (`D2c`).
+                cur_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
 
                 let copy_cols = old_cols.min(cols);
                 let src_cells = sp.row_cells(sphys);
+                // If narrowing dropped non-default cells past `cols` (or split a wide head at
+                // `cols - 1`), mint a fresh `row_id` so scrollback rows never mutate under the
+                // same `row_id` (`D5`).
+                let truncated_content = cols < old_cols
+                    && (src_cells[cols..old_cols].iter().any(|c| !c.is_default())
+                        || src_cells[cols - 1].is_wide_head());
+                if truncated_content {
+                    sm.row_id = self.alloc_row_id();
+                }
+
                 let mut any_style = false;
                 let mut any_cluster = false;
                 let mut any_wide = false;
@@ -1070,11 +1112,9 @@ impl Screen {
 
                 for (x, &src_c) in src_cells.iter().enumerate().take(copy_cols) {
                     let mut c = src_c;
-                    // If narrowing cuts a wide head at `cols - 1`, replace with default blank.
                     if cols < old_cols && x == cols - 1 && c.is_wide_head() {
                         c = Cell::DEFAULT;
                     }
-                    // If widening past old right edge, drop old trailing WideSpacerHead.
                     if cols > old_cols && x == old_cols - 1 && c.is_spacer_head() {
                         c.clear_content_keep_style();
                     }
@@ -1262,19 +1302,20 @@ impl Screen {
         let mut mapped_cursor: Option<(usize, usize)> = None;
         let mut mapped_saved: Option<(usize, usize)> = None;
 
-        // Per-source-page style remap cache (invalidated whenever src page or dst page changes).
+        // Per-source-page style remap cache (invalidated whenever src page, dst page, or
+        // dst page's `styles.epoch` changes — `D2b`).
         let mut style_remap: Vec<u16> = Vec::new();
         let mut remap_src_pidx = usize::MAX;
         let mut remap_dst_pidx = usize::MAX;
+        let mut remap_dst_epoch = u64::MAX;
 
         let push_dst_row = |dst_pages: &mut VecDeque<Page>,
                             dst_phys: &mut u16,
                             dst_total_rows: &mut usize,
-                            next_row_id: &mut u64,
+                            next_row_id: &AtomicU64,
                             semantic: SemanticPrompt,
                             wrap_cont: bool| {
-            let rid = *next_row_id;
-            *next_row_id += 1;
+            let rid = next_row_id.fetch_add(1, Ordering::Relaxed);
             if dst_pages.back().unwrap().has_tail_capacity() {
                 *dst_phys = dst_pages.back_mut().unwrap().push_blank_row(rid, &Style::default());
             } else {
@@ -1348,7 +1389,7 @@ impl Screen {
                     &mut dst_pages,
                     &mut dst_phys,
                     &mut dst_total_rows,
-                    &mut self.next_row_id,
+                    &self.next_row_id,
                     SemanticPrompt::Output,
                     false,
                 );
@@ -1383,7 +1424,7 @@ impl Screen {
                         &mut dst_pages,
                         &mut dst_phys,
                         &mut dst_total_rows,
-                        &mut self.next_row_id,
+                        &self.next_row_id,
                         cont_semantic,
                         true,
                     );
@@ -1395,14 +1436,18 @@ impl Screen {
                 // copy maximal runs of narrow/complete-wide cells straight across 8B slices.
                 if simple_row {
                     let cur_dst_pidx = dst_pages.len() - 1;
+                    let cur_dst_epoch = dst_pages.back().unwrap().styles.epoch;
                     if src_meta.flags.has(RowFlags::HAS_STYLES)
-                        && (remap_src_pidx != spidx || remap_dst_pidx != cur_dst_pidx)
+                        && (remap_src_pidx != spidx
+                            || remap_dst_pidx != cur_dst_pidx
+                            || remap_dst_epoch != cur_dst_epoch)
                     {
                         style_remap.clear();
                         style_remap.resize(src_page.styles.len(), u16::MAX);
                         style_remap[0] = 0;
                         remap_src_pidx = spidx;
                         remap_dst_pidx = cur_dst_pidx;
+                        remap_dst_epoch = cur_dst_epoch;
                     }
 
                     let avail = new_cols - dx;
@@ -1441,7 +1486,9 @@ impl Screen {
                         if !run_has_style {
                             dst_page.row_cells_mut(dst_phys)[dx..dx + run].copy_from_slice(&src_cells[sx..sx + run]);
                         } else {
-                            // Remap styles once via page-local array (O(1) per cell).
+                            // Arm `HAS_STYLES` BEFORE interning so any mid-run compaction scans
+                            // cells already written to `dst_phys` (`D2b`).
+                            dst_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_STYLES, true);
                             for i in 0..run {
                                 let mut c = src_cells[sx + i];
                                 let old_sid = c.style_id as usize;
@@ -1451,12 +1498,12 @@ impl Screen {
                                         mapped
                                     } else {
                                         let ns = dst_page.intern_style(src_page.styles.get(c.style_id));
-                                        // If compaction occurred on dst_page, invalidate cache next iter.
-                                        if dst_page.styles.len() <= ns as usize {
-                                            remap_dst_pidx = usize::MAX;
-                                        } else {
-                                            style_remap[old_sid] = ns;
+                                        if dst_page.styles.epoch != remap_dst_epoch {
+                                            style_remap.fill(u16::MAX);
+                                            style_remap[0] = 0;
+                                            remap_dst_epoch = dst_page.styles.epoch;
                                         }
+                                        style_remap[old_sid] = ns;
                                         ns
                                     };
                                     c.style_id = new_sid;
@@ -1506,11 +1553,11 @@ impl Screen {
                     }
                     let bg = src_page.styles.get(c.style_id).blank_bg();
                     let dst_page = dst_pages.back_mut().unwrap();
+                    dst_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_STYLES, true);
                     let bsid = dst_page.intern_style(bg);
                     dst_page.row_cells_mut(dst_phys)[0] = Cell::blank(bsid);
                     let dm = dst_page.meta_mut(dst_phys);
                     if bsid != 0 {
-                        dm.flags.set(RowFlags::HAS_STYLES, true);
                         dm.flags.set(RowFlags::BLANK, false);
                     }
                     dx = 0;
@@ -1533,7 +1580,7 @@ impl Screen {
                         &mut dst_pages,
                         &mut dst_phys,
                         &mut dst_total_rows,
-                        &mut self.next_row_id,
+                        &self.next_row_id,
                         cont_semantic,
                         true,
                     );
@@ -1550,6 +1597,14 @@ impl Screen {
                 }
 
                 let dst_page = dst_pages.back_mut().unwrap();
+                // Arm `HAS_STYLES` / `HAS_CLUSTERS` BEFORE interning so compaction sees cells
+                // already written to `dst_phys` (`D2b`).
+                if c.style_id != 0 {
+                    dst_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_STYLES, true);
+                }
+                if c.is_cluster() {
+                    dst_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_CLUSTERS, true);
+                }
                 let new_sid = if c.style_id == 0 { 0 } else { dst_page.intern_style(src_page.styles.get(c.style_id)) };
                 let new_content = if let Some(cid) = c.cluster_id() {
                     if let Some(txt) = src_page.clusters.get(cid)
@@ -1630,7 +1685,7 @@ impl Screen {
                 &mut dst_pages,
                 &mut dst_phys,
                 &mut dst_total_rows,
-                &mut self.next_row_id,
+                &self.next_row_id,
                 SemanticPrompt::Output,
                 false,
             );
@@ -1668,7 +1723,7 @@ impl Screen {
                     &mut dst_pages,
                     &mut dst_phys,
                     &mut dst_total_rows,
-                    &mut self.next_row_id,
+                    &self.next_row_id,
                     SemanticPrompt::Output,
                     false,
                 );
@@ -2020,10 +2075,14 @@ impl Screen {
 
 /// Copy one row from `src_page[src_phys]` into `dst_page[dst_phys]` (translating styles,
 /// clusters, links, and preserving `row_id` and `RowFlags`).
+///
+/// Arms `HAS_STYLES | HAS_CLUSTERS` on `dst_phys` BEFORE interning cells (`D2c`) so any
+/// mid-row compaction marks already-copied cells `0..x` as live.
 fn copy_row_into_page(src_page: &Page, src_phys: u16, dst_page: &mut Page, dst_phys: u16) {
     let sm = *src_page.meta(src_phys);
     let src_cells = src_page.row_cells(src_phys);
     let cols = src_cells.len().min(dst_page.cols());
+    dst_page.meta_mut(dst_phys).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
     for (x, &src_c) in src_cells.iter().enumerate().take(cols) {
         let mut c = src_c;
         if c.style_id != 0 {

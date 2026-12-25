@@ -5,6 +5,8 @@
 //! graphics, sixel, tmux control mode and the status line are not ported.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use crate::cell_width::{GraphemeState, char_width, grapheme_break};
 use crate::term::charsets::{Charset, Slot};
@@ -151,6 +153,11 @@ pub struct Terminal {
     /// ran since the last snapshot sync.
     pub screen_switched_since_fill: bool,
 
+    // Terminal-wide monotonic row identity & generation counters (`D4`):
+    // shared across primary, alternate, and `RIS` resets.
+    row_id_gen: Arc<AtomicU64>,
+    row_gen_counter: Arc<AtomicU64>,
+
     // DCS accumulation (DECRQSS / XTGETTCAP replies only).
     dcs_kind: DcsKind,
     dcs_buf: Vec<u8>,
@@ -165,9 +172,11 @@ impl Terminal {
         let palette = default_palette();
         let fg = Rgb::new(0xa9, 0xb1, 0xd6);
         let bg = Rgb::new(0x1a, 0x1b, 0x26);
+        let row_id_gen = Arc::new(AtomicU64::new(1));
+        let row_gen_counter = Arc::new(AtomicU64::new(1));
         Self {
-            primary: Screen::new(cols, rows, max_scrollback),
-            alternate: Screen::new(cols, rows, 0),
+            primary: Screen::with_counters(cols, rows, max_scrollback, row_id_gen.clone(), row_gen_counter.clone()),
+            alternate: Screen::with_counters(cols, rows, 0, row_id_gen.clone(), row_gen_counter.clone()),
             active: ActiveScreen::Primary,
             modes: ModeState::new(),
             tabstops: crate::term::tabstops::Tabstops::new(cols),
@@ -204,6 +213,8 @@ impl Terminal {
             all_rows_dirty: true,
             resized_since_fill: false,
             screen_switched_since_fill: false,
+            row_id_gen,
+            row_gen_counter,
             dcs_kind: DcsKind::Ignore,
             dcs_buf: Vec::new(),
         }
@@ -394,18 +405,22 @@ impl Terminal {
             let y = sm.cursor.y;
             let avail = right_limit.saturating_sub(x).max(1);
             let take = rem.len().min(avail);
-            let sid = sm.intern_style_for_row(y, pen);
-
+            // Split wide neighbors BEFORE interning `pen` so a compaction inside
+            // `split_wide_at` can never discard the not-yet-written `sid` (`D2a`).
             {
                 let (page, phys) = sm.active_page_row_mut(y);
-                let flags = page.meta(phys).flags;
-                if flags.has(RowFlags::HAS_WIDE) {
+                if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
                     page.split_wide_at(phys, x, &pen);
                     if take > 1 {
                         page.split_wide_at(phys, x + take - 1, &pen);
                     }
                 }
-                let row_had_links = flags.has(RowFlags::HAS_HYPERLINKS);
+            }
+            let sid = sm.intern_style_for_row(y, pen);
+
+            {
+                let (page, phys) = sm.active_page_row_mut(y);
+                let row_had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
                 let dst_slice = &mut page.row_cells_mut(phys)[x..x + take];
                 if !has_link && !row_had_links {
                     // Hot path: pure 8-byte writes, zero link or wide work!
@@ -641,9 +656,12 @@ impl Terminal {
                     let sm = self.screen_mut();
                     sm.cursor.x = px;
                     sm.cursor.y = py;
+                    {
+                        let (page, phys) = sm.active_page_row_mut(py);
+                        page.split_wide_at(phys, px, &pen);
+                    }
                     let bg_sid = sm.intern_style_for_row(py, pen.blank_bg());
                     let (page, phys) = sm.active_page_row_mut(py);
-                    page.split_wide_at(phys, px, &pen);
                     let prev_l = page.row_cells(phys)[px].has_hyperlink();
                     page.row_cells_mut(phys)[px] =
                         if right_limit == cols { Cell::spacer_head(bg_sid, false) } else { Cell::blank(bg_sid) };
@@ -664,12 +682,15 @@ impl Terminal {
                 self.print_wrap();
                 let sm = self.screen_mut();
                 let (x, y) = (sm.cursor.x, sm.cursor.y);
-                let head_sid = sm.intern_style_for_row(y, head_style);
                 let has_link = head_link != 0;
                 {
                     let (page, phys) = sm.active_page_row_mut(y);
                     page.split_wide_at(phys, x, &head_style);
                     page.split_wide_at(phys, x + 1, &head_style);
+                }
+                let head_sid = sm.intern_style_for_row(y, head_style);
+                {
+                    let (page, phys) = sm.active_page_row_mut(y);
                     if let Some(cid) = page.insert_cluster_str(&cluster_str) {
                         page.row_cells_mut(phys)[x] = Cell::from_cluster(cid, head_sid, WideTag::Wide, has_link);
                         page.row_cells_mut(phys)[x + 1] = Cell::wide_tail(head_sid, has_link);
@@ -833,15 +854,23 @@ impl Terminal {
         s.cursor.x = s.left_margin;
         s.cursor.pending_wrap = false;
         let ny = s.cursor.y;
+        let mut ny_changed = false;
         {
             let (p, phys) = s.active_page_row_mut(ny);
             let m = p.meta_mut(phys);
-            if at_edge {
+            if at_edge && !m.flags.has(RowFlags::WRAP_CONTINUATION) {
                 m.flags.set(RowFlags::WRAP_CONTINUATION, true);
+                ny_changed = true;
             }
-            if old_semantic == SemanticPrompt::Prompt || old_semantic == SemanticPrompt::PromptContinuation {
+            if (old_semantic == SemanticPrompt::Prompt || old_semantic == SemanticPrompt::PromptContinuation)
+                && m.semantic != SemanticPrompt::PromptContinuation
+            {
                 m.semantic = SemanticPrompt::PromptContinuation;
+                ny_changed = true;
             }
+        }
+        if ny_changed {
+            s.touch_row(ny);
         }
     }
 
@@ -851,12 +880,16 @@ impl Terminal {
         let has_link = link != 0;
         let sm = self.screen_mut();
         let (x, y) = (sm.cursor.x, sm.cursor.y);
-        let sid = sm.intern_style_for_row(y, pen);
+        // Split wide neighbor BEFORE interning `pen` (`D2a`).
         {
             let (page, phys) = sm.active_page_row_mut(y);
             if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
                 page.split_wide_at(phys, x, &pen);
             }
+        }
+        let sid = sm.intern_style_for_row(y, pen);
+        {
+            let (page, phys) = sm.active_page_row_mut(y);
             let prev_link = page.row_cells(phys)[x].has_hyperlink();
             let c = cell_fn(sid, has_link);
             page.row_cells_mut(phys)[x] = c;
@@ -1258,13 +1291,12 @@ impl Terminal {
         let pen = self.screen().cursor.style;
         let s = self.screen_mut();
         let old_top = s.scroll_top;
-        let old_max = s.max_scrollback;
         s.scroll_top = y;
-        s.max_scrollback = 0; // region delete never feeds history
         let save_len = s.scrollback_len();
+        // `scroll_up_delete_lines` passes `is_delete_lines = true`, so it never feeds
+        // scrollback and keeps the multi-page ring in linear order (`D1`).
         s.scroll_up_delete_lines(count, &pen);
         debug_assert_eq!(save_len, s.scrollback_len());
-        s.max_scrollback = old_max;
         s.scroll_top = old_top;
         s.cursor.x = s.left_margin;
         s.cursor.pending_wrap = false;
@@ -1292,8 +1324,7 @@ impl Terminal {
         let s = self.screen_mut();
         let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
         let count = count.max(1).min(right + 1 - x);
-        let bsid = s.intern_style_for_row(y, pen.blank_bg());
-        let blank = Cell::blank(bsid);
+        // Split wide boundaries BEFORE interning `bsid` (`D2a`).
         {
             let (page, phys) = s.active_page_row_mut(y);
             if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
@@ -1302,6 +1333,11 @@ impl Terminal {
                 }
                 page.split_wide_at(phys, right, &pen);
             }
+        }
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
             let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
             for col in ((x + count)..=right).rev() {
                 let src_col = col - count;
@@ -1353,19 +1389,25 @@ impl Terminal {
         let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
         s.cursor.pending_wrap = false;
         let count = count.max(1).min(right + 1 - x);
-        let bsid = s.intern_style_for_row(y, pen.blank_bg());
-        let blank = Cell::blank(bsid);
+        // Split wide boundaries BEFORE interning `bsid` (`D2a`).
         {
             let (page, phys) = s.active_page_row_mut(y);
             if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
                 page.split_wide_at(phys, x, &pen);
                 if page.row_cells(phys)[right].is_wide_head() {
                     page.split_wide_at(phys, right, &pen);
-                    let prev_l = page.row_cells(phys)[right].has_hyperlink();
-                    page.row_cells_mut(phys)[right] = blank;
-                    if prev_l {
-                        page.set_hyperlink(phys, right as u16, 0);
-                    }
+                }
+            }
+        }
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) && page.row_cells(phys)[right].is_wide_head() {
+                let prev_l = page.row_cells(phys)[right].has_hyperlink();
+                page.row_cells_mut(phys)[right] = blank;
+                if prev_l {
+                    page.set_hyperlink(phys, right as u16, 0);
                 }
             }
             let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
@@ -1433,9 +1475,18 @@ impl Terminal {
                 }
             }
         }
+        s.touch_row(y);
         if y + 1 < rows {
-            let (np, nphys) = s.active_page_row_mut(y + 1);
-            np.meta_mut(nphys).flags.set(RowFlags::WRAP_CONTINUATION, false);
+            let next_changed = {
+                let (np, nphys) = s.active_page_row_mut(y + 1);
+                let m = np.meta_mut(nphys);
+                let was = m.flags.has(RowFlags::WRAP_CONTINUATION);
+                m.flags.set(RowFlags::WRAP_CONTINUATION, false);
+                was
+            };
+            if next_changed {
+                s.touch_row(y + 1);
+            }
         }
     }
 
@@ -1453,14 +1504,18 @@ impl Terminal {
         let count = count.max(1).min(avail);
         s.cursor.pending_wrap = false;
         Self::reset_row_wrap(s, y, &pen);
-        let bsid = s.intern_style_for_row(y, pen.blank_bg());
-        let blank = Cell::blank(bsid);
+        // Split wide boundaries BEFORE interning `bsid` (`D2a`).
         {
             let (page, phys) = s.active_page_row_mut(y);
             if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
                 page.split_wide_at(phys, x, &pen);
                 page.split_wide_at(phys, x + count - 1, &pen);
             }
+        }
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
             let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
             if !had_links {
                 page.row_cells_mut(phys)[x..x + count].fill(blank);
@@ -2312,18 +2367,45 @@ impl Terminal {
             }
             OscCommand::PromptStart { .. } => {
                 let y = self.screen().cursor.y;
-                let (p, phys) = self.screen_mut().active_page_row_mut(y);
-                p.meta_mut(phys).semantic = SemanticPrompt::Prompt;
+                let s = self.screen_mut();
+                let changed = {
+                    let (p, phys) = s.active_page_row_mut(y);
+                    let m = p.meta_mut(phys);
+                    let diff = m.semantic != SemanticPrompt::Prompt;
+                    m.semantic = SemanticPrompt::Prompt;
+                    diff
+                };
+                if changed {
+                    s.touch_row(y);
+                }
             }
             OscCommand::PromptEnd => {
                 let y = self.screen().cursor.y;
-                let (p, phys) = self.screen_mut().active_page_row_mut(y);
-                p.meta_mut(phys).semantic = SemanticPrompt::Input;
+                let s = self.screen_mut();
+                let changed = {
+                    let (p, phys) = s.active_page_row_mut(y);
+                    let m = p.meta_mut(phys);
+                    let diff = m.semantic != SemanticPrompt::Input;
+                    m.semantic = SemanticPrompt::Input;
+                    diff
+                };
+                if changed {
+                    s.touch_row(y);
+                }
             }
             OscCommand::EndOfInput => {
                 let y = self.screen().cursor.y;
-                let (p, phys) = self.screen_mut().active_page_row_mut(y);
-                p.meta_mut(phys).semantic = SemanticPrompt::Output;
+                let s = self.screen_mut();
+                let changed = {
+                    let (p, phys) = s.active_page_row_mut(y);
+                    let m = p.meta_mut(phys);
+                    let diff = m.semantic != SemanticPrompt::Output;
+                    m.semantic = SemanticPrompt::Output;
+                    diff
+                };
+                if changed {
+                    s.touch_row(y);
+                }
             }
             OscCommand::EndOfCommand { .. } => {}
             OscCommand::ShowDesktopNotification { title, body } => {
@@ -2693,9 +2775,11 @@ impl Terminal {
         let max_scrollback = self.primary.max_scrollback;
         // The history's owner keeps listening across a reset.
         let sink = self.primary.scrollback_sink.take();
-        self.primary = Screen::new(cols, rows, max_scrollback);
+        // Preserve terminal-wide monotonic `row_id` and `row_gen` counters across RIS (`D4`).
+        self.primary =
+            Screen::with_counters(cols, rows, max_scrollback, self.row_id_gen.clone(), self.row_gen_counter.clone());
         self.primary.scrollback_sink = sink;
-        self.alternate = Screen::new(cols, rows, 0);
+        self.alternate = Screen::with_counters(cols, rows, 0, self.row_id_gen.clone(), self.row_gen_counter.clone());
         self.active = ActiveScreen::Primary;
         self.modes.reset();
         self.mouse_tracking = MouseTracking::Off;
@@ -3368,5 +3452,215 @@ mod tests {
                 t.alternate.assert_invariants();
             }
         }
+    }
+
+    /// Unit contract (`D1`): `CSI M` (DL) on a scrollback screen keeps the page ring strictly
+    /// linear — no duplicated `row_id`s, no lost history, and resize never panics.
+    #[test]
+    fn delete_lines_on_scrollback_screen_preserves_history_and_linear_order() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(10, 3, 100);
+        feed(&mut s, &mut t, b"AAA\r\nBBB\r\nCCC\x1b[1;1H\x1b[M\x1b[3;1HDDD\r\nEEE\r\nFFF");
+        let rows: Vec<String> = (0..t.primary.total_rows()).map(|y| t.primary.screen_row(y).text()).collect();
+        assert_eq!(rows, vec!["BBB", "CCC", "DDD", "EEE", "FFF"]);
+        let ids: std::collections::HashSet<u64> =
+            (0..t.primary.total_rows()).map(|y| t.primary.screen_row(y).row_id()).collect();
+        assert_eq!(ids.len(), t.primary.total_rows(), "row_ids must all be unique across history + active");
+        t.primary.assert_invariants();
+
+        // Panic repro from review: 20x10 sb=5, grow 20x24, CSI 2 M, shrink 1x1.
+        let mut t2 = Terminal::with_scrollback(20, 10, 5);
+        t2.resize(20, 24);
+        feed(&mut s, &mut t2, b"\x1b[2M");
+        t2.resize(1, 1);
+        t2.primary.assert_invariants();
+    }
+
+    /// Unit contract (`D2a`): triggering style compaction inside `split_wide_at` while printing
+    /// over a wide char preserves the printed cell's full bold + foreground + background style.
+    #[test]
+    fn style_compaction_during_split_wide_at_preserves_printed_pen_style() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(80, 65, 0);
+        let mut idx = 1u32;
+        for row in 1..=60u32 {
+            let mut line = format!("\x1b[{row};1H");
+            for _ in 0..80 {
+                let r = ((idx >> 16) & 0xff) as u8;
+                let g = ((idx >> 8) & 0xff) as u8;
+                let b = (idx & 0xff) as u8;
+                idx += 1;
+                line.push_str(&format!("\x1b[38;2;{r};{g};{b}ma"));
+            }
+            feed(&mut s, &mut t, line.as_bytes());
+        }
+        // Write a wide char on row 5, then overwrite its tail with a new bold+fg+bg pen.
+        feed(&mut s, &mut t, "\x1b[5;1H\x1b[0m日本\x1b[5;2H\x1b[1;38;2;1;2;3;48;2;9;9;9mx".as_bytes());
+        let rv = t.screen().viewport_row(4);
+        let cell = rv.cells()[1];
+        assert_eq!(cell.scalar(), Some('x'));
+        let st = rv.style(cell.style_id);
+        assert!(st.flags.has(StyleFlags::BOLD));
+        assert_eq!(st.fg_color, StyleColor::Rgb(Rgb::new(1, 2, 3)));
+        assert_eq!(st.bg_color, StyleColor::Rgb(Rgb::new(9, 9, 9)));
+    }
+
+    /// Unit contract (`D2b` + `D3`): reflowing 300 lines of 80 unique truecolor cells across
+    /// multiple width changes preserves every single cell's exact RGB color without O(N^2) cliff.
+    #[test]
+    fn truecolor_300_line_reflow_preserves_every_cell_color_past_compaction() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(80, 24, 10_000);
+        let mut expected: Vec<Rgb> = Vec::with_capacity(300 * 80);
+        let mut idx = 1u32;
+        for _ in 0..300 {
+            let mut line = String::new();
+            for _ in 0..80 {
+                let rgb = Rgb::new(((idx >> 16) & 0xff) as u8, ((idx >> 8) & 0xff) as u8, (idx & 0xff) as u8);
+                expected.push(rgb);
+                idx += 1;
+                line.push_str(&format!("\x1b[38;2;{};{};{}ma", rgb.r, rgb.g, rgb.b));
+            }
+            line.push_str("\r\n");
+            feed(&mut s, &mut t, line.as_bytes());
+        }
+        t.resize(60, 24);
+        t.resize(90, 24);
+        // Verify every printed 'a' cell still carries its exact original RGB color in sequence!
+        let mut pos = 0usize;
+        for y in 0..t.primary.total_rows() {
+            let rv = t.primary.screen_row(y);
+            for &c in rv.cells() {
+                if c.scalar() == Some('a') {
+                    assert_eq!(
+                        rv.style(c.style_id).fg_color,
+                        StyleColor::Rgb(expected[pos]),
+                        "color corruption at cell #{pos} (row {y})"
+                    );
+                    pos += 1;
+                }
+            }
+        }
+        assert_eq!(pos, expected.len());
+    }
+
+    /// Unit contract (`D2c` + `D3`): non-reflow `?7l` resize of 300 lines filled with distinct
+    /// combining clusters preserves every cell's exact cluster text past compaction.
+    #[test]
+    fn cluster_300_line_non_reflow_resize_preserves_every_cluster_text() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(100, 24, 10_000);
+        feed(&mut s, &mut t, b"\x1b[?7l");
+        let bases = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+        let marks = ['\u{0300}', '\u{0301}', '\u{0302}', '\u{0303}', '\u{0304}', '\u{0308}'];
+        for row in 0..300usize {
+            let mut line = String::new();
+            for col in 0..90usize {
+                let b = bases[(row + col) % bases.len()];
+                let m = marks[(row * 7 + col) % marks.len()];
+                line.push(b);
+                line.push(m);
+            }
+            line.push_str("\r\n");
+            feed(&mut s, &mut t, line.as_bytes());
+        }
+        t.resize(90, 24);
+        for row in 0..300usize {
+            let rv = t.primary.screen_row(row);
+            for col in 0..90usize {
+                let b = bases[(row + col) % bases.len()];
+                let m = marks[(row * 7 + col) % marks.len()];
+                let want = format!("{b}{m}");
+                assert_eq!(
+                    rv.cluster(rv.cells()[col].content),
+                    Some(want.as_str()),
+                    "cluster mismatch at ({col},{row})"
+                );
+            }
+        }
+    }
+
+    /// Unit contract (`D2d`): `StyleCache` is keyed on `page.styles.epoch`, so a compaction that
+    /// renumbers ids while leaving table length unchanged still invalidates the cached id.
+    #[test]
+    fn style_cache_invalidates_after_compaction_via_epoch() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(10, 2, 0);
+        feed(&mut s, &mut t, b"\x1b[31mA\x1b[32mB");
+        // Cache now holds Palette(2) -> style_id = 2.
+        let ep_before = t.primary.pages[0].styles.epoch;
+        // Overwrite cell 0 ('A', style 1) with default style, compact (renumbering Palette(2)
+        // from id 2 -> id 1 and bumping epoch), then intern Palette(3) directly so `styles.len()`
+        // returns to its exact pre-compaction length (3) while id 2 is now Palette(3) instead of
+        // Palette(2)!
+        feed(&mut s, &mut t, b"\x1b[1;1H\x1b[0m ");
+        t.primary.pages[0].compact_styles();
+        assert!(t.primary.pages[0].styles.epoch > ep_before);
+        let _ =
+            t.primary.pages[0].intern_style(crate::Style { fg_color: StyleColor::Palette(3), ..Default::default() });
+        // Printing 'C' with Palette(2) at col 2 MUST re-intern (getting id 1, Palette(2)),
+        // NOT reuse stale cached id 2 (which is now Palette(3))!
+        feed(&mut s, &mut t, b"\x1b[1;3H\x1b[32mC");
+        let rv = t.screen().viewport_row(0);
+        assert_eq!(rv.style(rv.cells()[1].style_id).fg_color, StyleColor::Palette(2));
+        assert_eq!(rv.style(rv.cells()[2].style_id).fg_color, StyleColor::Palette(2));
+    }
+
+    /// Unit contract (`D4`): `row_id`s are strictly unique terminal-wide across primary,
+    /// alternate screen switches (`?1049h`/`l`), and `RIS` (`ESC c`).
+    #[test]
+    fn row_ids_stay_strictly_monotonic_across_alt_screen_and_ris() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(10, 4, 20);
+        let mut seen = std::collections::HashSet::new();
+        for y in 0..4 {
+            assert!(seen.insert(t.screen().row_id(y)));
+        }
+        feed(&mut s, &mut t, b"\x1b[?1049h");
+        for y in 0..4 {
+            assert!(seen.insert(t.screen().row_id(y)), "alt row_id collided with primary");
+        }
+        feed(&mut s, &mut t, b"\x1bc");
+        for y in 0..4 {
+            assert!(seen.insert(t.screen().row_id(y)), "post-RIS row_id collided with pre-RIS");
+        }
+    }
+
+    /// Unit contract (`D5`): `row_gen` bumps whenever `wrapped`, `wrap_continuation`, or
+    /// OSC 133 `semantic` actually mutates a row.
+    #[test]
+    fn row_gen_bumps_on_wrap_flag_and_osc133_semantic_mutations() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(4, 3, 20);
+        feed(&mut s, &mut t, b"abcdef");
+        assert!(t.screen().viewport_row(0).wrapped());
+        assert!(t.screen().viewport_row(1).wrap_continuation());
+        let g0 = t.screen().row_gen(0);
+        let g1 = t.screen().row_gen(1);
+
+        // `SD` (`CSI 1 T`) shifts row 0 down to row 1 and clears `wrapped` on shifted rows:
+        // shifted row's gen must bump because its `wrapped` flag changed!
+        feed(&mut s, &mut t, b"\x1b[1T");
+        assert!(!t.screen().viewport_row(1).wrapped());
+        assert!(t.screen().row_gen(1) > g0);
+        let _ = g1;
+
+        // `EL 0` on a wrapped row clears row y+1's `wrap_continuation` and bumps y+1's gen.
+        feed(&mut s, &mut t, b"\x1bcabcdef");
+        let g1_before = t.screen().row_gen(1);
+        feed(&mut s, &mut t, b"\x1b[1;2H\x1b[0K");
+        assert!(!t.screen().viewport_row(1).wrap_continuation());
+        assert!(t.screen().row_gen(1) > g1_before);
+
+        // OSC 133 A/B/C changes `semantic` and bumps row_gen.
+        let gs0 = t.screen().row_gen(0);
+        feed(&mut s, &mut t, b"\x1b]133;A\x07");
+        let gs1 = t.screen().row_gen(0);
+        assert!(gs1 > gs0);
+        feed(&mut s, &mut t, b"\x1b]133;B\x07");
+        let gs2 = t.screen().row_gen(0);
+        assert!(gs2 > gs1);
+        feed(&mut s, &mut t, b"\x1b]133;C\x07");
+        assert!(t.screen().row_gen(0) > gs2);
     }
 }

@@ -343,12 +343,25 @@ fn hash_style(s: Style) -> usize {
 ///
 /// Uses linear scan up to [`STYLE_LINEAR_LIMIT`] (zero hash-table allocation on
 /// typical pages) and a flat power-of-two open-addressed index table above it.
-#[derive(Clone, Debug, Default)]
+/// Compaction uses geometric hysteresis (`next_compact`) so pages with > 4,096
+/// live styles stay amortized O(1) instead of rescanning on every insert (`D3`),
+/// and bumps `epoch` on every compaction/reset so caches never alias renumbered ids (`D2`).
+#[derive(Clone, Debug)]
 pub struct PageStyleTable {
     /// Non-default styles (`id = index + 1`).
     slots: Vec<Style>,
     /// Open-addressed index table storing `style_id` (`0` = empty); power-of-two len.
     buckets: Vec<u16>,
+    /// Geometric threshold for triggering [`Page::compact_styles`].
+    next_compact: usize,
+    /// Monotonic epoch incremented whenever style ids are compacted or cleared.
+    pub epoch: u64,
+}
+
+impl Default for PageStyleTable {
+    fn default() -> Self {
+        Self { slots: Vec::new(), buckets: Vec::new(), next_compact: STYLE_COMPACT_THRESHOLD, epoch: 0 }
+    }
 }
 
 impl PageStyleTable {
@@ -376,7 +389,7 @@ impl PageStyleTable {
 
     #[inline]
     pub fn needs_compact(&self) -> bool {
-        self.slots.len() >= STYLE_COMPACT_THRESHOLD
+        self.slots.len() >= self.next_compact
     }
 
     fn rebuild_buckets(&mut self) {
@@ -448,6 +461,8 @@ impl PageStyleTable {
         if !self.buckets.is_empty() {
             self.buckets.fill(0);
         }
+        self.next_compact = STYLE_COMPACT_THRESHOLD;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -462,11 +477,27 @@ struct ClusterSlot {
 ///
 /// Stores cluster text contiguously as UTF-8 bytes so consumers read `&str` in
 /// O(1) without rebuilding strings from `Vec<char>`. Allocates zero bytes on
-/// pages that contain no multi-codepoint clusters.
-#[derive(Clone, Debug, Default)]
+/// pages that contain no multi-codepoint clusters, and uses geometric hysteresis
+/// on compaction (`D3`) so dense cluster pages never hit an O(N^2) cliff.
+#[derive(Clone, Debug)]
 pub struct PageClusterTable {
     bytes: Vec<u8>,
     slots: Vec<ClusterSlot>,
+    next_compact_slots: usize,
+    next_compact_bytes: usize,
+    pub epoch: u64,
+}
+
+impl Default for PageClusterTable {
+    fn default() -> Self {
+        Self {
+            bytes: Vec::new(),
+            slots: Vec::new(),
+            next_compact_slots: CLUSTER_COMPACT_SLOTS,
+            next_compact_bytes: CLUSTER_COMPACT_BYTES,
+            epoch: 0,
+        }
+    }
 }
 
 impl PageClusterTable {
@@ -491,7 +522,7 @@ impl PageClusterTable {
 
     #[inline]
     pub fn needs_compact(&self) -> bool {
-        self.slots.len() >= CLUSTER_COMPACT_SLOTS || self.bytes.len() >= CLUSTER_COMPACT_BYTES
+        self.slots.len() >= self.next_compact_slots || self.bytes.len() >= self.next_compact_bytes
     }
 
     /// Insert a UTF-8 cluster string (enforcing `MAX_CLUSTER_BYTES` and `MAX_CLUSTER_CPS`).
@@ -567,6 +598,9 @@ impl PageClusterTable {
     pub fn clear_retaining_cap(&mut self) {
         self.bytes.clear();
         self.slots.clear();
+        self.next_compact_slots = CLUSTER_COMPACT_SLOTS;
+        self.next_compact_bytes = CLUSTER_COMPACT_BYTES;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -731,7 +765,36 @@ impl Page {
         &mut self.cells[off..off + cols]
     }
 
-    /// Intern a style in this page, compacting unreferenced styles first if near the cap.
+    /// Copy one physical row to another within the SAME page with zero heap allocation
+    /// (preserves `row_id`, style ids, cluster ids, and copies any row hyperlinks).
+    pub fn copy_row_within(&mut self, src_phys: u16, dst_phys: u16) {
+        if src_phys == dst_phys {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let src_meta = self.meta[usize::from(src_phys)];
+        if self.meta[usize::from(dst_phys)].flags.has(RowFlags::HAS_HYPERLINKS) && !self.links.is_empty() {
+            self.clear_row_links(dst_phys);
+        }
+        let src_off = usize::from(src_phys) * cols;
+        let dst_off = usize::from(dst_phys) * cols;
+        self.cells.copy_within(src_off..src_off + cols, dst_off);
+        if src_meta.flags.has(RowFlags::HAS_HYPERLINKS) && !self.links.is_empty() {
+            for x in 0..cols {
+                if self.cells[dst_off + x].has_hyperlink() {
+                    let lid = self.get_hyperlink(src_phys, x as u16);
+                    if lid != 0 {
+                        self.set_hyperlink(dst_phys, x as u16, lid);
+                    }
+                }
+            }
+        }
+        let mut m = src_meta;
+        m.flags.set(RowFlags::DIRTY, true);
+        self.meta[usize::from(dst_phys)] = m;
+    }
+
+    /// Intern a style in this page, compacting unreferenced styles first if at geometric threshold.
     #[inline]
     pub fn intern_style(&mut self, style: Style) -> u16 {
         if style.is_default() {
@@ -811,7 +874,10 @@ impl Page {
             self.meta[phys].flags.set(RowFlags::HAS_STYLES, any_styled);
         }
 
-        // Rebuild open-addressed lookup in place (zero allocation when capacity already suffices).
+        // Geometric hysteresis (`D3`) + monotonic epoch (`D2d`): prevents O(N^2) rescanning
+        // when live styles exceed `STYLE_COMPACT_THRESHOLD` and invalidates all cached ids.
+        self.styles.next_compact = (kept.saturating_mul(2)).clamp(STYLE_COMPACT_THRESHOLD, (u16::MAX as usize) - 1);
+        self.styles.epoch = self.styles.epoch.wrapping_add(1);
         self.styles.rebuild_buckets();
     }
 
@@ -887,6 +953,11 @@ impl Page {
             }
             self.meta[phys].flags.set(RowFlags::HAS_CLUSTERS, any_cluster);
         }
+        // Geometric hysteresis (`D3`) + monotonic epoch (`D2`): prevents O(N^2) rescanning
+        // when live clusters exceed `CLUSTER_COMPACT_SLOTS` / `CLUSTER_COMPACT_BYTES`.
+        self.clusters.next_compact_slots = (write_slot.saturating_mul(2)).max(CLUSTER_COMPACT_SLOTS);
+        self.clusters.next_compact_bytes = (write_byte.saturating_mul(2)).max(CLUSTER_COMPACT_BYTES);
+        self.clusters.epoch = self.clusters.epoch.wrapping_add(1);
     }
 
     /// Insert a cluster string into this page (compacting first if over threshold).
@@ -1257,5 +1328,55 @@ mod tests {
         let new_cid = new_cell.cluster_id().unwrap();
         assert_eq!(new_cid, 0);
         assert_eq!(page.clusters.get(new_cid), Some("👨\u{200d}👩"));
+    }
+
+    /// Unit contract (`D3`): geometric hysteresis on style and cluster compaction prevents an
+    /// O(N^2) rescan cliff when live entries on a single page exceed the initial thresholds.
+    #[test]
+    fn compaction_hysteresis_bounds_rescans_logarithmically_above_threshold() {
+        // 10,000 live unique styles on one page (100x100): geometric threshold 4096 -> 8192 -> 16384
+        // triggers at most 2 compactions (instead of 5,904!).
+        let mut page = Page::new(100, 100);
+        for r in 0..100usize {
+            let phys = page.push_blank_row((r + 1) as u64, &Style::default());
+            page.meta_mut(phys).flags.set(RowFlags::HAS_STYLES | RowFlags::BLANK, true);
+            page.meta_mut(phys).flags.set(RowFlags::BLANK, false);
+            for c in 0..100usize {
+                let idx = (r * 100 + c + 1) as u32;
+                let st = Style {
+                    fg_color: StyleColor::Rgb(crate::term::color::Rgb::new(
+                        ((idx >> 16) & 0xff) as u8,
+                        ((idx >> 8) & 0xff) as u8,
+                        (idx & 0xff) as u8,
+                    )),
+                    ..Default::default()
+                };
+                let sid = page.intern_style(st);
+                page.row_cells_mut(phys)[c] = Cell::ascii(b'a', sid, false);
+            }
+        }
+        assert!(
+            page.styles.epoch <= 2,
+            "expected <= 2 style compactions for 10k live styles, got {}",
+            page.styles.epoch
+        );
+
+        // 5,000 live clusters on one page (100x50): geometric threshold 2048 -> 4096 -> 8192
+        // triggers at most 2 compactions (instead of 2,952!).
+        let mut cpage = Page::new(100, 50);
+        for r in 0..50usize {
+            let phys = cpage.push_blank_row((r + 1) as u64, &Style::default());
+            cpage.meta_mut(phys).flags.set(RowFlags::HAS_CLUSTERS, true);
+            cpage.meta_mut(phys).flags.set(RowFlags::BLANK, false);
+            for c in 0..100usize {
+                let cid = cpage.insert_cluster_pair('e', '\u{0301}').unwrap();
+                cpage.row_cells_mut(phys)[c] = Cell::from_cluster(cid, 0, WideTag::Narrow, false);
+            }
+        }
+        assert!(
+            cpage.clusters.epoch <= 2,
+            "expected <= 2 cluster compactions for 5k live clusters, got {}",
+            cpage.clusters.epoch
+        );
     }
 }

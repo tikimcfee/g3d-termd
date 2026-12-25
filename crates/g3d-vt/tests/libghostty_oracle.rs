@@ -1094,6 +1094,99 @@ fn random_resize_and_reflow_sequences_match_libghostty() {
     }
 }
 
+/// Differential oracle (`D1`): scrollback-enabled streams mixing `DL`, `IL`, `SU`, `SD`,
+/// `DECSTBM`, `CUP`, `EL`, `ED`, and wide chars match `libghostty-vt` across BOTH the
+/// active viewport AND every scrollback history row's text (and keep all `row_id`s unique).
+#[test]
+fn scrollback_streams_with_dl_il_su_sd_and_decstbm_match_libghostty() {
+    let mut rng = Rng(0xD1D1_5C01_1BAC_0001);
+    let mut failures = Vec::new();
+    for case in 0..1_000usize {
+        let mut s = String::new();
+        for _ in 0..35 {
+            match rng.next_u32(14) {
+                0..=3 => {
+                    for _ in 0..(4 + rng.next_u32(36)) {
+                        s.push((b'a' + rng.next_u32(26) as u8) as char);
+                    }
+                    s.push_str("\r\n");
+                }
+                4 => {
+                    let _ = write!(s, "\x1b[{};{}H", 1 + rng.next_u32(12), 1 + rng.next_u32(40));
+                }
+                5 => {
+                    let _ = write!(s, "\x1b[{}M", 1 + rng.next_u32(4));
+                }
+                6 => {
+                    let _ = write!(s, "\x1b[{}L", 1 + rng.next_u32(4));
+                }
+                7 => {
+                    let _ = write!(s, "\x1b[{}S", 1 + rng.next_u32(3));
+                }
+                8 => {
+                    let _ = write!(s, "\x1b[{}T", 1 + rng.next_u32(3));
+                }
+                9 => {
+                    let t = 1 + rng.next_u32(5);
+                    let b = 6 + rng.next_u32(7);
+                    let _ = write!(s, "\x1b[{t};{b}r");
+                }
+                10 => {
+                    let _ = write!(s, "\x1b[{}K", rng.next_u32(3));
+                }
+                11 => {
+                    let _ = write!(s, "\x1b[{}J", rng.next_u32(3));
+                }
+                12 => {
+                    s.push_str(["日本", "👍", "한글"][rng.next_u32(3) as usize]);
+                }
+                _ => {
+                    let _ = write!(s, "\x1b[{}m", [0, 1, 31, 42][rng.next_u32(4) as usize]);
+                }
+            }
+        }
+
+        let mut g3d = G3dHarness::new(40, 12, 10_000);
+        let mut gh = GhosttyHarness::new(40, 12, 10_000_000);
+        g3d.feed(s.as_bytes());
+        gh.feed(s.as_bytes());
+
+        if let Some(d) = diff_snapshots(&g3d.snapshot(40, 12), &gh.snapshot(40, 12)) {
+            failures.push(format!("case #{case} viewport: {d}\n  stream: {s:?}"));
+            if failures.len() >= 8 {
+                break;
+            }
+            continue;
+        }
+        let sb_g3d = g3d.scrollback_rows();
+        let sb_gh = gh.scrollback_rows();
+        if sb_g3d != sb_gh {
+            failures.push(format!("case #{case} scrollback count g3d={sb_g3d} ghostty={sb_gh}\n  stream: {s:?}"));
+            if failures.len() >= 8 {
+                break;
+            }
+            continue;
+        }
+        for y in 0..sb_g3d {
+            let a = g3d.scrollback_row_text(y, 40);
+            let b = gh.scrollback_row_text(y, 40);
+            if a != b {
+                failures.push(format!("case #{case} scrollback row {y}: g3d={a:?} ghostty={b:?}\n  stream: {s:?}"));
+                break;
+            }
+        }
+        let mut ids = std::collections::HashSet::with_capacity(g3d.term.primary.total_rows());
+        for y in 0..g3d.term.primary.total_rows() {
+            let rid = g3d.term.primary.screen_row(y).row_id();
+            assert!(ids.insert(rid), "case #{case}: duplicate row_id {rid} across scrollback + active");
+        }
+        if failures.len() >= 8 {
+            break;
+        }
+    }
+    assert!(failures.is_empty(), "scrollback DL/IL/SU/SD/DECSTBM mismatches:\n{}", failures.join("\n"));
+}
+
 /// Differential oracle: extended modes (`?45`/`?1045` reverse wrap, `?47`/`?1047`/`?1048`/`?1049`,
 /// `XTSAVE`/`XTRESTORE`, ANSI LNM `20`, `HTS`/`TBC`, `DECALN`, `CNL`/`CPL`, `SO`/`SI`, `RIS`)
 /// match `libghostty-vt`.

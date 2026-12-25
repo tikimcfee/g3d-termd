@@ -430,7 +430,11 @@ fn format_row_vt(
                 }
                 if ech_len > 0 {
                     push_ech(ech_len, out);
-                    if run_end < end || need_margin_space || dropped_spacer {
+                    if run_end < end
+                        || need_margin_space
+                        || dropped_spacer
+                        || (row_has_scrolled_bce_bg && !opts.will_soft_wrap && end < cells.len())
+                    {
                         push_cuf(ech_len, out);
                     }
                 }

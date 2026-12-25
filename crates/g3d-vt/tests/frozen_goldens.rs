@@ -1030,6 +1030,26 @@ fn format_rows_history_repaint_clears_scrolled_bce_bg_before_dropped_spacer() {
     );
     assert_eq!(drow3.style(c3_2.style_id), Style::default(), "row 3 col 2 must clear scrolled-in BCE bg");
     assert_eq!(drow3.cells()[3].wide_tag(), WideTag::WideSpacerHead, "row 3 col 3 must recreate WideSpacerHead");
+
+    // Regression pin (`C1`): trailing `SGR 0 + EL 0` on a row that entered under colored autowrap
+    // must not clobber a final BCE bg-only `ECH` run at `run_end == end`; `ECH` must advance past
+    // it via `CUF` before `EL 0` clears `end..cols`.
+    let mut src2 = Terminal::new(4, 3);
+    Stream::new().process("abc\x1b[44m漢\x1b[X".as_bytes(), &mut src2);
+    let vt2 = format_rows(&src2, 0, 2, FormatOptions::vt(false, true, FormatExtras::ALL));
+    let mut dst2 = Terminal::new(4, 3);
+    Stream::new().process(&vt2, &mut dst2);
+    dst2.primary.assert_invariants();
+    let s1 = src2.screen().viewport_row(1);
+    let d1 = dst2.screen().viewport_row(1);
+    assert_eq!(
+        d1.style(d1.cells()[2].style_id),
+        s1.style(s1.cells()[2].style_id),
+        "row 1 col 2 must keep BCE bg=44 (not clobbered by trailing EL); vt={:?}",
+        String::from_utf8_lossy(&vt2)
+    );
+    assert_eq!(d1.cells()[2].content, 0);
+    assert_eq!(d1.style(d1.cells()[3].style_id), Style::default(), "row 1 col 3 must stay default bg");
 }
 
 /// Seeded `format_rows` VT repaint roundtrip fuzz (default 120 seeds; scaled by `G3D_VT_FUZZ_SEEDS`

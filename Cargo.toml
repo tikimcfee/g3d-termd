@@ -16,6 +16,8 @@ publish = false
 g3d-wire = { path = "crates/g3d-wire" }
 g3d = { path = "crates/g3d", default-features = false }
 g3d-hold = { path = "crates/g3d-hold" }
+glyph-unicode = { path = "crates/glyph-unicode" }
+g3d-vt = { path = "crates/g3d-vt" }
 
 # Pinned to the libghostty-rs commit that tracks libghostty-vt 1.0.1 (Ghostty tag
 # vt-1.0.1). The Ghostty source itself comes from the verified release tarballs via

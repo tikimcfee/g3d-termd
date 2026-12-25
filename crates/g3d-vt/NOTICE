@@ -1,0 +1,219 @@
+g3d-vt third-party notices
+==========================
+
+`crates/g3d-vt` (homed from `glyph3d-rs/crates/glyph-vt`) vendors Makepad's
+pure-Rust port of Ghostty's terminal emulator core and codepoint width /
+UAX #29 grapheme-break library:
+
+- `src/term/` — copied from `makepad/apps/terminal/src/term/` at makepad
+  commit `7a258a35221e084fd21803a08ba4c57ab5c0b230` (omitting `key_encode.rs`
+  and `mouse_encode.rs`, as `g3d-termd` encodes input on the daemon side).
+- `src/cell_width/` — copied from `makepad/libs/cell_width/src/` at makepad
+  commit `7a258a35221e084fd21803a08ba4c57ab5c0b230`.
+
+Local changes to the vendored core (`src/term/`)
+------------------------------------------------
+
+1. Passive-viewer operation & bounded side buffers (`terminal.rs`):
+   - Added `Terminal::with_scrollback` (used with `max_scrollback = 0` in `Vt`)
+     and fixed `full_reset` (`RIS`) to preserve `max_scrollback` rather than
+     reverting to `DEFAULT_SCROLLBACK` (10,000), and to clear `title` and `pwd`.
+   - Added `Terminal::passive` so query replies (`outbound`) and `DCS` query
+     accumulation are discarded as produced instead of growing unboundedly.
+   - Converted `events` into a bounded `VecDeque<TermEvent>` (`MAX_PENDING_EVENTS = 256`)
+     and added `TermEvent::ClipboardRead` (`OSC 52 ; selection ; ?`).
+   - Deduplicated `OSC 8` hyperlinks via `hyperlink_ids` and added mark-and-remap
+     garbage collection (`gc_hyperlinks`) plus a hard cap (`4,096` live URIs)
+     and `Terminal::cell_hyperlink`.
+2. `DECSTR` (`CSI ! p`, `soft_reset`) & mode parity with Ghostty (`terminal.rs`):
+   - Added missing `DECSTR` resets required by `g3d-termd` repaints:
+     `Wraparound`, `ReverseWrap`, `ReverseWrapExtended`, `DisableKeyboard`,
+     `EnableLeftAndRightMargin` (`?69`), `CursorBlinking`, `modify_other_keys`,
+     and resetting the 256-colour `palette` to `base_palette` (while preserving
+     dynamic `OSC 10/11/12` overrides and any active `OSC 8` hyperlink).
+   - Cleared `current_hyperlink` on alternate-screen switches (`?47`/`?1047`/`?1049`)
+     and cleared `SynchronizedOutput` (`?2026`) on `Terminal::resize`.
+   - Tracked `mouse_tracking` (`9/1000/1002/1003`) and `mouse_format`
+     (`1005/1006/1015/1016`) with xterm/Ghostty last-DECSET-wins semantics, and
+     synced `Mode::CursorBlinking` on `DECSCUSR` (`CSI Ps SP q`).
+3. Fuzz / edge-case hardening (`terminal.rs`, `screen.rs`, `page.rs`):
+   - Fixed `Screen::resize_reflow` emitting a 3rd column (and orphan `WideTail`s)
+     for every wide character by skipping old `WideTail` cells during reflow and
+     regenerating tails directly beside wide heads, and degraded width-2 cells
+     cleanly when reflowing onto a 1-column (`cols == 1`) grid.
+   - Fixed margin-limited `Screen::scroll_up`, `Screen::scroll_down`,
+     `Terminal::insert_blanks` (`ICH`), `Terminal::delete_chars` (`DCH`), and
+     mode-2027 `try_grapheme_attach` (`1 <-> 2` width transitions and `cols == 1`)
+     to split straddling wide characters at both boundaries and copy head style
+     and hyperlink onto `WideTail`.
+   - Capped per-cell grapheme cluster length (`MAX_CLUSTER_CPS = 32`) in both
+     `attach_zero_width` and `try_grapheme_attach` to prevent unbounded memory
+     growth and O(N^2) UAX #29 break replay on combining-mark floods; capped
+     `CHT` (`CSI Ps I`) iterations to grid width.
+   - Replaced potentially underflowing unsigned subtractions in `CPR` (`CSI 6 n`
+     under `DECOM` when `cursor.y < scroll_top`), `CHA`/`VPA`/`CUP`,
+     `cursor_left`, `erase_chars`, and `scroll_up`/`scroll_down` with saturating
+     arithmetic, and removed the non-test `.unwrap()` in `Screen::resize_clamped`.
+   - Added missing `dirty = true` marks on `cursor_up`, `cursor_down`,
+     `cursor_right`, `cursor_left`, `carriage_return`, `horizontal_tab`,
+     `horizontal_tab_back`, `restore_cursor` (default branch), `OscCommand::ChangeWindowTitle`,
+     Kitty keyboard `CSI > / < / = u`, `XTMODKEYS`, and `DECKPAM`/`DECKPNM`.
+   - Matched Ghostty / `libghostty-vt` in `Terminal::attach_zero_width` when
+     mode `2027` (`GraphemeCluster`) is off: ignore `U+FE0E`/`U+FE0F` variation
+     selectors on ASCII base characters (`< 0x80`, e.g. `'1'` in `1\u{FE0F}\u{20E3}`).
+4. Hot-path performance (`page.rs`, `screen.rs`, `stream.rs`, `parser.rs`, `terminal.rs`):
+   - Added per-row `Row::dirty` + `Terminal::all_rows_dirty` so incremental
+     `Vt::fill` skips clean rows instead of re-resolving the whole grid, plus
+     `Screen::pending_scroll`, `Terminal::resized_since_fill`, and
+     `Terminal::screen_switched_since_fill` so `Vt::fill` reports whole-screen
+     vs margin scroll counts and per-row in-place rewritten column spans for
+     terminal text-selection tracking.
+   - Recycled evicted `Row` buffers in full-width `scroll_up` / `scroll_down`
+     via in-place `Row::clear` + `slice::rotate_left` instead of dropping and
+     reallocating `Vec<Cell>` or re-marking all rows dirty on every linefeed.
+   - Added `Stream::process` + `Terminal::print_ascii_slice` batched ground-state
+     fast path for printable ASCII runs (`0x20..=0x7e`) plus direct `ESC`, `CR`,
+     and `LF` ground handling.
+   - Added `Parser::step` callback dispatch (avoiding 312-byte `[Option<Action>; 3]`
+     stack copies per non-ground byte) and eliminated per-SGR `Vec<Attribute>`
+     heap allocation in `Terminal::apply_sgr`.
+5. `libghostty-vt` 1.0.1 differential parity (`terminal.rs`, `screen.rs`, `tabstops.rs`):
+   - Preserved `pending_wrap` across `SU`/`SD`, `HT`/`CHT`/`CBT`, and `DECSTR` (`CSI ! p`),
+     and consumed `pending_wrap` on print when `DECAWM` (`?7`) is off.
+   - Aligned `DECSET`/`DECRST` `47`/`1047`/`1048`/`1049` mode-bit recording, unconditional
+     cursor save/restore, shared scrolling margins, and cursor copying with Ghostty
+     `Terminal.switchScreenMode`, plus `XTRESTORE` (`CSI ? Ps r`) side-effect dispatch.
+   - Aligned `BS`/`CUB` left-margin clamping, `HT`/`CBT` margin bounds, `CHA`/`VPA`/`HPR`/`VPR`
+     origin-mode clamping, `DECSLRM` parameter guard when `?69` is off, `IRM` last-column guard,
+     `DECSTR` hyperlink preservation, `DECALN` `DECOM` reset, `DECXCPR` page `;1`,
+     `ECH`/`DCH`/`EL` soft-wrap + trailing `WideSpacerHead` reset, margin-scroll wide-cell
+     style/hyperlink preservation, and `Screen::resize_reflow` (`PageList.resize` ordering,
+     cursor-pinned `preserved_cursor`, `hasTextAny` trailing-blank trim, and `pending_wrap`
+     advance on widen).
+
+------------------------------------------------------------------------------
+1. Makepad (`apps/terminal/src/term`, `libs/cell_width`) — MIT License
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2023 Makepad B.V.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+2. Ghostty (`src/terminal/`, `src/unicode/`) — MIT License
+------------------------------------------------------------------------------
+
+Ported from https://github.com/ghostty-org/ghostty
+
+MIT License
+
+Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+3. Bjoern Hoehrmann DFA UTF-8 Decoder (`src/term/utf8.rs`) — MIT License
+------------------------------------------------------------------------------
+
+Derived from https://bjoern.hoehrmann.de/utf-8/decoder/dfa/
+Verbatim notice file in this repository: `notices/uucode/LICENSE_Bjoern_Hoehrmann`
+
+Copyright (c) 2008-2009 Bjoern Hoehrmann
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+4. Unicode Character Database 15.1.0 (`crates/glyph-unicode/src/tables.rs`)
+   SPDX-License-Identifier: Unicode-3.0
+------------------------------------------------------------------------------
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either
+(a) this copyright and permission notice appear with all copies of the
+Data Files or Software, or
+(b) this copyright and permission notice appear in associated
+Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.

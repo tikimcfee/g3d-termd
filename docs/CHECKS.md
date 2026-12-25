@@ -22,7 +22,16 @@ temporary directory.
 
 - **`cargo test --workspace --features g3d-termd/test-hooks`** — the Rust side (the daemon's test
   hooks exist only in a `test-hooks` build, so a release binary has none; without the feature the
-  daemon's test binaries fail loud saying so): `g3d-wire` decodes and re-encodes
+  daemon's test binaries fail loud saying so): `glyph-unicode` checks UCD 15.1.0 table sorting,
+  Hangul syllable partitions, and UAX #29 grapheme break rules; `g3d-vt` runs pure-Rust VT core
+  unit tests (`parser`, `osc`, `sgr`, `modes`, `charsets`, `tabstops`, `cell_width`, `page`,
+  `screen`, `terminal`, including DECRQSS security/selectors, geometric hyperlink GC, and reflow),
+  an in-process `libghostty-vt` 1.0.1 differential oracle (`tests/libghostty_oracle.rs`, covering
+  39 curated fixtures, 20,000 mixed random streams, 15,000 per-family streams, 2,000 extended-mode
+  streams, 200 chunk-split streams, PTY query replies including DECRQSS, and 400 multi-step random
+  resize/reflow sequences with mid-screen cursors, erases, `DECSC`/`DECRC`, `?7l`, and `?1049h`),
+  and a thread-local `CountingAlloc` steady-state parse/alloc/reflow baseline
+  (`tests/baseline_bench.rs`); `g3d-wire` decodes and re-encodes
   PROTOCOL.md's hex examples byte for byte (read straight out of the spec), filters terminal
   queries split at every byte, measures a reply as the JSON it is sent as, and finds every error
   code it names in PROTOCOL.md's table for the way that code is sent; `g3d-hold`'s units (no fd of the holder's reaches a program, with

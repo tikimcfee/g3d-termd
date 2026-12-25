@@ -11,6 +11,11 @@ section each part is designed in.
 Cargo.toml            workspace (members crates/*): shared versions, the libghostty-rs pin
 .cargo/config.toml    points libghostty-vt-sys at vendor/ (relative paths), caps build jobs
 crates/
+  glyph-unicode/      zero-dependency Unicode 15.1.0 display-column width and UAX #29
+                      grapheme-break tables (Unicode-3.0 NOTICE)
+  g3d-vt/             pure-Rust, zero-I/O VT emulator core (Ghostty-lineage parser, screen,
+                      modes, SGR, OSC, reflow, UAX #29 clustering; MIT/Unicode-3.0 NOTICE).
+                      Dev-only in-process `libghostty-vt` differential oracle + baseline bench.
   g3d-wire/           the protocol: frame codec, op/event types, query filter. No I/O.
                       Its tests read PROTOCOL.md's hex examples and error table straight
                       out of the doc (include_str), so the doc and the codec can't drift.

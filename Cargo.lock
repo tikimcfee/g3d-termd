@@ -223,6 +223,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "g3d-vt"
+version = "0.1.0"
+dependencies = [
+ "glyph-unicode",
+ "libghostty-vt",
+]
+
+[[package]]
 name = "g3d-wire"
 version = "0.1.0"
 dependencies = [
@@ -239,6 +247,10 @@ dependencies = [
  "typenum",
  "version_check",
 ]
+
+[[package]]
+name = "glyph-unicode"
+version = "0.1.0"
 
 [[package]]
 name = "hashbrown"

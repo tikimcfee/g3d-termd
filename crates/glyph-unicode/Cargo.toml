@@ -1,0 +1,10 @@
+[package]
+name = "glyph-unicode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-dependency Unicode 15.1.0 display-column width and UAX #29 extended grapheme cluster tables shared by g3d-vt, glyph-vt, glyph-font, and glyph-ui."
+
+[dependencies]

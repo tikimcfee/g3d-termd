@@ -1,0 +1,3028 @@
+//! The terminal: control-function semantics over two screens.
+//!
+//! Port of ghostty `src/terminal/Terminal.zig` + the CSI/ESC dispatch from
+//! `stream_terminal.zig`, on the row-based Screen in this crate. Kitty
+//! graphics, sixel, tmux control mode and the status line are not ported.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::cell_width::{GraphemeState, char_width, grapheme_break};
+use crate::term::charsets::{Charset, Slot};
+use crate::term::color::{Palette, Rgb, default_palette, encode_color_reply};
+use crate::term::modes::{Mode, ModeState, mode_from_int};
+use crate::term::osc::{ColorKind, ColorOp, OscCommand, OscTerminator};
+use crate::term::page::{Cell, CellContent, Cluster, SemanticPrompt};
+use crate::term::parser::{Action, Csi, Dcs, Esc};
+use crate::term::screen::{CursorStyle, SavedCursor, Screen};
+use crate::term::sgr::{Attribute, attributes};
+use crate::term::style::{StyleColor, StyleFlags};
+/// Which mouse events the terminal program has asked for (DECSET 9 / 1000 / 1002 / 1003,
+/// the last set winning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MouseTracking {
+    #[default]
+    Off,
+    /// DECSET 9: presses only.
+    X10,
+    /// DECSET 1000: presses and releases.
+    Normal,
+    /// DECSET 1002: and moves with a button held.
+    Button,
+    /// DECSET 1003: and every move.
+    Any,
+}
+
+/// How pointer coordinates and buttons are encoded when [`MouseTracking`] is active
+/// (DECSET 1005 / 1006 / 1015 / 1016, the last set winning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MouseFormat {
+    /// Classic X10/X11 byte encoding (default when 1005/1006/1015/1016 are off).
+    #[default]
+    X10,
+    /// DECSET 1005: UTF-8 multibyte cell coordinates.
+    Utf8,
+    /// DECSET 1006: SGR `CSI < Pb ; Px ; Py M/m` cell coordinates.
+    Sgr,
+    /// DECSET 1015: urxvt `CSI Pb ; Px ; Py M` decimal cell coordinates.
+    Urxvt,
+    /// DECSET 1016: SGR `CSI < Pb ; Px ; Py M/m` pixel coordinates.
+    SgrPixels,
+}
+
+pub const DEFAULT_SCROLLBACK: usize = 10_000;
+
+/// Maximum codepoints accumulated into a single cell's grapheme cluster.
+/// Prevents both unbounded per-cell allocation and O(N^2) UAX #29 break replay
+/// under combining-mark floods.
+const MAX_CLUSTER_CPS: usize = 32;
+
+/// Maximum unread host events buffered per [`Terminal`]. Oldest entries are
+/// evicted if the host never drains events, keeping memory strictly bounded.
+const MAX_PENDING_EVENTS: usize = 256;
+
+/// Soft threshold at which unreferenced `OSC 8` URIs are garbage-collected,
+/// and hard cap on simultaneously live distinct URIs across the screens.
+const HYPERLINK_GC_THRESHOLD: usize = 512;
+const HYPERLINK_HARD_LIMIT: usize = 4_096;
+
+/// Host-facing events that are not PTY reply bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermEvent {
+    TitleChanged(String),
+    Bell,
+    ClipboardSet { kind: u8, text: String },
+    ClipboardRead { kind: u8 },
+    PwdChanged(String),
+    Notification { title: String, body: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveScreen {
+    Primary,
+    Alternate,
+}
+
+pub struct Terminal {
+    pub primary: Screen,
+    pub alternate: Screen,
+    pub active: ActiveScreen,
+
+    pub modes: ModeState,
+    pub tabstops: crate::term::tabstops::Tabstops,
+    pub palette: Palette,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor_color: Option<Rgb>,
+    pub cursor_style: CursorStyle,
+    pub title: String,
+    pub pwd: String,
+
+    /// Theme baseline restored on RIS / OSC 104/110/111/112.
+    pub base_palette: Palette,
+    pub base_fg: Rgb,
+    pub base_bg: Rgb,
+    pub base_cursor: Option<Rgb>,
+
+    /// Explicit OSC overrides, independent of their RGB value. A hosted
+    /// display inherits its own theme unless the child changes a color.
+    pub palette_overrides: [bool; 256],
+    pub foreground_override: bool,
+    pub background_override: bool,
+
+    /// Whether the baseline colors describe the actual display. A detached
+    /// host inheriting an unknown client theme must not invent OSC replies.
+    pub known_theme_colors: [bool; 259],
+
+    /// Active pointer-tracking mode ("last DECSET wins" across 9/1000/1002/1003).
+    pub mouse_tracking: MouseTracking,
+    /// Active pointer-encoding format ("last DECSET wins" across 1005/1006/1015/1016).
+    pub mouse_format: MouseFormat,
+
+    /// Kitty keyboard flag stacks, one per screen (the spec keeps them
+    /// separate so alt-screen apps can't corrupt the shell's state).
+    pub kitty_flags_primary: Vec<u8>,
+    pub kitty_flags_alternate: Vec<u8>,
+    /// xterm modifyOtherKeys state (CSI > 4 ; m), 0/1/2.
+    pub modify_other_keys: u8,
+
+    /// Hyperlink table; cells store 1-based ids into this.
+    pub hyperlinks: Vec<String>,
+    hyperlink_ids: HashMap<String, u32>,
+    hyperlink_gc_threshold: usize,
+    hyperlink_gc_cooldown: usize,
+    current_hyperlink: u32,
+
+    /// Last printed codepoint, for REP.
+    previous_printed: Option<u32>,
+
+    /// Passive viewer mode (when an upstream owner answers PTY queries):
+    /// discards query replies (`outbound`) as they arrive so `outbound` never
+    /// grows. Host side-channel events (`events`) and `OSC 8` hyperlinks remain
+    /// available in bounded structures.
+    pub passive: bool,
+
+    /// Reply bytes to write back to the PTY (DSR/DA/OSC queries...).
+    pub outbound: Vec<u8>,
+    /// Bounded ring of host-facing events since last drain.
+    pub events: VecDeque<TermEvent>,
+    /// Any visible state (cells, cursor, modes, title, colours) changed since last sync.
+    pub dirty: bool,
+    /// Screen-wide change (theme, palette, dynamic fg/bg, DECSCNM, screen switch,
+    /// resize, reset) requiring every row to be re-resolved regardless of `Row::dirty`.
+    pub all_rows_dirty: bool,
+    /// Grid dimensions changed via `Terminal::resize` since the last snapshot sync.
+    pub resized_since_fill: bool,
+    /// Active screen buffer switched (`?47`/`?1047`/`?1049`) or `RIS` (`ESC c`)
+    /// ran since the last snapshot sync.
+    pub screen_switched_since_fill: bool,
+
+    // DCS accumulation (DECRQSS / XTGETTCAP replies only).
+    dcs_kind: DcsKind,
+    dcs_buf: Vec<u8>,
+}
+
+impl Terminal {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_scrollback(cols, rows, DEFAULT_SCROLLBACK)
+    }
+
+    pub fn with_scrollback(cols: usize, rows: usize, max_scrollback: usize) -> Self {
+        let palette = default_palette();
+        let fg = Rgb::new(0xa9, 0xb1, 0xd6);
+        let bg = Rgb::new(0x1a, 0x1b, 0x26);
+        Self {
+            primary: Screen::new(cols, rows, max_scrollback),
+            alternate: Screen::new(cols, rows, 0),
+            active: ActiveScreen::Primary,
+            modes: ModeState::new(),
+            tabstops: crate::term::tabstops::Tabstops::new(cols),
+            palette,
+            default_fg: fg,
+            default_bg: bg,
+            cursor_color: None,
+            cursor_style: CursorStyle::Default,
+            title: String::new(),
+            pwd: String::new(),
+            base_palette: palette,
+            base_fg: fg,
+            base_bg: bg,
+            base_cursor: None,
+            palette_overrides: [false; 256],
+            foreground_override: false,
+            background_override: false,
+            known_theme_colors: [true; 259],
+            mouse_tracking: MouseTracking::Off,
+            mouse_format: MouseFormat::X10,
+            kitty_flags_primary: Vec::new(),
+            kitty_flags_alternate: Vec::new(),
+            modify_other_keys: 0,
+            hyperlinks: Vec::new(),
+            hyperlink_ids: HashMap::new(),
+            hyperlink_gc_threshold: HYPERLINK_GC_THRESHOLD,
+            hyperlink_gc_cooldown: 0,
+            current_hyperlink: 0,
+            previous_printed: None,
+            passive: false,
+            outbound: Vec::new(),
+            events: VecDeque::new(),
+            dirty: true,
+            all_rows_dirty: true,
+            resized_since_fill: false,
+            screen_switched_since_fill: false,
+            dcs_kind: DcsKind::Ignore,
+            dcs_buf: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_outbound(&mut self, bytes: &[u8]) {
+        if !self.passive {
+            self.outbound.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn push_event(&mut self, event: TermEvent) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    pub fn screen(&self) -> &Screen {
+        match self.active {
+            ActiveScreen::Primary => &self.primary,
+            ActiveScreen::Alternate => &self.alternate,
+        }
+    }
+
+    pub fn screen_mut(&mut self) -> &mut Screen {
+        match self.active {
+            ActiveScreen::Primary => &mut self.primary,
+            ActiveScreen::Alternate => &mut self.alternate,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.screen().cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.screen().rows
+    }
+
+    pub fn take_outbound(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.outbound)
+    }
+
+    pub fn take_events(&mut self) -> Vec<TermEvent> {
+        self.events.drain(..).collect()
+    }
+
+    pub fn cell_hyperlink(&self, col: usize, row: usize) -> Option<&str> {
+        let s = self.screen();
+        if row >= s.rows || col >= s.cols {
+            return None;
+        }
+        let r = s.row(row);
+        let head_col = r.head_of(col);
+        let id = r.cell(head_col)?.hyperlink;
+        if id == 0 {
+            return None;
+        }
+        self.hyperlinks.get((id - 1) as usize).map(String::as_str)
+    }
+
+    pub fn kitty_flags(&self) -> u8 {
+        let stack = match self.active {
+            ActiveScreen::Primary => &self.kitty_flags_primary,
+            ActiveScreen::Alternate => &self.kitty_flags_alternate,
+        };
+        stack.last().copied().unwrap_or(0)
+    }
+
+    fn kitty_stack_mut(&mut self) -> &mut Vec<u8> {
+        match self.active {
+            ActiveScreen::Primary => &mut self.kitty_flags_primary,
+            ActiveScreen::Alternate => &mut self.kitty_flags_alternate,
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        // Ghostty `stream_terminal.zig`: resize ends any open synchronized-output hold.
+        if self.modes.get(Mode::SynchronizedOutput) {
+            self.modes.set(Mode::SynchronizedOutput, false);
+            self.dirty = true;
+        }
+        if cols == self.cols() && rows == self.rows() {
+            return;
+        }
+        if self.modes.get(Mode::Wraparound) {
+            self.primary.resize_reflow(cols, rows);
+        } else {
+            self.primary.resize_clamped(cols, rows);
+        }
+        self.alternate.resize_clamped(cols, rows);
+        self.tabstops.resize(cols);
+        self.primary.pending_scroll.reset();
+        self.alternate.pending_scroll.reset();
+        self.resized_since_fill = true;
+        self.dirty = true;
+        self.all_rows_dirty = true;
+        if self.modes.get(Mode::InBandSizeReports) {
+            self.report_in_band_size();
+        }
+    }
+
+    fn report_in_band_size(&mut self) {
+        if self.passive {
+            return;
+        }
+        // Mode 2048 in-band size report: CSI 48 ; rows ; cols ; height ; width t
+        // (pixel sizes unknown here; 0 is allowed).
+        let s = format!("\x1b[48;{};{};0;0t", self.rows(), self.cols());
+        self.push_outbound(s.as_bytes());
+    }
+
+    // ==================================================================
+    // Dispatch
+    // ==================================================================
+
+    pub fn dispatch(&mut self, action: Action) {
+        match action {
+            Action::Print(c) => self.print(c as u32),
+            Action::Execute(b) => self.execute(b),
+            Action::CsiDispatch(csi) => self.csi_dispatch(&csi),
+            Action::EscDispatch(esc) => self.esc_dispatch(&esc),
+            Action::OscDispatch(cmd) => self.osc_dispatch(cmd),
+            Action::DcsHook(dcs) => self.dcs_hook(&dcs),
+            Action::DcsPut(b) => self.dcs_put(b),
+            Action::DcsUnhook => self.dcs_unhook(),
+            Action::ApcStart | Action::ApcEnd => {}
+            Action::ApcPut(b) => {
+                let _ = b;
+            }
+        }
+    }
+
+    // ==================================================================
+    // Printing
+    // ==================================================================
+
+    /// The exclusive right limit for printing at the current cursor
+    /// (ghostty: outside the right margin the full width applies).
+    fn right_limit(&self) -> usize {
+        let s = self.screen();
+        if s.cursor.x > s.right_margin { s.cols } else { s.right_margin + 1 }
+    }
+
+    /// Batched ground-state fast path for printable ASCII (`0x20..=0x7e`),
+    /// semantically identical to calling [`Self::print`] per byte (ported from
+    /// Ghostty's `Terminal.printSliceAscii`).
+    pub fn print_ascii_slice(&mut self, ascii: &[u8]) {
+        if ascii.is_empty() {
+            return;
+        }
+        let can_batch = !self.modes.get(Mode::Insert)
+            && self.modes.get(Mode::Wraparound)
+            && self.screen().charsets.single_shift.is_none()
+            && matches!(
+                self.screen().charsets.charsets[self.screen().charsets.gl as usize],
+                Charset::Utf8 | Charset::Ascii
+            );
+        if !can_batch {
+            for &b in ascii {
+                self.print(u32::from(b));
+            }
+            return;
+        }
+
+        self.dirty = true;
+        self.previous_printed = ascii.last().map(|&b| u32::from(b));
+        let link = self.current_hyperlink;
+
+        let mut rem = ascii;
+        while !rem.is_empty() {
+            if self.screen().cursor.pending_wrap {
+                self.print_wrap();
+            }
+            let right_limit = self.right_limit();
+            let pen = self.screen().cursor.style;
+            let sm = self.screen_mut();
+            let x = sm.cursor.x;
+            let y = sm.cursor.y;
+            let avail = right_limit.saturating_sub(x).max(1);
+            let take = rem.len().min(avail);
+
+            let row = sm.row_mut(y);
+            row.dirty = true;
+            if row.cells.len() < x {
+                row.cells.resize(x, Cell::default());
+            }
+            row.split_wide_at(x, &pen);
+            if take > 1 {
+                row.split_wide_at(x + take - 1, &pen);
+            }
+            let overwrite_end = row.cells.len().min(x + take);
+            let overwrite_len = overwrite_end - x;
+            for (dst, &byte) in row.cells[x..overwrite_end].iter_mut().zip(&rem[..overwrite_len]) {
+                *dst = Cell { content: CellContent::Char(byte as char), style: pen, hyperlink: link };
+            }
+            if overwrite_len < take {
+                row.cells.reserve(take - overwrite_len);
+                for &byte in &rem[overwrite_len..take] {
+                    row.cells.push(Cell { content: CellContent::Char(byte as char), style: pen, hyperlink: link });
+                }
+            }
+
+            if x + take >= right_limit {
+                sm.cursor.x = right_limit - 1;
+                sm.cursor.pending_wrap = true;
+            } else {
+                sm.cursor.x = x + take;
+            }
+            rem = &rem[take..];
+        }
+    }
+
+    pub fn print(&mut self, cp: u32) {
+        self.dirty = true;
+        let right_limit = self.right_limit();
+
+        // Grapheme clustering (mode 2027): join with the previous cell when
+        // UAX #29 says there is no boundary.
+        if cp > 255
+            && self.modes.get(Mode::GraphemeCluster)
+            && (self.screen().cursor.x > 0 || self.screen().cursor.pending_wrap)
+            && self.try_grapheme_attach(cp, right_limit)
+        {
+            return;
+        }
+
+        let width = if cp <= 0xff { 1 } else { char_width(cp) };
+
+        if width == 0 {
+            // Zero-width: attach to the previous cell as combining data
+            // (without 2027; with 2027 the cluster path above handles it).
+            if self.modes.get(Mode::GraphemeCluster) {
+                return;
+            }
+            self.attach_zero_width(cp);
+            return;
+        }
+
+        self.previous_printed = Some(cp);
+
+        if self.screen().cursor.pending_wrap {
+            if self.modes.get(Mode::Wraparound) {
+                self.print_wrap();
+            } else {
+                // Match xterm/Ghostty consumption of a pending wrap when wraparound is off.
+                self.screen_mut().cursor.pending_wrap = false;
+            }
+        }
+
+        // Insert mode shifts the line right first (only when not already at the last column).
+        if self.modes.get(Mode::Insert) && self.screen().cursor.x + (width as usize) < self.cols() {
+            self.insert_blanks(width as usize);
+        }
+
+        let right_limit = self.right_limit();
+        match width {
+            1 => self.print_cell(cp, false),
+            _ => {
+                let left = self.screen().left_margin;
+                if right_limit.saturating_sub(left) > 1 {
+                    if self.screen().cursor.x == right_limit - 1 {
+                        // Wide char at the margin: spacer head (only at the
+                        // true screen edge) then wrap.
+                        if !self.modes.get(Mode::Wraparound) {
+                            return;
+                        }
+                        if right_limit == self.cols() {
+                            let y = self.screen().cursor.y;
+                            let row = self.screen_mut().row_mut(y);
+                            row.wrapped = true;
+                            row.dirty = true;
+                            self.put_content(CellContent::WideSpacerHead);
+                        } else {
+                            self.put_content(CellContent::Empty);
+                        }
+                        self.print_wrap();
+                    }
+                    self.print_cell(cp, true);
+                    let s = self.screen_mut();
+                    s.cursor.x += 1;
+                    self.put_content(CellContent::WideTail);
+                } else {
+                    // A 1-wide region can't hold a wide char.
+                    self.put_content(CellContent::Empty);
+                }
+            }
+        }
+
+        let s = self.screen_mut();
+        let right_limit = if s.cursor.x > s.right_margin { s.cols } else { s.right_margin + 1 };
+        if s.cursor.x == right_limit - 1 {
+            s.cursor.pending_wrap = true;
+        } else {
+            s.cursor.x += 1;
+        }
+    }
+
+    /// Mode-2027 path: returns true when `cp` was absorbed into the
+    /// previous cell's cluster (possibly with width adjustments).
+    fn try_grapheme_attach(&mut self, cp: u32, right_limit: usize) -> bool {
+        let s = self.screen();
+        let wraparound = self.modes.get(Mode::Wraparound);
+        // Which cell is "previous": under the cursor while a wrap is
+        // pending, otherwise one to the left.
+        let left = if wraparound {
+            if s.cursor.pending_wrap { 0 } else { 1 }
+        } else if s.cursor.x != right_limit - 1 {
+            1
+        } else {
+            let cur_empty = s.row(s.cursor.y).cell(s.cursor.x).map(|c| c.content.primary().is_none()).unwrap_or(true);
+            if cur_empty { 1 } else { 0 }
+        };
+        if s.cursor.x < left {
+            return false;
+        }
+        let mut px = s.cursor.x - left;
+        let py = s.cursor.y;
+        // Step over a wide tail to its head.
+        px = s.row(py).head_of(px);
+
+        let prev_content = match s.row(py).cell(px) {
+            Some(c) => c.content.clone(),
+            None => return false,
+        };
+        let cps: Vec<char> = match &prev_content {
+            CellContent::Char(c) | CellContent::WideChar(c) => vec![*c],
+            CellContent::Cluster(cl) => {
+                if cl.cps.len() >= MAX_CLUSTER_CPS {
+                    return true;
+                }
+                cl.cps.clone()
+            }
+            _ => return false,
+        };
+
+        // Replay the cluster through the break state, then test cp.
+        let mut state = GraphemeState::default();
+        let mut prev_cp = cps[0] as u32;
+        for &c in &cps[1..] {
+            let _ = grapheme_break(prev_cp, c as u32, &mut state);
+            prev_cp = c as u32;
+        }
+        if grapheme_break(prev_cp, cp, &mut state) {
+            return false;
+        }
+
+        // No boundary: append. Emoji variation selectors can change width.
+        let old_width = prev_content.width();
+        let mut new_width = old_width;
+        if cp == 0xfe0f && old_width == 1 {
+            new_width = 2;
+        } else if cp == 0xfe0e && old_width == 2 {
+            new_width = 1;
+        }
+
+        let ch = match char::from_u32(cp) {
+            Some(ch) => ch,
+            None => return true,
+        };
+        let mut new_cps = cps;
+        new_cps.push(ch);
+        let cluster = CellContent::Cluster(Box::new(Cluster { cps: new_cps, width: new_width }));
+
+        if new_width == old_width {
+            let sm = self.screen_mut();
+            sm.row_mut(py).cell_mut(px).content = cluster;
+            return true;
+        }
+
+        // Width changed. Narrow->wide needs room for a tail; wide->narrow
+        // frees its tail.
+        if new_width == 2 {
+            let cols = self.cols();
+            let left = self.screen().left_margin;
+            if right_limit.min(cols).saturating_sub(left) < 2 {
+                // A 1-wide region or 1-column grid cannot hold a 2-column cluster.
+                let mut narrow_cluster = cluster;
+                if let CellContent::Cluster(ref mut cl) = narrow_cluster {
+                    cl.width = 1;
+                }
+                self.screen_mut().row_mut(py).cell_mut(px).content = narrow_cluster;
+                return true;
+            }
+            if px + 1 >= right_limit.min(cols) {
+                // No room: wrap the (now wide) cluster to the next line.
+                if !wraparound {
+                    return true;
+                }
+                let head_style = self.screen().row(py).cell(px).map(|c| c.style).unwrap_or_default();
+                let head_link = self.screen().row(py).cell(px).map(|c| c.hyperlink).unwrap_or(0);
+                let pen = self.screen().cursor.style;
+                {
+                    let sm = self.screen_mut();
+                    sm.cursor.x = px;
+                    sm.cursor.y = py;
+                    let row = sm.row_mut(py);
+                    row.split_wide_at(px, &pen);
+                    *row.cell_mut(px) = Cell {
+                        content: if right_limit == cols { CellContent::WideSpacerHead } else { CellContent::Empty },
+                        style: crate::term::style::Style { bg_color: pen.bg_color, ..Default::default() },
+                        hyperlink: 0,
+                    };
+                    if right_limit == cols {
+                        row.wrapped = true;
+                    }
+                    row.dirty = true;
+                }
+                self.print_wrap();
+                let sm = self.screen_mut();
+                let (x, y) = (sm.cursor.x, sm.cursor.y);
+                let row = sm.row_mut(y);
+                row.split_wide_at(x, &head_style);
+                row.split_wide_at(x + 1, &head_style);
+                *row.cell_mut(x) = Cell { content: cluster, style: head_style, hyperlink: head_link };
+                *row.cell_mut(x + 1) = Cell { content: CellContent::WideTail, style: head_style, hyperlink: head_link };
+                sm.cursor.x = x + 1;
+                let rl = if sm.cursor.x > sm.right_margin { sm.cols } else { sm.right_margin + 1 };
+                if sm.cursor.x == rl - 1 {
+                    sm.cursor.pending_wrap = true;
+                } else {
+                    sm.cursor.x += 1;
+                }
+            } else {
+                let sm = self.screen_mut();
+                let row = sm.row_mut(py);
+                let head_cell = row.cell_mut(px);
+                head_cell.content = cluster;
+                let head_style = head_cell.style;
+                let head_link = head_cell.hyperlink;
+                row.split_wide_at(px + 1, &head_style);
+                let tail = row.cell_mut(px + 1);
+                tail.content = CellContent::WideTail;
+                tail.style = head_style;
+                tail.hyperlink = head_link;
+                // The cursor sits after the tail now.
+                sm.cursor.x = (px + 2).min(sm.cols - 1);
+                sm.cursor.pending_wrap = px + 2 >= right_limit;
+            }
+        } else {
+            // Wide -> narrow: drop the tail.
+            let sm = self.screen_mut();
+            let head_style = sm.row(py).cell(px).map(|c| c.style).unwrap_or_default();
+            sm.row_mut(py).cell_mut(px).content = cluster;
+            if px + 1 < sm.cols {
+                let tail = sm.row_mut(py).cell_mut(px + 1);
+                if tail.content == CellContent::WideTail {
+                    *tail = Cell::blank_with_bg(&head_style);
+                }
+            }
+            sm.cursor.pending_wrap = false;
+            sm.cursor.x = (px + 1).min(right_limit - 1);
+        }
+        true
+    }
+
+    /// Attach a zero-width codepoint to the previous cell (non-2027 path).
+    fn attach_zero_width(&mut self, cp: u32) {
+        let s = self.screen();
+        let left = if self.modes.get(Mode::Wraparound) && s.cursor.pending_wrap { 0 } else { 1 };
+        if s.cursor.x == 0 && left == 1 {
+            return;
+        }
+        let mut px = s.cursor.x - left;
+        let py = s.cursor.y;
+        px = s.row(py).head_of(px);
+        let ch = match char::from_u32(cp) {
+            Some(ch) => ch,
+            None => return,
+        };
+        let sm = self.screen_mut();
+        let cell = sm.row_mut(py).cell_mut(px);
+        // Ghostty (`Terminal.zig` `print` zero-width path when mode 2027 is off):
+        // variation selectors (`U+FE0E` / `U+FE0F`) are ignored on ASCII bases
+        // (`< 0x80`, e.g. `'1'`), since in non-2027 mode the cell stays width 1.
+        if matches!(cp, 0xfe0e | 0xfe0f) {
+            let ascii_base = match &cell.content {
+                CellContent::Char(c) | CellContent::WideChar(c) => (*c as u32) < 0x80,
+                CellContent::Cluster(cl) => cl.cps.first().is_some_and(|&c| (c as u32) < 0x80),
+                _ => false,
+            };
+            if ascii_base {
+                return;
+            }
+        }
+        match &mut cell.content {
+            CellContent::Char(c) => {
+                cell.content = CellContent::Cluster(Box::new(Cluster { cps: vec![*c, ch], width: 1 }));
+            }
+            CellContent::WideChar(c) => {
+                cell.content = CellContent::Cluster(Box::new(Cluster { cps: vec![*c, ch], width: 2 }));
+            }
+            CellContent::Cluster(cl) if cl.cps.len() < MAX_CLUSTER_CPS => {
+                cl.cps.push(ch);
+            }
+            _ => {}
+        }
+    }
+
+    /// Soft wrap: mark the row wrapped (at the true edge), index, return to
+    /// the left margin, extend prompt semantics.
+    fn print_wrap(&mut self) {
+        let at_edge = self.screen().cursor.x == self.cols() - 1;
+        let y = self.screen().cursor.y;
+        if at_edge {
+            let row = self.screen_mut().row_mut(y);
+            row.wrapped = true;
+            row.dirty = true;
+        }
+        let old_semantic = self.screen().row(y).semantic;
+        self.index();
+        let s = self.screen_mut();
+        s.cursor.x = s.left_margin;
+        s.cursor.pending_wrap = false;
+        let ny = s.cursor.y;
+        if at_edge {
+            s.row_mut(ny).wrap_continuation = true;
+        }
+        if old_semantic == SemanticPrompt::Prompt || old_semantic == SemanticPrompt::PromptContinuation {
+            s.row_mut(ny).semantic = SemanticPrompt::PromptContinuation;
+        }
+    }
+
+    /// Write content at the cursor without moving it, splitting any wide
+    /// neighbors and applying pen style + hyperlink.
+    fn put_content(&mut self, content: CellContent) {
+        let pen = self.screen().cursor.style;
+        let link = self.current_hyperlink;
+        let sm = self.screen_mut();
+        let (x, y) = (sm.cursor.x, sm.cursor.y);
+        let row = sm.row_mut(y);
+        row.split_wide_at(x, &pen);
+        let cell = row.cell_mut(x);
+        cell.content = content;
+        cell.style = pen;
+        cell.hyperlink = link;
+    }
+
+    fn print_cell(&mut self, cp: u32, wide: bool) {
+        // Charset mapping applies to GL range.
+        let cp = if cp <= 0x7f {
+            self.screen_mut().charsets.map_gl(cp)
+        } else {
+            // A pending single shift is consumed even by non-GL input.
+            self.screen_mut().charsets.single_shift = None;
+            cp
+        };
+        let Some(ch) = char::from_u32(cp) else { return };
+        let content = if wide { CellContent::WideChar(ch) } else { CellContent::Char(ch) };
+        self.put_content(content);
+    }
+
+    // ==================================================================
+    // C0 controls
+    // ==================================================================
+
+    #[inline]
+    pub fn execute(&mut self, byte: u8) {
+        match byte {
+            0x05 => {} // ENQ: no answerback
+            0x07 => self.push_event(TermEvent::Bell),
+            0x08 => self.cursor_left(1),
+            0x09 => self.horizontal_tab(),
+            0x0a..=0x0c => {
+                self.index();
+                if self.modes.get(Mode::Linefeed) {
+                    self.carriage_return();
+                }
+                self.dirty = true;
+            }
+            0x0d => {
+                self.carriage_return();
+                self.dirty = true;
+            }
+            0x0e => self.screen_mut().charsets.gl = Slot::G1, // SO
+            0x0f => self.screen_mut().charsets.gl = Slot::G0, // SI
+            _ => {}
+        }
+    }
+
+    fn carriage_return(&mut self) {
+        self.dirty = true;
+        let s = self.screen_mut();
+        s.cursor.x = if s.cursor.x >= s.left_margin { s.left_margin } else { 0 };
+        s.cursor.pending_wrap = false;
+    }
+
+    fn horizontal_tab(&mut self) {
+        self.dirty = true;
+        let (mut x, right_margin) = {
+            let s = self.screen();
+            (s.cursor.x, s.right_margin)
+        };
+        while x < right_margin {
+            x += 1;
+            if self.tabstops.get(x) {
+                break;
+            }
+        }
+        self.screen_mut().cursor.x = x;
+    }
+
+    fn horizontal_tab_back(&mut self, count: usize) {
+        self.dirty = true;
+        let (mut x, left_limit) = {
+            let s = self.screen();
+            let left = if self.modes.get(Mode::Origin) { s.left_margin } else { 0 };
+            (s.cursor.x, left)
+        };
+        for _ in 0..count.max(1) {
+            loop {
+                if x <= left_limit {
+                    self.screen_mut().cursor.x = x;
+                    return;
+                }
+                x -= 1;
+                if self.tabstops.get(x) {
+                    break;
+                }
+            }
+        }
+        self.screen_mut().cursor.x = x;
+    }
+
+    /// IND: move down, scrolling at the bottom of the scroll region (with
+    /// scrollback when the region is the whole screen).
+    pub fn index(&mut self) {
+        self.dirty = true;
+        let s = self.screen();
+        let (top, bottom) = (s.scroll_top, s.scroll_bottom);
+        let (left, right) = (s.left_margin, s.right_margin);
+        let (x, y) = (s.cursor.x, s.cursor.y);
+        let rows = s.rows;
+        self.screen_mut().cursor.pending_wrap = false;
+
+        if y < top || y > bottom {
+            if y < rows - 1 {
+                self.screen_mut().cursor.y += 1;
+            }
+            return;
+        }
+
+        if y == bottom && x >= left && x <= right {
+            let pen = self.screen().cursor.style;
+            self.screen_mut().scroll_up_index(1, &pen);
+            return;
+        }
+
+        if y < bottom {
+            self.screen_mut().cursor.y += 1;
+        }
+    }
+
+    /// RI: move up, scrolling down at the top of the scroll region.
+    fn reverse_index(&mut self) {
+        self.dirty = true;
+        let s = self.screen();
+        if s.cursor.y != s.scroll_top || s.cursor.x < s.left_margin || s.cursor.x > s.right_margin {
+            self.cursor_up(1);
+        } else {
+            let pen = self.screen().cursor.style;
+            self.screen_mut().scroll_down(1, &pen);
+        }
+    }
+
+    // ==================================================================
+    // Cursor movement
+    // ==================================================================
+
+    fn cursor_up(&mut self, count: usize) {
+        self.dirty = true;
+        let count = count.max(1);
+        let s = self.screen_mut();
+        // Clamp to the scroll region top only if we start below it.
+        let min_y = if s.cursor.y >= s.scroll_top { s.scroll_top } else { 0 };
+        s.cursor.y = s.cursor.y.saturating_sub(count).max(min_y);
+        s.cursor.pending_wrap = false;
+    }
+
+    fn cursor_down(&mut self, count: usize) {
+        self.dirty = true;
+        let count = count.max(1);
+        let s = self.screen_mut();
+        let max_y = if s.cursor.y <= s.scroll_bottom { s.scroll_bottom } else { s.rows - 1 };
+        s.cursor.y = s.cursor.y.saturating_add(count).min(max_y);
+        s.cursor.pending_wrap = false;
+    }
+
+    fn cursor_right(&mut self, count: usize) {
+        self.dirty = true;
+        let count = count.max(1);
+        let s = self.screen_mut();
+        let max_x = if s.cursor.x <= s.right_margin { s.right_margin } else { s.cols - 1 };
+        s.cursor.x = s.cursor.x.saturating_add(count).min(max_x);
+        s.cursor.pending_wrap = false;
+    }
+
+    /// CUB with reverse-wrap modes (ghostty cursorLeft).
+    fn cursor_left(&mut self, count: usize) {
+        self.dirty = true;
+        #[derive(PartialEq)]
+        enum WrapMode {
+            None,
+            Reverse,
+            ReverseExtended,
+        }
+        let wrap_mode = if !self.modes.get(Mode::Wraparound) {
+            WrapMode::None
+        } else if self.modes.get(Mode::ReverseWrapExtended) {
+            WrapMode::ReverseExtended
+        } else if self.modes.get(Mode::ReverseWrap) {
+            WrapMode::Reverse
+        } else {
+            WrapMode::None
+        };
+
+        let mut count = count.max(1);
+
+        if wrap_mode == WrapMode::None {
+            let s = self.screen_mut();
+            let left_margin = if s.cursor.x < s.left_margin { 0 } else { s.left_margin };
+            let delta = count.min(s.cursor.x - left_margin);
+            s.cursor.x -= delta;
+            s.cursor.pending_wrap = false;
+            return;
+        }
+
+        if self.screen().cursor.pending_wrap {
+            count -= 1;
+            self.screen_mut().cursor.pending_wrap = false;
+        }
+
+        let (top, bottom, right_margin) = {
+            let s = self.screen();
+            (s.scroll_top, s.scroll_bottom, s.right_margin)
+        };
+        let left_margin = {
+            let s = self.screen();
+            if s.cursor.x < s.left_margin { 0 } else { s.left_margin }
+        };
+
+        if self.screen().cursor.x == left_margin && wrap_mode == WrapMode::Reverse && self.screen().cursor.y <= top {
+            let s = self.screen_mut();
+            s.cursor.x = left_margin;
+            s.cursor.y = top;
+            return;
+        }
+
+        loop {
+            let s = self.screen_mut();
+            let max = s.cursor.x.saturating_sub(left_margin);
+            let amount = max.min(count);
+            count -= amount;
+            s.cursor.x = s.cursor.x.saturating_sub(amount);
+            if count == 0 {
+                break;
+            }
+            if s.cursor.y == top {
+                if wrap_mode != WrapMode::ReverseExtended {
+                    break;
+                }
+                s.cursor.x = right_margin;
+                s.cursor.y = bottom;
+                count -= 1;
+                continue;
+            }
+            if s.cursor.y == 0 {
+                break;
+            }
+            if wrap_mode != WrapMode::ReverseExtended {
+                let prev_wrapped = s.row(s.cursor.y - 1).wrapped;
+                if !prev_wrapped {
+                    break;
+                }
+            }
+            s.cursor.x = right_margin;
+            s.cursor.y -= 1;
+            count -= 1;
+        }
+    }
+
+    /// CUP/HVP, honoring origin mode.
+    fn set_cursor_pos(&mut self, row_req: usize, col_req: usize) {
+        let origin = self.modes.get(Mode::Origin);
+        let s = self.screen_mut();
+        let (x_off, y_off, x_max, y_max) = if origin {
+            (s.left_margin, s.scroll_top, s.right_margin + 1, s.scroll_bottom + 1)
+        } else {
+            (0, 0, s.cols, s.rows)
+        };
+        s.cursor.pending_wrap = false;
+        let row = row_req.max(1);
+        let col = col_req.max(1);
+        s.cursor.x = col.saturating_add(x_off).min(x_max).saturating_sub(1);
+        s.cursor.y = row.saturating_add(y_off).min(y_max).saturating_sub(1);
+    }
+
+    // ==================================================================
+    // Save/restore cursor
+    // ==================================================================
+
+    fn save_cursor(&mut self) {
+        let s = self.screen();
+        let saved = SavedCursor {
+            x: s.cursor.x,
+            y: s.cursor.y,
+            style: s.cursor.style,
+            pending_wrap: s.cursor.pending_wrap,
+            origin: self.modes.get(Mode::Origin),
+            charsets: s.charsets.clone(),
+        };
+        self.screen_mut().saved_cursor = Some(saved);
+    }
+
+    fn restore_cursor(&mut self) {
+        self.dirty = true;
+        let Some(saved) = self.screen().saved_cursor.clone() else {
+            // No save: restore to defaults (xterm behavior).
+            self.modes.set(Mode::Origin, false);
+            let s = self.screen_mut();
+            s.cursor.x = 0;
+            s.cursor.y = 0;
+            s.cursor.pending_wrap = false;
+            s.cursor.style = Default::default();
+            s.charsets = Default::default();
+            return;
+        };
+        self.modes.set(Mode::Origin, saved.origin);
+        let s = self.screen_mut();
+        s.cursor.x = saved.x.min(s.cols - 1);
+        s.cursor.y = saved.y.min(s.rows - 1);
+        s.cursor.style = saved.style;
+        s.cursor.pending_wrap = saved.pending_wrap;
+        s.charsets = saved.charsets;
+    }
+
+    // ==================================================================
+    // Editing
+    // ==================================================================
+
+    /// IL: insert blank lines at the cursor within the scroll region.
+    fn insert_lines(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let s = self.screen();
+        let (y, x) = (s.cursor.y, s.cursor.x);
+        if y < s.scroll_top || y > s.scroll_bottom || x < s.left_margin || x > s.right_margin {
+            return;
+        }
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let old_top = s.scroll_top;
+        s.scroll_top = y;
+        s.scroll_down(count, &pen);
+        s.scroll_top = old_top;
+        s.cursor.x = s.left_margin;
+        s.cursor.pending_wrap = false;
+    }
+
+    /// DL: delete lines at the cursor within the scroll region.
+    fn delete_lines(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let s = self.screen();
+        let (y, x) = (s.cursor.y, s.cursor.x);
+        if y < s.scroll_top || y > s.scroll_bottom || x < s.left_margin || x > s.right_margin {
+            return;
+        }
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let old_top = s.scroll_top;
+        let old_max = s.max_scrollback;
+        s.scroll_top = y;
+        s.max_scrollback = 0; // region delete never feeds history
+        let save_len = s.scrollback.len();
+        s.scroll_up_delete_lines(count, &pen);
+        debug_assert_eq!(save_len, s.scrollback.len());
+        s.max_scrollback = old_max;
+        s.scroll_top = old_top;
+        s.cursor.x = s.left_margin;
+        s.cursor.pending_wrap = false;
+    }
+
+    /// Cursor position in 1-indexed coordinates matching `set_cursor_pos` (relative to scroll
+    /// margins when DECOM is enabled).
+    fn cursor_pos_for_set(&self) -> (usize, usize) {
+        let origin = self.modes.get(Mode::Origin);
+        let s = self.screen();
+        let row = if origin { s.cursor.y.saturating_sub(s.scroll_top) } else { s.cursor.y } + 1;
+        let col = if origin { s.cursor.x.saturating_sub(s.left_margin) } else { s.cursor.x } + 1;
+        (row, col)
+    }
+
+    /// ICH: insert blanks at the cursor, shifting right within margins.
+    fn insert_blanks(&mut self, count: usize) {
+        self.screen_mut().cursor.pending_wrap = false;
+        let s = self.screen();
+        if s.cursor.x < s.left_margin || s.cursor.x > s.right_margin {
+            return;
+        }
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
+        let count = count.max(1).min(right + 1 - x);
+        let row = s.row_mut(y);
+        row.dirty = true;
+        // The cursor inside a wide character cuts it; on its first half the whole character
+        // shifts with the rest of the row.
+        if row.cell(x).is_some_and(|c| c.content == CellContent::WideTail) {
+            row.split_wide_at(x, &pen);
+        }
+        row.split_wide_at(right, &pen);
+        // Make sure storage covers the margin span, then shift.
+        row.cell_mut(right);
+        for col in ((x + count)..=right).rev() {
+            row.cells[col] = row.cells[col - count].clone();
+        }
+        let blank = Cell::blank_with_bg(&pen);
+        for col in x..x + count {
+            row.cells[col] = blank.clone();
+        }
+        // A wide character whose second half was shifted past the right margin can't survive.
+        // One that ends on the margin is whole and stays.
+        if row.cell(right).map(|c| c.content.is_wide_head()).unwrap_or(false) {
+            row.cells[right] = blank;
+        }
+    }
+
+    /// DCH: delete chars at the cursor, shifting left within margins.
+    fn delete_chars(&mut self, count: usize) {
+        let s = self.screen();
+        if s.cursor.x < s.left_margin || s.cursor.x > s.right_margin {
+            return;
+        }
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
+        s.cursor.pending_wrap = false;
+        let count = count.max(1).min(right + 1 - x);
+        let row = s.row_mut(y);
+        row.dirty = true;
+        row.split_wide_at(x, &pen);
+        // A wide character that starts on the right margin has its second half outside the
+        // span: the margin cuts it, and both halves go (the first would shift left alone, the
+        // second stay behind). One that ends on the margin shifts left whole.
+        if row.cell(right).is_some_and(|c| c.content.is_wide_head()) {
+            row.split_wide_at(right, &pen);
+            row.cells[right] = Cell::blank_with_bg(&pen);
+        }
+        row.cell_mut(right);
+        for col in x..=right {
+            if col + count <= right {
+                row.cells[col] = row.cells[col + count].clone();
+            } else {
+                row.cells[col] = Cell::blank_with_bg(&pen);
+            }
+        }
+        // Don't leave a dangling tail at the start of the shifted span.
+        if row.cell(x).map(|c| c.content == CellContent::WideTail).unwrap_or(false) {
+            row.cells[x] = Cell::blank_with_bg(&pen);
+        }
+        Self::reset_row_wrap(s, y, &pen);
+    }
+
+    /// Clear row `y`'s soft-wrap flag, the next row's `wrap_continuation`, and any trailing
+    /// `WideSpacerHead` at `cols - 1` (matches Ghostty `Screen.cursorResetWrap`).
+    fn reset_row_wrap(s: &mut Screen, y: usize, pen: &crate::term::style::Style) {
+        if !s.row(y).wrapped {
+            return;
+        }
+        let cols = s.cols;
+        let rows = s.rows;
+        {
+            let row = s.row_mut(y);
+            row.wrapped = false;
+            if cols > 0 && row.cell(cols - 1).is_some_and(|c| c.content == CellContent::WideSpacerHead) {
+                *row.cell_mut(cols - 1) = Cell::blank_with_bg(pen);
+            }
+        }
+        if y + 1 < rows {
+            s.row_mut(y + 1).wrap_continuation = false;
+        }
+    }
+
+    /// ECH: erase chars from the cursor (no shifting).
+    fn erase_chars(&mut self, count: usize) {
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (x, y) = (s.cursor.x, s.cursor.y);
+        let cols = s.cols;
+        let avail = cols.saturating_sub(x);
+        if avail == 0 {
+            return;
+        }
+        let count = count.max(1).min(avail);
+        s.cursor.pending_wrap = false;
+        Self::reset_row_wrap(s, y, &pen);
+        let row = s.row_mut(y);
+        row.dirty = true;
+        row.split_wide_at(x, &pen);
+        row.split_wide_at(x + count - 1, &pen);
+        let blank = Cell::blank_with_bg(&pen);
+        for col in x..x + count {
+            *row.cell_mut(col) = blank.clone();
+        }
+    }
+
+    /// EL.
+    fn erase_line(&mut self, mode: u16) {
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (mut x, y) = (s.cursor.x, s.cursor.y);
+        let cols = s.cols;
+        let (start, end) = match mode {
+            0 => {
+                // Right: include a wide head whose tail we'd otherwise cut.
+                x = s.row(y).head_of(x);
+                Self::reset_row_wrap(s, y, &pen);
+                (x, cols)
+            }
+            1 => {
+                // Left: include the tail of a wide char under the cursor.
+                let extra = s.row(y).cell(x).map(|c| c.content.is_wide_head()).unwrap_or(false);
+                (0, x + 1 + extra as usize)
+            }
+            2 => {
+                Self::reset_row_wrap(s, y, &pen);
+                (0, cols)
+            }
+            _ => return,
+        };
+        s.cursor.pending_wrap = false;
+        let blank = Cell::blank_with_bg(&pen);
+        let row = s.row_mut(y);
+        row.dirty = true;
+        if start == 0 && end == cols && blank.is_default() {
+            row.cells.clear();
+            return;
+        }
+        for col in start..end.min(cols) {
+            *row.cell_mut(col) = blank.clone();
+        }
+        row.trim();
+    }
+
+    /// ED.
+    fn erase_display(&mut self, mode: u16) {
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        match mode {
+            0 => {
+                // Below: EL right + clear rows below.
+                self.erase_line(0);
+                let s = self.screen_mut();
+                let y = s.cursor.y;
+                let cols = s.cols;
+                for row_y in (y + 1)..s.rows {
+                    s.row_mut(row_y).clear(&pen, cols);
+                }
+            }
+            1 => {
+                // Above: rows above + EL left.
+                let s = self.screen_mut();
+                let y = s.cursor.y;
+                let cols = s.cols;
+                for row_y in 0..y {
+                    s.row_mut(row_y).clear(&pen, cols);
+                }
+                self.erase_line(1);
+                self.screen_mut().cursor.pending_wrap = false;
+            }
+            2 => {
+                let s = self.screen_mut();
+                let cols = s.cols;
+                for y in 0..s.rows {
+                    s.row_mut(y).clear(&pen, cols);
+                }
+                s.cursor.pending_wrap = false;
+                if self.current_hyperlink == 0 && !self.hyperlinks.is_empty() {
+                    let other = match self.active {
+                        ActiveScreen::Primary => &self.alternate,
+                        ActiveScreen::Alternate => &self.primary,
+                    };
+                    let other_has_links = other
+                        .active
+                        .iter()
+                        .chain(other.scrollback.iter())
+                        .any(|r| r.cells.iter().any(|c| c.hyperlink != 0));
+                    let own_scrollback_links =
+                        self.screen().scrollback.iter().any(|r| r.cells.iter().any(|c| c.hyperlink != 0));
+                    if !other_has_links && !own_scrollback_links {
+                        self.hyperlinks.clear();
+                        self.hyperlink_ids.clear();
+                    }
+                }
+            }
+            3 => {
+                let s = self.screen_mut();
+                let evicted = s.scrollback.len() as u64;
+                s.scrollback.clear();
+                s.evicted += evicted;
+            }
+            22 => {
+                // Kitty scroll-and-clear: push the screen contents into
+                // scrollback, then clear.
+                let s = self.screen_mut();
+                let used = s.last_used_row() + 1;
+                let pen_copy = pen;
+                s.scroll_top = 0;
+                s.scroll_bottom = s.rows - 1;
+                for _ in 0..used {
+                    s.scroll_up(1, &pen_copy);
+                }
+                s.cursor.pending_wrap = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// DECALN: clear SGR flags (keeping fg/bg), reset margins, disable DECOM,
+    /// home cursor, and fill active grid with `'E'` (matches Ghostty `Terminal.decaln`).
+    fn decaln(&mut self) {
+        self.dirty = true;
+        self.all_rows_dirty = true;
+        self.modes.set(Mode::Origin, false);
+        let s = self.screen_mut();
+        s.cursor.style = crate::term::style::Style {
+            fg_color: s.cursor.style.fg_color,
+            bg_color: s.cursor.style.bg_color,
+            ..Default::default()
+        };
+        let fill_style = s.cursor.style;
+        s.reset_margins();
+        s.cursor.x = 0;
+        s.cursor.y = 0;
+        s.cursor.pending_wrap = false;
+        let cols = s.cols;
+        for y in 0..s.rows {
+            let row = s.row_mut(y);
+            row.wrapped = false;
+            row.wrap_continuation = false;
+            row.dirty = true;
+            row.cells.clear();
+            for x in 0..cols {
+                *row.cell_mut(x) = Cell { content: CellContent::Char('E'), style: fill_style, hyperlink: 0 };
+            }
+        }
+    }
+
+    /// REP: repeat the last printed codepoint.
+    fn repeat_previous(&mut self, count: usize) {
+        let Some(cp) = self.previous_printed else {
+            return;
+        };
+        // Cap to grid size to bound hostile `REP` counts (e.g. `CSI 65535 b`).
+        let count = count.max(1).min(self.cols() * self.rows());
+        for _ in 0..count {
+            self.print(cp);
+        }
+    }
+
+    // ==================================================================
+    // Scrolling (CSI S/T)
+    // ==================================================================
+
+    fn scroll_up_cmd(&mut self, count: usize) {
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (x, y, pending_wrap) = (s.cursor.x, s.cursor.y, s.cursor.pending_wrap);
+        s.scroll_up(count.max(1), &pen);
+        s.cursor.x = x;
+        s.cursor.y = y;
+        s.cursor.pending_wrap = pending_wrap;
+    }
+
+    fn scroll_down_cmd(&mut self, count: usize) {
+        self.dirty = true;
+        let pen = self.screen().cursor.style;
+        let s = self.screen_mut();
+        let (x, y, pending_wrap) = (s.cursor.x, s.cursor.y, s.cursor.pending_wrap);
+        s.scroll_down(count.max(1), &pen);
+        s.cursor.x = x;
+        s.cursor.y = y;
+        s.cursor.pending_wrap = pending_wrap;
+    }
+
+    // ==================================================================
+    // SGR
+    // ==================================================================
+
+    fn apply_sgr(&mut self, csi: &Csi) {
+        let style = &mut self.screen_mut().cursor.style;
+        for attr in attributes(csi) {
+            match attr {
+                Attribute::Unset => *style = Default::default(),
+                Attribute::Bold => style.flags.set(StyleFlags::BOLD, true),
+                Attribute::ResetBold => {
+                    style.flags.set(StyleFlags::BOLD, false);
+                    style.flags.set(StyleFlags::FAINT, false);
+                }
+                Attribute::Faint => style.flags.set(StyleFlags::FAINT, true),
+                Attribute::Italic => style.flags.set(StyleFlags::ITALIC, true),
+                Attribute::ResetItalic => style.flags.set(StyleFlags::ITALIC, false),
+                Attribute::Underline(u) => style.flags.set_underline(u),
+                Attribute::ResetUnderline => style.flags.set_underline(crate::term::style::Underline::None),
+                Attribute::UnderlineColorRgb(rgb) => style.underline_color = StyleColor::Rgb(rgb),
+                Attribute::UnderlineColorPalette(i) => style.underline_color = StyleColor::Palette(i),
+                Attribute::ResetUnderlineColor => style.underline_color = StyleColor::None,
+                Attribute::Overline => style.flags.set(StyleFlags::OVERLINE, true),
+                Attribute::ResetOverline => style.flags.set(StyleFlags::OVERLINE, false),
+                Attribute::Blink => style.flags.set(StyleFlags::BLINK, true),
+                Attribute::ResetBlink => style.flags.set(StyleFlags::BLINK, false),
+                Attribute::Inverse => style.flags.set(StyleFlags::INVERSE, true),
+                Attribute::ResetInverse => style.flags.set(StyleFlags::INVERSE, false),
+                Attribute::Invisible => style.flags.set(StyleFlags::INVISIBLE, true),
+                Attribute::ResetInvisible => style.flags.set(StyleFlags::INVISIBLE, false),
+                Attribute::Strikethrough => style.flags.set(StyleFlags::STRIKETHROUGH, true),
+                Attribute::ResetStrikethrough => style.flags.set(StyleFlags::STRIKETHROUGH, false),
+                Attribute::Fg8(n) => style.fg_color = StyleColor::Palette(n),
+                Attribute::FgBright(n) => style.fg_color = StyleColor::Palette(n),
+                Attribute::ResetFg => style.fg_color = StyleColor::None,
+                Attribute::Bg8(n) => style.bg_color = StyleColor::Palette(n),
+                Attribute::BgBright(n) => style.bg_color = StyleColor::Palette(n),
+                Attribute::ResetBg => style.bg_color = StyleColor::None,
+                Attribute::Fg256(n) => style.fg_color = StyleColor::Palette(n),
+                Attribute::Bg256(n) => style.bg_color = StyleColor::Palette(n),
+                Attribute::FgRgb(rgb) => style.fg_color = StyleColor::Rgb(rgb),
+                Attribute::BgRgb(rgb) => style.bg_color = StyleColor::Rgb(rgb),
+                Attribute::Unknown(_) => {}
+            }
+        }
+    }
+
+    // ==================================================================
+    // Modes
+    // ==================================================================
+
+    fn set_mode(&mut self, value: u16, ansi: bool, enable: bool) {
+        let Some(mode) = mode_from_int(value, ansi) else {
+            return;
+        };
+        self.modes.set(mode, enable);
+        self.dirty = true;
+
+        match mode {
+            Mode::Origin => {
+                self.set_cursor_pos(1, 1);
+            }
+            Mode::ReverseColors => {
+                self.all_rows_dirty = true;
+            }
+            Mode::EnableLeftAndRightMargin => {
+                if !enable {
+                    self.primary.left_margin = 0;
+                    self.primary.right_margin = self.primary.cols - 1;
+                    self.alternate.left_margin = 0;
+                    self.alternate.right_margin = self.alternate.cols - 1;
+                }
+            }
+            Mode::AltScreenLegacy => {
+                self.switch_screen_mode(47, enable);
+            }
+            Mode::AltScreen => {
+                self.switch_screen_mode(1047, enable);
+            }
+            Mode::SaveCursor => {
+                if enable {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            Mode::AltScreenSaveCursorClearEnter => {
+                self.switch_screen_mode(1049, enable);
+            }
+            Mode::MouseEventX10 | Mode::MouseEventNormal | Mode::MouseEventButton | Mode::MouseEventAny => {
+                self.apply_mouse_mode(mode, enable);
+            }
+            Mode::MouseFormatUtf8 | Mode::MouseFormatSgr | Mode::MouseFormatUrxvt | Mode::MouseFormatSgrPixels => {
+                self.apply_mouse_format(mode, enable);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_mouse_mode(&mut self, mode: Mode, enable: bool) {
+        let target = match mode {
+            Mode::MouseEventX10 => MouseTracking::X10,
+            Mode::MouseEventNormal => MouseTracking::Normal,
+            Mode::MouseEventButton => MouseTracking::Button,
+            Mode::MouseEventAny => MouseTracking::Any,
+            _ => return,
+        };
+        if enable {
+            for sibling in [Mode::MouseEventX10, Mode::MouseEventNormal, Mode::MouseEventButton, Mode::MouseEventAny] {
+                if sibling != mode {
+                    self.modes.set(sibling, false);
+                }
+            }
+            self.mouse_tracking = target;
+        } else if self.mouse_tracking == target {
+            self.mouse_tracking = MouseTracking::Off;
+        }
+    }
+
+    fn apply_mouse_format(&mut self, mode: Mode, enable: bool) {
+        let target = match mode {
+            Mode::MouseFormatUtf8 => MouseFormat::Utf8,
+            Mode::MouseFormatSgr => MouseFormat::Sgr,
+            Mode::MouseFormatUrxvt => MouseFormat::Urxvt,
+            Mode::MouseFormatSgrPixels => MouseFormat::SgrPixels,
+            _ => return,
+        };
+        if enable {
+            for sibling in
+                [Mode::MouseFormatUtf8, Mode::MouseFormatSgr, Mode::MouseFormatUrxvt, Mode::MouseFormatSgrPixels]
+            {
+                if sibling != mode {
+                    self.modes.set(sibling, false);
+                }
+            }
+            self.mouse_format = target;
+        } else if self.mouse_format == target {
+            self.mouse_format = MouseFormat::X10;
+        }
+    }
+
+    /// Low-level screen switch matching Ghostty `Terminal.switchScreen`:
+    /// returns `Some(old_cursor)` if the active screen actually changed.
+    fn switch_screen_raw(&mut self, to: ActiveScreen) -> Option<crate::term::screen::Cursor> {
+        if self.active == to {
+            return None;
+        }
+        self.dirty = true;
+        self.all_rows_dirty = true;
+        self.current_hyperlink = 0;
+        let (old_cursor, old_charsets, margins) = {
+            let old = self.screen();
+            (
+                old.cursor.clone(),
+                old.charsets.clone(),
+                (old.scroll_top, old.scroll_bottom, old.left_margin, old.right_margin),
+            )
+        };
+        self.active = to;
+        self.screen_switched_since_fill = true;
+        self.primary.pending_scroll.reset();
+        self.alternate.pending_scroll.reset();
+        let new = self.screen_mut();
+        new.charsets = old_charsets;
+        new.scroll_top = margins.0;
+        new.scroll_bottom = margins.1;
+        new.left_margin = margins.2;
+        new.right_margin = margins.3;
+        Some(old_cursor)
+    }
+
+    /// Screen-switch modes 47, 1047, and 1049 matching Ghostty `Terminal.switchScreenMode`.
+    fn switch_screen_mode(&mut self, mode: u16, enabled: bool) {
+        match mode {
+            47 => {}
+            1047 => {
+                if !enabled && self.active == ActiveScreen::Alternate {
+                    self.erase_display(2);
+                }
+            }
+            1049 => {
+                // 1049 unconditionally saves the cursor on enabling, even if already on alternate.
+                if enabled {
+                    self.save_cursor();
+                }
+            }
+            _ => return,
+        }
+
+        let to = if enabled { ActiveScreen::Alternate } else { ActiveScreen::Primary };
+        let old_cursor = self.switch_screen_raw(to);
+
+        match mode {
+            47 | 1047 => {
+                if let Some(old_cur) = old_cursor {
+                    let s = self.screen_mut();
+                    s.cursor = old_cur;
+                    s.cursor.x = s.cursor.x.min(s.cols - 1);
+                    s.cursor.y = s.cursor.y.min(s.rows - 1);
+                }
+            }
+            1049 => {
+                if enabled {
+                    self.erase_display(2);
+                    if let Some(old_cur) = old_cursor {
+                        let s = self.screen_mut();
+                        s.cursor = old_cur;
+                        s.cursor.x = s.cursor.x.min(s.cols - 1);
+                        s.cursor.y = s.cursor.y.min(s.rows - 1);
+                    }
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ==================================================================
+    // CSI dispatch
+    // ==================================================================
+
+    fn csi_dispatch(&mut self, csi: &Csi) {
+        let private = csi.is_private();
+        match (csi.final_byte, csi.intermediates()) {
+            (b'A', []) => self.cursor_up(csi.get(0, 1) as usize),
+            (b'B', []) => self.cursor_down(csi.get(0, 1) as usize),
+            (b'C', []) => self.cursor_right(csi.get(0, 1) as usize),
+            (b'a', []) => {
+                // HPR: move right relative to current col (stops at screen edge, or right margin
+                // under DECOM, clamping row under DECOM like Ghostty `cursorColRelative`).
+                let (row, col) = self.cursor_pos_for_set();
+                self.set_cursor_pos(row, col.saturating_add(csi.get(0, 1) as usize));
+                self.dirty = true;
+            }
+            (b'e', []) => {
+                // VPR: move down relative to current row (stops at screen bottom, or scroll bottom
+                // under DECOM, clamping col under DECOM like Ghostty `cursorRowRelative`).
+                let (row, col) = self.cursor_pos_for_set();
+                self.set_cursor_pos(row.saturating_add(csi.get(0, 1) as usize), col);
+                self.dirty = true;
+            }
+            (b'D', []) => self.cursor_left(csi.get(0, 1) as usize),
+            (b'E', []) => {
+                self.cursor_down(csi.get(0, 1) as usize);
+                self.carriage_return();
+            }
+            (b'F', []) => {
+                self.cursor_up(csi.get(0, 1) as usize);
+                self.carriage_return();
+            }
+            (b'G', []) | (b'`', []) => {
+                // CHA/HPA: absolute column, 1-based; clamps row too under origin mode.
+                let col = csi.get(0, 1) as usize;
+                let (row, _) = self.cursor_pos_for_set();
+                self.set_cursor_pos(row, col);
+                self.dirty = true;
+            }
+            (b'H', []) | (b'f', []) => {
+                self.set_cursor_pos(csi.get(0, 1) as usize, csi.get(1, 1) as usize);
+                self.dirty = true;
+            }
+            (b'I', []) => {
+                let limit = (csi.get(0, 1) as usize).min(self.cols());
+                for _ in 0..limit {
+                    let prev_x = self.screen().cursor.x;
+                    self.horizontal_tab();
+                    if self.screen().cursor.x == prev_x {
+                        break;
+                    }
+                }
+            }
+            (b'J', []) => self.erase_display(csi.get_allow_zero(0, 0)),
+            (b'J', [b'?']) => self.erase_display(csi.get_allow_zero(0, 0)),
+            (b'K', []) => self.erase_line(csi.get_allow_zero(0, 0)),
+            (b'K', [b'?']) => self.erase_line(csi.get_allow_zero(0, 0)),
+            (b'L', []) => self.insert_lines(csi.get(0, 1) as usize),
+            (b'M', []) => self.delete_lines(csi.get(0, 1) as usize),
+            (b'P', []) => self.delete_chars(csi.get(0, 1) as usize),
+            (b'S', []) => self.scroll_up_cmd(csi.get(0, 1) as usize),
+            (b'T', []) if csi.params_len <= 1 => self.scroll_down_cmd(csi.get(0, 1) as usize),
+            (b'X', []) => self.erase_chars(csi.get(0, 1) as usize),
+            (b'Z', []) => self.horizontal_tab_back(csi.get(0, 1) as usize),
+            (b'@', []) => self.insert_blanks(csi.get(0, 1) as usize),
+            (b'b', []) => self.repeat_previous(csi.get(0, 1) as usize),
+            (b'c', []) => {
+                // DA1: VT220 with ANSI color.
+                self.push_outbound(b"\x1b[?62;22c");
+            }
+            (b'c', [b'>']) => self.push_outbound(b"\x1b[>1;0;0c"),
+            (b'c', [b'=']) => self.push_outbound(b"\x1bP!|00000000\x1b\\"),
+            (b'd', []) => {
+                // VPA: absolute row, 1-based; clamps col too under origin mode.
+                let row = csi.get(0, 1) as usize;
+                let (_, col) = self.cursor_pos_for_set();
+                self.set_cursor_pos(row, col);
+                self.dirty = true;
+            }
+            (b'g', []) => match csi.get_allow_zero(0, 0) {
+                0 => {
+                    let x = self.screen().cursor.x;
+                    self.tabstops.unset(x);
+                }
+                3 => self.tabstops.clear_all(),
+                _ => {}
+            },
+            (b'h', [b'?']) => {
+                for i in 0..csi.params_len {
+                    self.set_mode(csi.params[i], false, true);
+                }
+            }
+            (b'l', [b'?']) => {
+                for i in 0..csi.params_len {
+                    self.set_mode(csi.params[i], false, false);
+                }
+            }
+            (b'h', []) => {
+                for i in 0..csi.params_len {
+                    self.set_mode(csi.params[i], true, true);
+                }
+            }
+            (b'l', []) => {
+                for i in 0..csi.params_len {
+                    self.set_mode(csi.params[i], true, false);
+                }
+            }
+            (b'm', [b'>']) => {
+                // XTMODKEYS: CSI > Pp ; Pv m
+                if csi.get_allow_zero(0, 0) == 4 {
+                    self.modify_other_keys = csi.get_allow_zero(1, 0).min(2) as u8;
+                    self.dirty = true;
+                }
+            }
+            (b'm', [b'?']) => {
+                // XTQMODKEYS: CSI ? Pp m
+                if !self.passive && csi.get_allow_zero(0, 0) == 4 {
+                    let s = format!("\x1b[>4;{}m", self.modify_other_keys);
+                    self.push_outbound(s.as_bytes());
+                }
+            }
+            (b'm', []) => self.apply_sgr(csi),
+            (b'n', []) if !private => {
+                if !self.passive {
+                    match csi.get_allow_zero(0, 0) {
+                        5 => self.push_outbound(b"\x1b[0n"),
+                        6 => {
+                            // CPR is origin-relative under DECOM.
+                            let origin = self.modes.get(Mode::Origin);
+                            let s = self.screen();
+                            let (row, col) = if origin {
+                                (
+                                    s.cursor.y.saturating_sub(s.scroll_top) + 1,
+                                    s.cursor.x.saturating_sub(s.left_margin) + 1,
+                                )
+                            } else {
+                                (s.cursor.y + 1, s.cursor.x + 1)
+                            };
+                            let reply = format!("\x1b[{};{}R", row, col);
+                            self.push_outbound(reply.as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (b'n', [b'?']) => {
+                if !self.passive && csi.get_allow_zero(0, 0) == 6 {
+                    // DECXCPR: extended cursor position report includes page number `;1` and honors DECOM.
+                    let (row, col) = self.cursor_pos_for_set();
+                    let reply = format!("\x1b[?{};{};1R", row, col);
+                    self.push_outbound(reply.as_bytes());
+                }
+            }
+            (b'p', [b'!']) => self.soft_reset(),
+            (b'p', [b'$']) => {
+                if !self.passive {
+                    // DECRQM ANSI.
+                    let value = csi.get_allow_zero(0, 0);
+                    let report = self.modes.report(value, true);
+                    let s = format!("\x1b[{};{}$y", value, report.param());
+                    self.push_outbound(s.as_bytes());
+                }
+            }
+            (b'p', [b'?', b'$']) | (b'p', [b'$', b'?']) => {
+                if !self.passive {
+                    // DECRQM DEC private.
+                    let value = csi.get_allow_zero(0, 0);
+                    let report = self.modes.report(value, false);
+                    let s = format!("\x1b[?{};{}$y", value, report.param());
+                    self.push_outbound(s.as_bytes());
+                }
+            }
+            (b'q', [b' ']) => {
+                let (style, blink) = match csi.get_allow_zero(0, 0) {
+                    0 => (CursorStyle::Default, false),
+                    1 => (CursorStyle::BlinkingBlock, true),
+                    2 => (CursorStyle::SteadyBlock, false),
+                    3 => (CursorStyle::BlinkingUnderline, true),
+                    4 => (CursorStyle::SteadyUnderline, false),
+                    5 => (CursorStyle::BlinkingBar, true),
+                    6 => (CursorStyle::SteadyBar, false),
+                    _ => return,
+                };
+                self.cursor_style = style;
+                self.modes.set(Mode::CursorBlinking, blink);
+                self.dirty = true;
+            }
+            (b'q', [b'>']) => {
+                // XTVERSION.
+                self.push_outbound(b"\x1bP>|terminal 0.1.0\x1b\\");
+            }
+            (b'r', []) if !private => {
+                let s = self.screen();
+                let (top, bottom) = (csi.get(0, 1) as usize, {
+                    let b = csi.get_allow_zero(1, 0) as usize;
+                    if b == 0 { s.rows } else { b.min(s.rows) }
+                });
+                let top = top.max(1);
+                if top < bottom {
+                    let s = self.screen_mut();
+                    s.scroll_top = top - 1;
+                    s.scroll_bottom = bottom - 1;
+                    self.set_cursor_pos(1, 1);
+                    self.dirty = true;
+                }
+            }
+            (b's', []) if !private => {
+                if self.modes.get(Mode::EnableLeftAndRightMargin) {
+                    // DECSLRM.
+                    let s = self.screen();
+                    let left = csi.get(0, 1) as usize;
+                    let right = {
+                        let r = csi.get_allow_zero(1, 0) as usize;
+                        if r == 0 { s.cols } else { r.min(s.cols) }
+                    };
+                    let left = left.max(1);
+                    if left < right {
+                        let s = self.screen_mut();
+                        s.left_margin = left - 1;
+                        s.right_margin = right - 1;
+                        self.set_cursor_pos(1, 1);
+                        self.dirty = true;
+                    }
+                } else if csi.params_len == 0 {
+                    // SCOSC: only when no parameters are present.
+                    self.save_cursor();
+                }
+            }
+            (b's', [b'?']) => {
+                // XTSAVE.
+                for i in 0..csi.params_len {
+                    if let Some(mode) = mode_from_int(csi.params[i], false) {
+                        self.modes.save(mode);
+                    }
+                }
+            }
+            (b'r', [b'?']) => {
+                // XTRESTORE: restore saved mode value and run its mode side effects.
+                for i in 0..csi.params_len {
+                    if let Some(mode) = mode_from_int(csi.params[i], false) {
+                        let v = self.modes.restore(mode);
+                        self.set_mode(csi.params[i], false, v);
+                    }
+                }
+                self.dirty = true;
+            }
+            (b't', []) => {
+                if !self.passive {
+                    match csi.get_allow_zero(0, 0) {
+                        14 => {
+                            // Text area size in pixels: unknown, report cells*8x16
+                            // (apps mostly want a nonzero sane value).
+                            let s = format!("\x1b[4;{};{}t", self.rows() * 16, self.cols() * 8);
+                            self.push_outbound(s.as_bytes());
+                        }
+                        16 => {
+                            self.push_outbound(b"\x1b[6;16;8t");
+                        }
+                        18 => {
+                            let s = format!("\x1b[8;{};{}t", self.rows(), self.cols());
+                            self.push_outbound(s.as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (b'u', []) if csi.intermediates_len == 0 && !private => {
+                self.restore_cursor();
+            }
+            // Kitty keyboard protocol.
+            (b'u', [b'?']) => {
+                if !self.passive {
+                    let s = format!("\x1b[?{}u", self.kitty_flags());
+                    self.push_outbound(s.as_bytes());
+                }
+            }
+            (b'u', [b'>']) => {
+                let flags = csi.get_allow_zero(0, 0).min(31) as u8;
+                let stack = self.kitty_stack_mut();
+                if stack.len() >= 8 {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+                self.dirty = true;
+            }
+            (b'u', [b'<']) => {
+                let n = csi.get(0, 1) as usize;
+                let stack = self.kitty_stack_mut();
+                for _ in 0..n {
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                self.dirty = true;
+            }
+            (b'u', [b'=']) => {
+                let flags = csi.get_allow_zero(0, 0).min(31) as u8;
+                let mode = csi.get(1, 1);
+                let stack = self.kitty_stack_mut();
+                let current = stack.last().copied().unwrap_or(0);
+                let new = match mode {
+                    1 => flags,
+                    2 => current | flags,
+                    3 => current & !flags,
+                    _ => return,
+                };
+                if let Some(last) = stack.last_mut() {
+                    *last = new;
+                } else {
+                    stack.push(new);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    // ==================================================================
+    // ESC dispatch
+    // ==================================================================
+
+    fn esc_dispatch(&mut self, esc: &Esc) {
+        match (esc.intermediates(), esc.final_byte) {
+            ([], b'7') => self.save_cursor(),
+            ([], b'8') => self.restore_cursor(),
+            ([b'#'], b'8') => self.decaln(),
+            ([], b'D') => self.index(),
+            ([], b'E') => {
+                self.index();
+                self.carriage_return();
+            }
+            ([], b'H') => {
+                let x = self.screen().cursor.x;
+                self.tabstops.set(x);
+            }
+            ([], b'M') => self.reverse_index(),
+            ([], b'N') => {
+                self.screen_mut().charsets.single_shift = Some(Slot::G2);
+            }
+            ([], b'O') => {
+                self.screen_mut().charsets.single_shift = Some(Slot::G3);
+            }
+            ([], b'c') => self.full_reset(),
+            ([], b'=') => {
+                self.modes.set(Mode::KeypadKeys, true);
+                self.dirty = true;
+            }
+            ([], b'>') => {
+                self.modes.set(Mode::KeypadKeys, false);
+                self.dirty = true;
+            }
+            // Charset designations.
+            ([i], final_byte) if matches!(i, b'(' | b')' | b'*' | b'+') => {
+                let slot = match i {
+                    b'(' => Slot::G0,
+                    b')' => Slot::G1,
+                    b'*' => Slot::G2,
+                    _ => Slot::G3,
+                };
+                let set = match final_byte {
+                    b'B' => Charset::Ascii,
+                    b'A' => Charset::British,
+                    b'0' => Charset::DecSpecial,
+                    _ => Charset::Utf8,
+                };
+                self.screen_mut().charsets.charsets[slot as usize] = set;
+            }
+            ([], b'n') => self.screen_mut().charsets.gl = Slot::G2, // LS2
+            ([], b'o') => self.screen_mut().charsets.gl = Slot::G3, // LS3
+            _ => {}
+        }
+    }
+
+    // ==================================================================
+    // OSC dispatch
+    // ==================================================================
+
+    fn osc_dispatch(&mut self, cmd: OscCommand) {
+        match cmd {
+            OscCommand::ChangeWindowTitle(title) => {
+                self.title = title.clone();
+                self.dirty = true;
+                self.push_event(TermEvent::TitleChanged(title));
+            }
+            OscCommand::ChangeWindowIcon(_) => {}
+            OscCommand::Colors { ops, terminator } => self.color_ops(ops, terminator),
+            OscCommand::Hyperlink { id: _, uri } => {
+                self.current_hyperlink = self.intern_hyperlink(uri);
+            }
+            OscCommand::HyperlinkEnd => self.current_hyperlink = 0,
+            OscCommand::ClipboardContents { kind, data, terminator } => {
+                if data == "?" {
+                    self.push_event(TermEvent::ClipboardRead { kind });
+                    if !self.passive {
+                        // Clipboard reads are denied (secure default): reply
+                        // with an empty payload.
+                        let mut reply = format!("\x1b]52;{};", kind as char).into_bytes();
+                        reply.extend_from_slice(terminator.bytes());
+                        self.push_outbound(&reply);
+                    }
+                } else if let Some(text) = base64_decode(data.as_bytes())
+                    && let Ok(text) = String::from_utf8(text)
+                {
+                    self.push_event(TermEvent::ClipboardSet { kind, text });
+                }
+            }
+            OscCommand::ReportPwd { url } => {
+                self.pwd = url.clone();
+                self.push_event(TermEvent::PwdChanged(url));
+            }
+            OscCommand::PromptStart { .. } => {
+                let y = self.screen().cursor.y;
+                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Prompt;
+            }
+            OscCommand::PromptEnd => {
+                let y = self.screen().cursor.y;
+                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Input;
+            }
+            OscCommand::EndOfInput => {
+                let y = self.screen().cursor.y;
+                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Output;
+            }
+            OscCommand::EndOfCommand { .. } => {}
+            OscCommand::ShowDesktopNotification { title, body } => {
+                self.push_event(TermEvent::Notification { title, body });
+            }
+        }
+    }
+
+    fn intern_hyperlink(&mut self, uri: String) -> u32 {
+        if let Some(&id) = self.hyperlink_ids.get(&uri) {
+            return id;
+        }
+        if self.hyperlinks.len() >= self.hyperlink_gc_threshold {
+            if self.hyperlink_gc_cooldown > 0 {
+                self.hyperlink_gc_cooldown -= 1;
+            } else {
+                self.gc_hyperlinks();
+                if let Some(&id) = self.hyperlink_ids.get(&uri) {
+                    return id;
+                }
+            }
+        }
+        if self.hyperlinks.len() >= HYPERLINK_HARD_LIMIT {
+            return 0;
+        }
+        let id = (self.hyperlinks.len() + 1) as u32;
+        self.hyperlink_ids.insert(uri.clone(), id);
+        self.hyperlinks.push(uri);
+        id
+    }
+
+    /// Compact `self.hyperlinks` to only URIs currently referenced by cells on
+    /// `primary`, `alternate`, or `self.current_hyperlink`.
+    fn gc_hyperlinks(&mut self) {
+        let len = self.hyperlinks.len();
+        if len == 0 {
+            return;
+        }
+        let mut remap = vec![0u32; len + 1];
+        let mut kept: Vec<String> = Vec::new();
+        let mut new_ids: HashMap<String, u32> = HashMap::new();
+
+        let mut mark_and_remap = |link: &mut u32, old_links: &[String]| {
+            let old = *link as usize;
+            if old == 0 || old > old_links.len() {
+                *link = 0;
+                return;
+            }
+            if remap[old] == 0 {
+                let new_id = (kept.len() + 1) as u32;
+                let uri = old_links[old - 1].clone();
+                new_ids.insert(uri.clone(), new_id);
+                kept.push(uri);
+                remap[old] = new_id;
+            }
+            *link = remap[old];
+        };
+
+        let old_links = std::mem::take(&mut self.hyperlinks);
+        for row in self
+            .primary
+            .active
+            .iter_mut()
+            .chain(self.primary.scrollback.iter_mut())
+            .chain(self.alternate.active.iter_mut())
+        {
+            for cell in &mut row.cells {
+                if cell.hyperlink != 0 {
+                    mark_and_remap(&mut cell.hyperlink, &old_links);
+                }
+            }
+        }
+        if self.current_hyperlink != 0 {
+            mark_and_remap(&mut self.current_hyperlink, &old_links);
+        }
+
+        self.hyperlinks = kept;
+        self.hyperlink_ids = new_ids;
+        // Geometric threshold prevents O(N^2) scanning on streams with thousands of distinct links
+        // (e.g. `ls --hyperlink`). If the table remains full at the hard cap, apply a cooldown
+        // before scanning again so dropped links also stay O(1) amortized.
+        let live = self.hyperlinks.len();
+        self.hyperlink_gc_threshold = (live.saturating_mul(2)).clamp(HYPERLINK_GC_THRESHOLD, HYPERLINK_HARD_LIMIT);
+        self.hyperlink_gc_cooldown = if live >= HYPERLINK_HARD_LIMIT { HYPERLINK_GC_THRESHOLD } else { 0 };
+    }
+
+    fn color_ops(&mut self, ops: Vec<ColorOp>, terminator: OscTerminator) {
+        for op in ops {
+            match op {
+                ColorOp::Set(kind, rgb) => {
+                    self.dirty = true;
+                    match kind {
+                        ColorKind::Palette(i) => {
+                            self.palette[i as usize] = rgb;
+                            self.palette_overrides[i as usize] = true;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Foreground => {
+                            self.default_fg = rgb;
+                            self.foreground_override = true;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Background => {
+                            self.default_bg = rgb;
+                            self.background_override = true;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Cursor => self.cursor_color = Some(rgb),
+                    }
+                }
+                ColorOp::Reset(kind) => {
+                    self.dirty = true;
+                    match kind {
+                        ColorKind::Palette(i) => {
+                            self.palette[i as usize] = self.base_palette[i as usize];
+                            self.palette_overrides[i as usize] = false;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Foreground => {
+                            self.default_fg = self.base_fg;
+                            self.foreground_override = false;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Background => {
+                            self.default_bg = self.base_bg;
+                            self.background_override = false;
+                            self.all_rows_dirty = true;
+                        }
+                        ColorKind::Cursor => self.cursor_color = None,
+                    }
+                }
+                ColorOp::Query(kind) => {
+                    if self.passive {
+                        continue;
+                    }
+                    let known = match kind {
+                        ColorKind::Palette(i) => {
+                            self.known_theme_colors[i as usize] || self.palette_overrides[i as usize]
+                        }
+                        ColorKind::Foreground => self.known_theme_colors[256] || self.foreground_override,
+                        ColorKind::Background => self.known_theme_colors[257] || self.background_override,
+                        ColorKind::Cursor => self.known_theme_colors[258] || self.cursor_color.is_some(),
+                    };
+                    if !known {
+                        // No reply is preferable to a false color. Programs
+                        // then use their normal unsupported-query fallback.
+                        continue;
+                    }
+                    let (num, arg, color) = match kind {
+                        ColorKind::Palette(i) => (4u16, Some(i), self.palette[i as usize]),
+                        ColorKind::Foreground => (10, None, self.default_fg),
+                        ColorKind::Background => (11, None, self.default_bg),
+                        ColorKind::Cursor => {
+                            (12, None, self.cursor_color.or(self.base_cursor).unwrap_or(self.default_fg))
+                        }
+                    };
+                    let mut reply = match arg {
+                        Some(i) => format!("\x1b]{};{};{}", num, i, encode_color_reply(color)),
+                        None => format!("\x1b]{};{}", num, encode_color_reply(color)),
+                    }
+                    .into_bytes();
+                    reply.extend_from_slice(terminator.bytes());
+                    self.push_outbound(&reply);
+                }
+            }
+        }
+    }
+
+    // ==================================================================
+    // DCS (only replies that keep apps from hanging: DECRQSS, XTGETTCAP)
+    // ==================================================================
+
+    fn dcs_hook(&mut self, dcs: &Dcs) {
+        let _ = (&dcs.params, dcs.params_len);
+        if self.passive {
+            self.dcs_kind = DcsKind::Ignore;
+            self.dcs_buf.clear();
+            return;
+        }
+        self.dcs_kind = match (dcs.final_byte, {
+            let i = dcs.intermediates_len;
+            if i > 0 { dcs.intermediates[0] } else { 0 }
+        }) {
+            (b'q', b'$') => DcsKind::Decrqss,
+            (b'q', b'+') => DcsKind::Xtgettcap,
+            _ => DcsKind::Ignore,
+        };
+        self.dcs_buf.clear();
+    }
+
+    fn dcs_put(&mut self, byte: u8) {
+        match self.dcs_kind {
+            DcsKind::Decrqss => {
+                // Ghostty `dcs.zig`: DECRQSS only recognizes 1- and 2-byte selectors (`m`, `r`,
+                // `s`, ` q`). Overflowing 2 bytes aborts and ignores the sequence — never echoing
+                // untrusted DCS payload bytes (such as newlines) back to the PTY.
+                if self.dcs_buf.len() >= 2 {
+                    self.dcs_kind = DcsKind::Ignore;
+                    self.dcs_buf.clear();
+                } else {
+                    self.dcs_buf.push(byte);
+                }
+            }
+            DcsKind::Xtgettcap => {
+                if self.dcs_buf.len() < 256 {
+                    self.dcs_buf.push(byte);
+                }
+            }
+            DcsKind::Ignore => {}
+        }
+    }
+
+    fn dcs_unhook(&mut self) {
+        match self.dcs_kind {
+            DcsKind::Decrqss => {
+                // Never echo `self.dcs_buf` to the PTY. Answer the four selectors Ghostty models
+                // and reply `ESC P 0 $ r ESC \` for any other 0..=2 byte selector.
+                match self.dcs_buf.as_slice() {
+                    b"m" => {
+                        let mut reply = String::from("\x1bP1$r0");
+                        let pen = self.screen().cursor.style;
+                        let f = pen.flags;
+                        if f.has(StyleFlags::BOLD) {
+                            reply.push_str(";1");
+                        }
+                        if f.has(StyleFlags::FAINT) {
+                            reply.push_str(";2");
+                        }
+                        if f.has(StyleFlags::ITALIC) {
+                            reply.push_str(";3");
+                        }
+                        match f.underline() {
+                            crate::term::style::Underline::None => {}
+                            crate::term::style::Underline::Single => reply.push_str(";4"),
+                            u => reply.push_str(&format!(";4:{}", u as u8)),
+                        }
+                        if f.has(StyleFlags::OVERLINE) {
+                            reply.push_str(";53");
+                        }
+                        if f.has(StyleFlags::BLINK) {
+                            reply.push_str(";5");
+                        }
+                        if f.has(StyleFlags::INVERSE) {
+                            reply.push_str(";7");
+                        }
+                        if f.has(StyleFlags::INVISIBLE) {
+                            reply.push_str(";8");
+                        }
+                        if f.has(StyleFlags::STRIKETHROUGH) {
+                            reply.push_str(";9");
+                        }
+                        match pen.fg_color {
+                            StyleColor::None => {}
+                            StyleColor::Palette(idx) if idx >= 16 => reply.push_str(&format!(";38:5:{idx}")),
+                            StyleColor::Palette(idx) if idx >= 8 => reply.push_str(&format!(";9{}", idx - 8)),
+                            StyleColor::Palette(idx) => reply.push_str(&format!(";3{idx}")),
+                            StyleColor::Rgb(rgb) => reply.push_str(&format!(";38:2::{}:{}:{}", rgb.r, rgb.g, rgb.b)),
+                        }
+                        match pen.bg_color {
+                            StyleColor::None => {}
+                            StyleColor::Palette(idx) if idx >= 16 => reply.push_str(&format!(";48:5:{idx}")),
+                            StyleColor::Palette(idx) if idx >= 8 => reply.push_str(&format!(";10{}", idx - 8)),
+                            StyleColor::Palette(idx) => reply.push_str(&format!(";4{idx}")),
+                            StyleColor::Rgb(rgb) => reply.push_str(&format!(";48:2::{}:{}:{}", rgb.r, rgb.g, rgb.b)),
+                        }
+                        reply.push_str("m\x1b\\");
+                        self.push_outbound(reply.as_bytes());
+                    }
+                    b"r" => {
+                        let s = self.screen();
+                        let reply = format!("\x1bP1$r{};{}r\x1b\\", s.scroll_top + 1, s.scroll_bottom + 1);
+                        self.push_outbound(reply.as_bytes());
+                    }
+                    b"s" => {
+                        if self.modes.get(Mode::EnableLeftAndRightMargin) {
+                            let s = self.screen();
+                            let reply = format!("\x1bP1$r{};{}s\x1b\\", s.left_margin + 1, s.right_margin + 1);
+                            self.push_outbound(reply.as_bytes());
+                        } else {
+                            self.push_outbound(b"\x1bP0$r\x1b\\");
+                        }
+                    }
+                    b" q" => {
+                        let blink = self.modes.get(Mode::CursorBlinking);
+                        let code: u8 =
+                            match self.cursor_style {
+                                CursorStyle::Default | CursorStyle::BlinkingBlock | CursorStyle::SteadyBlock => {
+                                    if blink { 1 } else { 2 }
+                                }
+                                CursorStyle::BlinkingUnderline | CursorStyle::SteadyUnderline => {
+                                    if blink {
+                                        3
+                                    } else {
+                                        4
+                                    }
+                                }
+                                CursorStyle::BlinkingBar | CursorStyle::SteadyBar => {
+                                    if blink {
+                                        5
+                                    } else {
+                                        6
+                                    }
+                                }
+                            };
+                        let reply = format!("\x1bP1$r{code} q\x1b\\");
+                        self.push_outbound(reply.as_bytes());
+                    }
+                    _ => {
+                        self.push_outbound(b"\x1bP0$r\x1b\\");
+                    }
+                }
+            }
+            DcsKind::Xtgettcap => {
+                self.push_outbound(b"\x1bP0+r\x1b\\");
+            }
+            DcsKind::Ignore => {}
+        }
+        self.dcs_kind = DcsKind::Ignore;
+        self.dcs_buf.clear();
+    }
+
+    // ==================================================================
+    // Resets
+    // ==================================================================
+
+    /// DECSTR — Soft Terminal Reset (`CSI ! p`).
+    ///
+    /// Matches Ghostty's `Terminal.softReset` (and xterm's DECSTR): resets the ten DECSTR modes,
+    /// cursor appearance, top/bottom and left/right margins, SGR pen, saved cursor, charsets,
+    /// `modifyOtherKeys`, and the 256-colour palette (while preserving dynamic OSC 10/11/12
+    /// overrides, `pending_wrap`, and any active OSC 8 hyperlink).
+    fn soft_reset(&mut self) {
+        self.modes.set(Mode::CursorVisible, true);
+        self.modes.set(Mode::Insert, false);
+        self.modes.set(Mode::Origin, false);
+        self.modes.set(Mode::Wraparound, true);
+        self.modes.set(Mode::ReverseWrap, false);
+        self.modes.set(Mode::ReverseWrapExtended, false);
+        self.modes.set(Mode::DisableKeyboard, false);
+        self.modes.set(Mode::CursorKeys, false);
+        self.modes.set(Mode::KeypadKeys, false);
+        self.modes.set(Mode::EnableLeftAndRightMargin, false);
+        self.modes.set(Mode::CursorBlinking, false);
+        self.cursor_style = CursorStyle::Default;
+        self.modify_other_keys = 0;
+        if self.palette != self.base_palette {
+            self.palette = self.base_palette;
+            self.all_rows_dirty = true;
+        }
+        self.palette_overrides.fill(false);
+        let s = self.screen_mut();
+        s.reset_margins();
+        s.cursor.style = Default::default();
+        s.saved_cursor = None;
+        s.charsets = Default::default();
+        s.previous_char = None;
+        self.dirty = true;
+    }
+
+    /// RIS (`ESC c`).
+    pub fn full_reset(&mut self) {
+        let (cols, rows) = (self.cols(), self.rows());
+        let max_scrollback = self.primary.max_scrollback;
+        // The history's owner keeps listening across a reset.
+        let sink = self.primary.scrollback_sink.take();
+        self.primary = Screen::new(cols, rows, max_scrollback);
+        self.primary.scrollback_sink = sink;
+        self.alternate = Screen::new(cols, rows, 0);
+        self.active = ActiveScreen::Primary;
+        self.modes.reset();
+        self.mouse_tracking = MouseTracking::Off;
+        self.mouse_format = MouseFormat::X10;
+        self.tabstops = crate::term::tabstops::Tabstops::new(cols);
+        self.palette = self.base_palette;
+        self.default_fg = self.base_fg;
+        self.default_bg = self.base_bg;
+        self.palette_overrides.fill(false);
+        self.foreground_override = false;
+        self.background_override = false;
+        self.cursor_color = None;
+        self.cursor_style = CursorStyle::Default;
+        self.title.clear();
+        self.pwd.clear();
+        self.kitty_flags_primary.clear();
+        self.kitty_flags_alternate.clear();
+        self.modify_other_keys = 0;
+        self.hyperlinks.clear();
+        self.hyperlink_ids.clear();
+        self.hyperlink_gc_threshold = HYPERLINK_GC_THRESHOLD;
+        self.hyperlink_gc_cooldown = 0;
+        self.current_hyperlink = 0;
+        self.previous_printed = None;
+        self.dcs_kind = DcsKind::Ignore;
+        self.dcs_buf.clear();
+        self.screen_switched_since_fill = true;
+        self.dirty = true;
+        self.all_rows_dirty = true;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DcsKind {
+    Ignore,
+    Decrqss,
+    Xtgettcap,
+}
+
+fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in input {
+        if b == b'=' || b == b'\n' || b == b'\r' {
+            continue;
+        }
+        let v = val(b)?;
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::stream::Stream;
+
+    fn term(cols: usize, rows: usize) -> (Stream, Terminal) {
+        (Stream::new(), Terminal::new(cols, rows))
+    }
+
+    fn feed(s: &mut Stream, t: &mut Terminal, bytes: &[u8]) {
+        s.process(bytes, t);
+    }
+
+    fn row_text(t: &Terminal, y: usize) -> String {
+        t.screen().row(y).text()
+    }
+
+    #[test]
+    fn print_and_wrap_pending() {
+        let (mut s, mut t) = term(5, 3);
+        feed(&mut s, &mut t, b"abcde");
+        // Deferred wrap: cursor stays on the last column.
+        assert_eq!(t.screen().cursor.x, 4);
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"f");
+        assert_eq!(row_text(&t, 0), "abcde");
+        assert_eq!(row_text(&t, 1), "f");
+        assert!(t.screen().row(0).wrapped);
+    }
+
+    #[test]
+    fn alt_screen_1049_roundtrip() {
+        let (mut s, mut t) = term(20, 5);
+        feed(&mut s, &mut t, b"shell line\r\n$ ");
+        feed(&mut s, &mut t, b"\x1b[?1049h");
+        assert_eq!(t.active, ActiveScreen::Alternate);
+        feed(&mut s, &mut t, b"\x1b[2J\x1b[HTUI CONTENT");
+        assert_eq!(row_text(&t, 0), "TUI CONTENT");
+        feed(&mut s, &mut t, b"\x1b[?1049l");
+        assert_eq!(t.active, ActiveScreen::Primary);
+        assert_eq!(row_text(&t, 0), "shell line");
+        assert_eq!(row_text(&t, 1), "$");
+        // Cursor restored to the shell prompt position.
+        assert_eq!(t.screen().cursor.y, 1);
+        assert_eq!(t.screen().cursor.x, 2);
+    }
+
+    #[test]
+    fn decset_modes_apply() {
+        let (mut s, mut t) = term(10, 4);
+        feed(&mut s, &mut t, b"\x1b[?1h\x1b[?2004h\x1b[?25l");
+        assert!(t.modes.get(Mode::CursorKeys));
+        assert!(t.modes.get(Mode::BracketedPaste));
+        assert!(!t.modes.get(Mode::CursorVisible));
+        feed(&mut s, &mut t, b"\x1b[?1l\x1b[?25h");
+        assert!(!t.modes.get(Mode::CursorKeys));
+        assert!(t.modes.get(Mode::CursorVisible));
+    }
+
+    #[test]
+    fn linefeed_below_scroll_region_does_not_scroll_it() {
+        let (mut s, mut t) = term(10, 5);
+        // Region rows 1-3 (1-based), status on row 5.
+        feed(&mut s, &mut t, b"\x1b[1;3r");
+        feed(&mut s, &mut t, b"\x1b[1;1Htop");
+        feed(&mut s, &mut t, b"\x1b[5;1Hstatus");
+        // LF at the last row, below the region: cursor pinned, no scroll.
+        feed(&mut s, &mut t, b"\n");
+        assert_eq!(row_text(&t, 0), "top");
+        assert_eq!(row_text(&t, 4), "status");
+        assert_eq!(t.screen().cursor.y, 4);
+    }
+
+    #[test]
+    fn scroll_region_scrolls_inside_only() {
+        let (mut s, mut t) = term(10, 4);
+        feed(&mut s, &mut t, b"\x1b[1;2r");
+        feed(&mut s, &mut t, b"\x1b[1;1Haaa\r\nbbb");
+        feed(&mut s, &mut t, b"\x1b[4;1Hbot");
+        feed(&mut s, &mut t, b"\x1b[2;1H\n");
+        assert_eq!(row_text(&t, 0), "bbb");
+        assert_eq!(row_text(&t, 1), "");
+        assert_eq!(row_text(&t, 3), "bot");
+        // Ghostty behavior: a full-width region anchored at row 0 feeds
+        // scrollback even when a bottom margin exists.
+        assert_eq!(t.screen().scrollback.len(), 1);
+        assert_eq!(t.screen().scrollback[0].text(), "aaa");
+    }
+
+    #[test]
+    fn sgr_truecolor_and_reset() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, b"\x1b[1;38;2;10;20;30mX\x1b[0mY");
+        let cell_x = t.screen().row(0).cell(0).unwrap().clone();
+        assert_eq!(cell_x.style.fg_color, StyleColor::Rgb(Rgb::new(10, 20, 30)));
+        assert!(cell_x.style.flags.has(StyleFlags::BOLD));
+        let cell_y = t.screen().row(0).cell(1).unwrap();
+        assert!(cell_y.style.is_default());
+    }
+
+    #[test]
+    fn undercurl_colon_form() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, b"\x1b[4:3mX");
+        let cell = t.screen().row(0).cell(0).unwrap();
+        assert_eq!(cell.style.flags.underline(), crate::term::style::Underline::Curly);
+        assert!(!cell.style.flags.has(StyleFlags::ITALIC));
+    }
+
+    #[test]
+    fn dsr_cpr_reply() {
+        let (mut s, mut t) = term(80, 24);
+        feed(&mut s, &mut t, b"\x1b[12;34H\x1b[6n");
+        assert_eq!(t.take_outbound(), b"\x1b[12;34R".to_vec());
+    }
+
+    #[test]
+    fn da1_reply() {
+        let (mut s, mut t) = term(80, 24);
+        feed(&mut s, &mut t, b"\x1b[c");
+        assert_eq!(t.take_outbound(), b"\x1b[?62;22c".to_vec());
+    }
+
+    #[test]
+    fn osc_title_and_events() {
+        let (mut s, mut t) = term(80, 24);
+        feed(&mut s, &mut t, b"\x1b]2;hello world\x07");
+        assert_eq!(t.title, "hello world");
+        assert!(t.take_events().contains(&TermEvent::TitleChanged("hello world".into())));
+    }
+
+    #[test]
+    fn wide_char_occupies_two_cells() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, "漢x".as_bytes());
+        let row = t.screen().row(0);
+        assert_eq!(row.cell(0).unwrap().content, crate::term::page::CellContent::WideChar('漢'));
+        assert_eq!(row.cell(1).unwrap().content, crate::term::page::CellContent::WideTail);
+        assert_eq!(row.cell(2).unwrap().content.primary(), Some('x'));
+    }
+
+    #[test]
+    fn wide_char_at_margin_wraps_with_spacer() {
+        let (mut s, mut t) = term(5, 3);
+        feed(&mut s, &mut t, "abcd漢".as_bytes());
+        let row0 = t.screen().row(0);
+        assert_eq!(row0.cell(4).unwrap().content, crate::term::page::CellContent::WideSpacerHead);
+        assert!(row0.wrapped);
+        assert_eq!(t.screen().row(1).cell(0).unwrap().content, crate::term::page::CellContent::WideChar('漢'));
+    }
+
+    #[test]
+    fn combining_attaches_without_2027() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, "e\u{0301}".as_bytes());
+        let cell = t.screen().row(0).cell(0).unwrap();
+        match &cell.content {
+            crate::term::page::CellContent::Cluster(c) => {
+                assert_eq!(c.cps, vec!['e', '\u{0301}']);
+                assert_eq!(c.width, 1);
+            }
+            other => panic!("expected cluster, got {:?}", other),
+        }
+        assert_eq!(t.screen().cursor.x, 1);
+    }
+
+    #[test]
+    fn dec_special_graphics() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, b"\x1b(0qx\x1b(Bq");
+        let row = t.screen().row(0);
+        assert_eq!(row.cell(0).unwrap().content.primary(), Some('─'));
+        assert_eq!(row.cell(1).unwrap().content.primary(), Some('│'));
+        assert_eq!(row.cell(2).unwrap().content.primary(), Some('q'));
+    }
+
+    #[test]
+    fn ris_resets_everything() {
+        let (mut s, mut t) = term(10, 4);
+        feed(&mut s, &mut t, b"\x1b[31mhello\x1b[?1049h\x1b[2;3r");
+        feed(&mut s, &mut t, b"\x1bc");
+        assert_eq!(t.active, ActiveScreen::Primary);
+        assert_eq!(row_text(&t, 0), "");
+        assert!(t.screen().cursor.style.is_default());
+        assert_eq!(t.screen().scroll_top, 0);
+        assert_eq!(t.screen().scroll_bottom, 3);
+    }
+
+    #[test]
+    fn scrollback_grows_and_reflows() {
+        let (mut s, mut t) = term(10, 3);
+        for i in 0..10 {
+            feed(&mut s, &mut t, format!("line{}\r\n", i).as_bytes());
+        }
+        assert!(t.primary.scrollback.len() >= 7);
+        assert_eq!(row_text(&t, 2), "");
+        // Width shrink keeps content through reflow.
+        t.resize(4, 3);
+        let all: Vec<String> = (0..t.primary.scrollback.len()).map(|i| t.primary.scrollback[i].text()).collect();
+        assert!(all.iter().any(|l| l == "line"));
+    }
+
+    #[test]
+    fn kitty_keyboard_stack() {
+        let (mut s, mut t) = term(10, 3);
+        feed(&mut s, &mut t, b"\x1b[>1u");
+        assert_eq!(t.kitty_flags(), 1);
+        feed(&mut s, &mut t, b"\x1b[?u");
+        assert_eq!(t.take_outbound(), b"\x1b[?1u");
+        feed(&mut s, &mut t, b"\x1b[<1u");
+        assert_eq!(t.kitty_flags(), 0);
+    }
+
+    #[test]
+    fn cursor_up_down_clamps_to_region() {
+        let (mut s, mut t) = term(10, 6);
+        feed(&mut s, &mut t, b"\x1b[2;4r\x1b[3;1H");
+        // Cursor inside region: CUU clamps at region top.
+        feed(&mut s, &mut t, b"\x1b[9A");
+        assert_eq!(t.screen().cursor.y, 1);
+        feed(&mut s, &mut t, b"\x1b[9B");
+        assert_eq!(t.screen().cursor.y, 3);
+    }
+
+    #[test]
+    fn origin_mode_cursor_addressing() {
+        let (mut s, mut t) = term(10, 6);
+        feed(&mut s, &mut t, b"\x1b[2;4r\x1b[?6h\x1b[1;1HX");
+        // Origin mode: home is the region's top-left.
+        assert_eq!(row_text(&t, 1), "X");
+        feed(&mut s, &mut t, b"\x1b[6n");
+        assert_eq!(t.take_outbound(), b"\x1b[1;2R".to_vec());
+    }
+
+    #[test]
+    fn erase_line_uses_bg_and_clears_wrap() {
+        let (mut s, mut t) = term(6, 3);
+        feed(&mut s, &mut t, b"abcdef");
+        assert!(t.screen().row(0).wrapped || t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"\x1b[1;3H\x1b[41m\x1b[K");
+        let row = t.screen().row(0);
+        assert!(!row.wrapped);
+        assert_eq!(row.text(), "ab");
+        let erased = row.cell(4).unwrap();
+        assert_eq!(erased.style.bg_color, StyleColor::Palette(1));
+    }
+
+    #[test]
+    fn insert_delete_chars_respect_margins() {
+        let (mut s, mut t) = term(10, 3);
+        feed(&mut s, &mut t, b"abcdefghij\x1b[1;3H\x1b[2@");
+        assert_eq!(row_text(&t, 0), "ab  cdefgh");
+        feed(&mut s, &mut t, b"\x1b[1;1H\x1b[2P");
+        assert_eq!(row_text(&t, 0), "  cdefgh");
+    }
+
+    #[test]
+    fn rep_repeats_previous_char() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, b"a\x1b[3b");
+        assert_eq!(row_text(&t, 0), "aaaa");
+    }
+
+    #[test]
+    fn decrqm_reports() {
+        let (mut s, mut t) = term(10, 2);
+        feed(&mut s, &mut t, b"\x1b[?2004h\x1b[?2004$p");
+        assert_eq!(t.take_outbound(), b"\x1b[?2004;1$y".to_vec());
+        feed(&mut s, &mut t, b"\x1b[?2026$p");
+        assert_eq!(t.take_outbound(), b"\x1b[?2026;2$y".to_vec());
+    }
+
+    #[test]
+    fn osc_color_query_echoes_terminator() {
+        let (mut s, mut t) = term(10, 2);
+        t.default_bg = Rgb::new(0x11, 0x22, 0x33);
+        feed(&mut s, &mut t, b"\x1b]11;?\x07");
+        assert_eq!(t.take_outbound(), b"\x1b]11;rgb:1111/2222/3333\x07".to_vec());
+        feed(&mut s, &mut t, b"\x1b]11;?\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1b]11;rgb:1111/2222/3333\x1b\\".to_vec());
+    }
+
+    /// Unit contract: `SU` (`CSI S`) and `SD` (`CSI T`) preserve `cursor.pending_wrap`.
+    #[test]
+    fn scroll_up_and_down_preserve_pending_wrap() {
+        let (mut s, mut t) = term(4, 3);
+        feed(&mut s, &mut t, b"abcd");
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"\x1b[1S");
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"\x1b[1T");
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"X");
+        assert_eq!(row_text(&t, 1), "X");
+    }
+
+    /// Unit contract: `HT`/`CHT` stop at `right_margin` and `CBT` stops at `left_margin` only
+    /// under `DECOM`, both preserving `pending_wrap`.
+    #[test]
+    fn horizontal_tab_and_back_respect_margins_and_preserve_pending_wrap() {
+        let (mut s, mut t) = term(20, 4);
+        feed(&mut s, &mut t, b"\x1b[?69h\x1b[4;14s\x1b[1;14H");
+        // Write at right_margin to set pending_wrap, then HT must not move or clear pending_wrap.
+        feed(&mut s, &mut t, b"a");
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"\t");
+        assert_eq!(t.screen().cursor.x, 13);
+        assert!(t.screen().cursor.pending_wrap);
+        // Without DECOM, CBT can cross left_margin to col 0; with DECOM it stops at left_margin.
+        feed(&mut s, &mut t, b"\x1b[2Z");
+        assert_eq!(t.screen().cursor.x, 0);
+        feed(&mut s, &mut t, b"\x1b[?6h\x1b[1;10H\x1b[3Z");
+        assert_eq!(t.screen().cursor.x, 3);
+    }
+
+    /// Unit contract: `BS`/`CUB` without reverse wrap stops at `left_margin` when inside margins.
+    #[test]
+    fn cursor_left_without_reverse_wrap_stops_at_left_margin() {
+        let (mut s, mut t) = term(12, 3);
+        feed(&mut s, &mut t, b"\x1b[?69h\x1b[4;10s\x1b[1;6H\x1b[5D");
+        assert_eq!(t.screen().cursor.x, 3);
+        // Starting left of left_margin clamps to col 0.
+        feed(&mut s, &mut t, b"\x1b[1;2H\x1b[5D");
+        assert_eq!(t.screen().cursor.x, 0);
+    }
+
+    /// Unit contract: `DECSET/DECRST 1049` updates mode bit (observable via DECRQM), copies
+    /// primary cursor into alternate on entry, shares margins, and unconditionally restores cursor
+    /// on exit even if already on primary.
+    #[test]
+    fn decset_1049_sets_mode_bit_copies_cursor_and_unconditionally_restores() {
+        let (mut s, mut t) = term(10, 4);
+        feed(&mut s, &mut t, b"\x1b[3;6H\x1b[?1049h\x1b[?1049$p");
+        assert_eq!(t.take_outbound(), b"\x1b[?1049;1$y".to_vec());
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (5, 2));
+        feed(&mut s, &mut t, b"\x1b[?1049l\x1b[?1049$p");
+        assert_eq!(t.take_outbound(), b"\x1b[?1049;2$y".to_vec());
+        // Already on primary: `?1049l` still restores saved cursor.
+        feed(&mut s, &mut t, b"\x1b[1;1H\x1b[?1049l");
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (5, 2));
+    }
+
+    /// Unit contract: `DECSTR` (`CSI ! p`) preserves `pending_wrap` and any active OSC 8 link.
+    #[test]
+    fn decstr_soft_reset_preserves_pending_wrap_and_active_hyperlink() {
+        let (mut s, mut t) = term(4, 3);
+        feed(&mut s, &mut t, b"\x1b]8;;https://example.com\x07abcd\x1b[!p");
+        assert!(t.screen().cursor.pending_wrap);
+        feed(&mut s, &mut t, b"Z");
+        assert_eq!(row_text(&t, 1), "Z");
+        assert_eq!(t.cell_hyperlink(0, 1), Some("https://example.com"));
+    }
+
+    /// Unit contract: Insert mode (`IRM`, `CSI 4 h`) does not invoke `insert_blanks` when the
+    /// cursor is already on the last column.
+    #[test]
+    fn insert_mode_does_not_shift_at_last_column() {
+        let (mut s, mut t) = term(4, 2);
+        feed(&mut s, &mut t, b"\x1b[4habcd");
+        assert!(t.screen().cursor.pending_wrap);
+        assert_eq!(row_text(&t, 0), "abcd");
+    }
+
+    /// Unit contract: `CSI Pl ; Pr s` with parameters is ignored when `DECLRMM` (`?69`) is off
+    /// (does not act as `SCOSC`).
+    #[test]
+    fn decslrm_with_params_is_ignored_when_mode_69_is_off() {
+        let (mut s, mut t) = term(10, 4);
+        feed(&mut s, &mut t, b"\x1b[3;5H\x1b[2;8s\x1b[1;1H\x1b8");
+        // No cursor was saved because `CSI 2;8 s` had params while `?69` was off.
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (0, 0));
+    }
+
+    /// Unit contract: margin-limited scroll clears straddling wide cells' content while
+    /// preserving each cell's style and hyperlink.
+    #[test]
+    fn margin_scroll_preserves_style_and_hyperlink_on_split_wide_cells() {
+        let (mut s, mut t) = term(10, 3);
+        feed(&mut s, &mut t, b"\x1b[4:3m\x1b]8;;https://example.com\x07\x1b[1;3H\xe6\x97\xa5\x1b[0m\x1b]8;;\x07");
+        // Wide char occupies cols 2..=3. Set left margin at col 3 (1-based 4) and scroll up.
+        feed(&mut s, &mut t, b"\x1b[?69h\x1b[4;9s\x1b[1S");
+        let outside = t.screen().row(0).cell(2).unwrap();
+        assert_eq!(outside.content, CellContent::Empty);
+        assert_eq!(outside.style.flags.underline(), crate::term::style::Underline::Curly);
+        assert_eq!(t.cell_hyperlink(2, 0), Some("https://example.com"));
+    }
+
+    /// Unit contract: `ECH` (`CSI X`) and `DCH` (`CSI P`) clear the row's soft-wrap flag and
+    /// any trailing `WideSpacerHead` at `cols - 1` (including its hyperlink).
+    #[test]
+    fn ech_and_dch_clear_wrapped_flag_and_trailing_spacer_head() {
+        let (mut s, mut t) = term(6, 3);
+        feed(&mut s, &mut t, b"\x1b]8;;https://example.com\x07\x1b[1;6H\xe6\x97\xa5\x1b[1;1H\x1b[1X");
+        assert!(!t.screen().row(0).wrapped);
+        assert_eq!(t.screen().row(0).cell(5).unwrap().content, CellContent::Empty);
+        assert_eq!(t.cell_hyperlink(5, 0), None);
+    }
+
+    /// Unit contract: `XTRESTORE` (`CSI ? Ps r`) runs mode side effects (such as leaving alt
+    /// screen), and `DECALN` (`ESC # 8`) resets `DECOM` (`Origin`) mode.
+    #[test]
+    fn xtrestore_invokes_mode_side_effects_and_decaln_resets_origin_mode() {
+        let (mut s, mut t) = term(10, 3);
+        feed(&mut s, &mut t, b"\x1b[?47s\x1b[?47h");
+        assert_eq!(t.active, ActiveScreen::Alternate);
+        feed(&mut s, &mut t, b"\x1b[?47r");
+        assert_eq!(t.active, ActiveScreen::Primary);
+        feed(&mut s, &mut t, b"\x1b[?6h\x1b#8");
+        assert!(!t.modes.get(Mode::Origin));
+    }
+
+    /// Unit contract: `DECXCPR` (`CSI ? 6 n`) includes page `;1` and respects `DECOM`.
+    #[test]
+    fn decxcpr_reports_page_one_and_honors_origin_mode() {
+        let (mut s, mut t) = term(10, 6);
+        feed(&mut s, &mut t, b"\x1b[3;5r\x1b[?6h\x1b[2;4H\x1b[?6n");
+        assert_eq!(t.take_outbound(), b"\x1b[?2;4;1R".to_vec());
+    }
+
+    /// Unit contract: `HPR` (`CSI a`) and `VPR` (`CSI e`) advance relative to current position,
+    /// stopping at screen edges without `DECOM` or scrolling margins under `DECOM`.
+    #[test]
+    fn hpr_and_vpr_clamp_to_screen_or_origin_margins() {
+        let (mut s, mut t) = term(10, 6);
+        feed(&mut s, &mut t, b"\x1b[2;4r\x1b[2;1H\x1b[5e");
+        // Without DECOM, VPR crosses scroll_bottom to the bottom of the screen.
+        assert_eq!(t.screen().cursor.y, 5);
+        feed(&mut s, &mut t, b"\x1b[?6h\x1b[1;1H\x1b[5e");
+        // Under DECOM, VPR stops at scroll_bottom.
+        assert_eq!(t.screen().cursor.y, 3);
+    }
+
+    /// Unit contract: printing while `pending_wrap` is set and `DECAWM` (`?7`) is off clears
+    /// `pending_wrap` without wrapping (so a subsequent `?7h` does not retroactively wrap).
+    #[test]
+    fn print_consumes_pending_wrap_when_decawm_is_off() {
+        let (mut s, mut t) = term(4, 3);
+        feed(&mut s, &mut t, b"abcd\x1b[?7lX");
+        // Printing 'X' at col 3 with ?7l overwrites col 3 and consumes pending_wrap, then sets it
+        // again at col 3; verify with a narrower right margin where cursor is not on the edge.
+        assert_eq!(row_text(&t, 0), "abcX");
+        assert_eq!(row_text(&t, 1), "");
+        // Moving cursor right of a margin via ?7l: set pending_wrap on col 3, turn ?7l, then print
+        // wide char (which does not fit at col 3 with ?7l and returns without resetting wrap) vs
+        // printing a narrow char with a 2-col right margin then turning ?7h.
+        let (mut s, mut t) = term(6, 3);
+        feed(&mut s, &mut t, b"\x1b[?69h\x1b[1;3sabc");
+        assert!(t.screen().cursor.pending_wrap);
+        // Disable wraparound and widen right margin: printing 'X' must consume pending_wrap
+        // instead of leaving it pending and must advance to col 3.
+        feed(&mut s, &mut t, b"\x1b[?7l\x1b[?69lX");
+        assert!(!t.screen().cursor.pending_wrap);
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (3, 0));
+        assert_eq!(row_text(&t, 0), "abX");
+    }
+
+    /// Unit contract: Insert mode (`IRM`, `CSI 4 h`) does not shift or clobber a non-blank
+    /// neighbor when printing at the last column (verifies strict `< cols` guard).
+    #[test]
+    fn insert_mode_does_not_shift_nonblank_neighbor_at_last_column() {
+        let (mut s, mut t) = term(4, 2);
+        // Write a wide char at cols 2..=3, put cursor on col 3 (WideTail), turn on IRM, and
+        // turn off wraparound; printing 'X' at col 3 with `< cols` skips insert_blanks so
+        // `pending_wrap` behavior and writeCell splitting follow Ghostty, and on a wide glyph
+        // at col 3 with `?7l`, skipping `insert_blanks` preserves cols 2..=3 untouched.
+        feed(&mut s, &mut t, b"ab\xe6\x97\xa5\x1b[1;4H\x1b[?7l\x1b[4h\xe6\x97\xa5");
+        assert_eq!(row_text(&t, 0), "ab\u{65e5}");
+    }
+
+    /// Unit contract: sending `DECSET 1049` a second time while already on the alternate screen
+    /// overwrites the alternate saved cursor, and primary + alternate share scroll margins.
+    #[test]
+    fn decset_1049_double_enter_saves_alt_cursor_and_shares_margins() {
+        let (mut s, mut t) = term(10, 6);
+        feed(&mut s, &mut t, b"\x1b[2;5r\x1b[?69h\x1b[2;8s\x1b[3;4H\x1b[?1049h");
+        // Margins carried into alternate screen.
+        assert_eq!((t.screen().scroll_top, t.screen().scroll_bottom), (1, 4));
+        assert_eq!((t.screen().left_margin, t.screen().right_margin), (1, 7));
+        // Move inside alternate screen and re-enter ?1049h: must save alternate's cursor (5, 3).
+        feed(&mut s, &mut t, b"\x1b[4;6H\x1b[?1049h\x1b[1;1H\x1b8");
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (5, 3));
+        // Changing margins on alternate carries back to primary on ?1049l.
+        feed(&mut s, &mut t, b"\x1b[3;6r\x1b[?1049l");
+        assert_eq!((t.screen().scroll_top, t.screen().scroll_bottom), (2, 5));
+    }
+
+    /// Unit contract: `CHA` (`CSI G`) and `VPA` (`CSI d`) clamp both axes to scrolling margins
+    /// and offset columns by `left_margin` under `DECOM` (`?6h`).
+    #[test]
+    fn cha_and_vpa_offset_and_clamp_under_decom_with_left_right_margins() {
+        let (mut s, mut t) = term(12, 6);
+        feed(&mut s, &mut t, b"\x1b[2;5r\x1b[?69h\x1b[3;8s\x1b[?6h");
+        // Under DECOM, CHA 2 lands at left_margin (2) + 1 = col 3; CHA 99 clamps to right_margin (7).
+        feed(&mut s, &mut t, b"\x1b[2G");
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (3, 1));
+        feed(&mut s, &mut t, b"\x1b[99G");
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (7, 1));
+        // VPA 2 lands at scroll_top (1) + 1 = row 2, preserving col inside margins.
+        feed(&mut s, &mut t, b"\x1b[2d");
+        assert_eq!((t.screen().cursor.x, t.screen().cursor.y), (7, 2));
+    }
+
+    /// Unit contract (security): `DECRQSS` never echoes untrusted payload bytes (e.g. newlines)
+    /// back to the PTY, and answers `$qm`, `$qr`, `$qs`, `$q q` accurately.
+    #[test]
+    fn decrqss_never_echoes_untrusted_payload_and_answers_valid_queries() {
+        let (mut s, mut t) = term(40, 12);
+        // Hostile multi-byte payload with embedded newlines: must emit nothing (CVE-2008-2383 class).
+        feed(&mut s, &mut t, b"\x1bP$q\nid\n\x1b\\");
+        assert_eq!(t.take_outbound(), b"");
+        // Unknown 1-2 byte selector: fixed invalid reply, zero payload echoed.
+        feed(&mut s, &mut t, b"\x1bP$q!!\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP0$r\x1b\\");
+        // Valid selectors: SGR, DECSTBM, DECSLRM, DECSCUSR.
+        feed(&mut s, &mut t, b"\x1b[1;31m\x1bP$qm\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP1$r0;1;31m\x1b\\");
+        feed(&mut s, &mut t, b"\x1b[2;10r\x1bP$qr\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP1$r2;10r\x1b\\");
+        feed(&mut s, &mut t, b"\x1bP$qs\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP0$r\x1b\\");
+        feed(&mut s, &mut t, b"\x1b[?69h\x1b[3;20s\x1bP$qs\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP1$r3;20s\x1b\\");
+        feed(&mut s, &mut t, b"\x1b[5 q\x1bP$q q\x1b\\");
+        assert_eq!(t.take_outbound(), b"\x1bP1$r5 q\x1b\\");
+    }
+
+    /// Unit contract: geometric hyperlink GC threshold grows with live URIs so streams with many
+    /// distinct OSC 8 links do not trigger per-link full-history scans.
+    #[test]
+    fn hyperlink_gc_threshold_scales_geometrically() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(40, 10, 2_000);
+        for i in 0..1_500usize {
+            let line = format!("\x1b]8;;https://example.com/{i}\x07x\x1b]8;;\x07\r\n");
+            s.process(line.as_bytes(), &mut t);
+        }
+        // After ~1,500 live links, threshold must have grown geometrically past the initial 512.
+        assert!(t.hyperlink_gc_threshold >= 1_500);
+        assert_eq!(t.hyperlinks.len(), 1_500);
+    }
+}

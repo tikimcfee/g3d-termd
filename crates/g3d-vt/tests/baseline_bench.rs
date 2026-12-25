@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use g3d_vt::{Cell, CellContent, Row, Stream, Style, Terminal};
+use g3d_vt::{Cell, RowMeta, Stream, Style, Terminal};
 
 // ---------------------------------------------------------------------------
 // Thread-local counting allocator (safe under multi-threaded `cargo test`)
@@ -167,16 +167,19 @@ fn history_load(lines: u32) -> Vec<u8> {
     b.into_bytes()
 }
 
-/// Baseline benchmark: measures Stage 1 `g3d-vt` struct sizes, steady-state parse throughput and
-/// allocation rates across 5 representative workloads, and scrollback memory + reflow timings.
+/// Stage 2 benchmark & structural assertions: measures struct sizes (`Cell == 8 B`,
+/// `RowMeta == 16 B`), steady-state parse throughput and zero-allocation rates across 5
+/// representative workloads (`sb=0` and full-ring `sb=500`), and 5k-line scrollback heap
+/// (`<= 1,100 B/row`) + reflow timings.
 #[test]
-fn stage1_parse_alloc_and_reflow_baseline() {
+fn stage2_parse_alloc_and_reflow_baseline() {
+    assert_eq!(std::mem::size_of::<Cell>(), 8, "S1: Cell must be 8 bytes");
+    assert_eq!(std::mem::size_of::<RowMeta>(), 16, "RowMeta must be 16 bytes");
     println!(
-        "g3d-vt sizes: Cell={} B, CellContent={} B, Style={} B, Row={} B",
+        "g3d-vt sizes: Cell={} B, RowMeta={} B, Style={} B",
         std::mem::size_of::<Cell>(),
-        std::mem::size_of::<CellContent>(),
+        std::mem::size_of::<RowMeta>(),
         std::mem::size_of::<Style>(),
-        std::mem::size_of::<Row>(),
     );
 
     let loads: [(&str, Vec<u8>); 5] = [
@@ -192,17 +195,24 @@ fn stage1_parse_alloc_and_reflow_baseline() {
             let mut term = Terminal::with_scrollback(COLS, ROWS, sb_lines);
             term.passive = true;
             let mut stream = Stream::new();
-            // Warm up until the scrollback ring is full (steady-state eviction path, not growth).
+            // Warm up until the scrollback ring and page side-tables are at steady state.
             stream.process(payload, &mut term);
             if sb_lines > 0 && *name != "redraw" {
-                while term.screen().scrollback.len() < sb_lines {
+                while term.screen().scrollback_len() < sb_lines {
                     stream.process(payload, &mut term);
                 }
+                // One extra pass after hitting cap primes `recycled_page` and page side-tables.
+                stream.process(payload, &mut term);
                 assert_eq!(
-                    term.screen().scrollback.len(),
+                    term.screen().scrollback_len(),
                     sb_lines,
                     "{name}: scrollback ring must be full before steady-state measurement"
                 );
+            } else if *name == "unicode" || *name == "sgr" {
+                // Prime single-page cluster/style compaction arenas to steady-state capacity.
+                for _ in 0..5 {
+                    stream.process(payload, &mut term);
+                }
             }
 
             let trials = 5u32;
@@ -225,10 +235,8 @@ fn stage1_parse_alloc_and_reflow_baseline() {
                 allocs_per_mb,
                 bytes_per_mb,
             );
-            // Sanity: steady-state zero-scrollback plain ASCII must not allocate per line.
-            if *name == "plain" && sb_lines == 0 {
-                assert_eq!(allocs, 0, "steady-state sb=0 plain ASCII feed should be zero-alloc");
-            }
+            // Stage 2 promise: steady-state feeding allocates ZERO times across all 5 workloads.
+            assert_eq!(allocs, 0, "steady-state {name} ({sb_label}) feed must be zero-alloc");
         }
     }
 
@@ -241,15 +249,20 @@ fn stage1_parse_alloc_and_reflow_baseline() {
         let t0 = Instant::now();
         stream.process(black_box(&hist), &mut term);
         let feed_t = t0.elapsed();
-        let sb_rows = term.screen().scrollback.len();
+        let sb_rows = term.screen().scrollback_len();
         (term, sb_rows, feed_t)
     });
     assert!(sb_rows > 5_000, "wrapped 5k history should produce >5k scrollback rows");
+    let bytes_per_row = live_bytes as f64 / sb_rows.max(1) as f64;
     println!(
         "baseline memory 5k lines: {:.2} MB live heap, {sb_rows} sb rows ({:.0} B/row), feed {:.1} MB/s",
         live_bytes as f64 / 1e6,
-        live_bytes as f64 / sb_rows.max(1) as f64,
+        bytes_per_row,
         hist.len() as f64 / 1e6 / feed_t.as_secs_f64().max(1e-9),
+    );
+    assert!(
+        bytes_per_row <= 1_100.0,
+        "Stage 2 target: 5k-line history heap must be <= 1,100 B/row, got {bytes_per_row:.0} B/row"
     );
     let mut timings = Vec::new();
     for &(c, r) in &[(80usize, 40usize), (120, 40), (200, 50), (120, 40)] {

@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use g3d_vt::term::page::{CellContent, Row};
+use g3d_vt::term::page::WideTag;
 use g3d_vt::term::style::{Style, StyleColor, StyleFlags, Underline};
 use g3d_vt::{ActiveScreen, Mode as G3dMode, Stream, Terminal as G3dTerminal};
 
@@ -399,11 +399,11 @@ impl G3dHarness {
     }
 
     fn scrollback_rows(&self) -> usize {
-        self.term.screen().scrollback.len()
+        self.term.screen().scrollback_len()
     }
 
-    fn scrollback_row_text(&self, sb_y: usize, cols: u16) -> String {
-        row_plain_text(&self.term.screen().scrollback[sb_y], cols)
+    fn scrollback_row_text(&self, sb_y: usize, _cols: u16) -> String {
+        self.term.screen().scrollback_row(sb_y).text()
     }
 
     fn snapshot(&self, cols: u16, rows: u16) -> NormSnapshot {
@@ -411,36 +411,32 @@ impl G3dHarness {
         let mut grid = Vec::with_capacity(usize::from(rows));
         let mut wrapped = Vec::with_capacity(usize::from(rows));
         for y in 0..usize::from(rows) {
-            let row = sc.row(y);
-            wrapped.push(row.wrapped);
+            let rv = sc.viewport_row(y);
+            wrapped.push(rv.wrapped());
+            let cells = rv.cells();
             let mut row_cells = Vec::with_capacity(usize::from(cols));
-            for x in 0..usize::from(cols) {
-                let norm = match row.cell(x) {
-                    None => NormCell { text: String::new(), width: 1, style: NormStyle::default(), hyperlink: None },
-                    Some(cell) => {
-                        let style = g3d_style(&cell.style);
-                        let hyperlink = self.term.cell_hyperlink(x, y).map(str::to_owned);
-                        match &cell.content {
-                            CellContent::Empty | CellContent::WideSpacerHead => {
-                                NormCell { text: String::new(), width: 1, style, hyperlink }
-                            }
-                            CellContent::WideTail => {
-                                let (prev_style, prev_link) = row_cells
-                                    .last()
-                                    .filter(|c: &&NormCell| c.width == 2)
-                                    .map_or_else(|| (style, hyperlink), |c| (c.style, c.hyperlink.clone()));
-                                NormCell { text: String::new(), width: 0, style: prev_style, hyperlink: prev_link }
-                            }
-                            CellContent::Char(ch) => {
-                                let text = if *ch == ' ' { String::new() } else { ch.to_string() };
-                                NormCell { text, width: 1, style, hyperlink }
-                            }
-                            CellContent::WideChar(ch) => NormCell { text: ch.to_string(), width: 2, style, hyperlink },
-                            CellContent::Cluster(cl) => {
-                                let text: String = cl.cps.iter().collect();
-                                NormCell { text, width: cl.width, style, hyperlink }
-                            }
-                        }
+            for (x, &cell) in cells.iter().enumerate().take(usize::from(cols)) {
+                let style = g3d_style(&rv.style(cell.style_id));
+                let hyperlink = self.term.hyperlink_uri(rv.hyperlink_id(x)).map(str::to_owned);
+                let norm = match cell.wide_tag() {
+                    WideTag::WideTail => {
+                        let (prev_style, prev_link) = row_cells
+                            .last()
+                            .filter(|c: &&NormCell| c.width == 2)
+                            .map_or_else(|| (style, hyperlink), |c| (c.style, c.hyperlink.clone()));
+                        NormCell { text: String::new(), width: 0, style: prev_style, hyperlink: prev_link }
+                    }
+                    WideTag::WideSpacerHead => NormCell { text: String::new(), width: 1, style, hyperlink },
+                    WideTag::Narrow | WideTag::Wide => {
+                        let width = cell.width();
+                        let text = if let Some(cl) = rv.cluster(cell.content) {
+                            cl.to_owned()
+                        } else if let Some(ch) = cell.scalar() {
+                            if ch == ' ' { String::new() } else { ch.to_string() }
+                        } else {
+                            String::new()
+                        };
+                        NormCell { text, width, style, hyperlink }
                     }
                 };
                 row_cells.push(norm);
@@ -474,19 +470,6 @@ impl G3dHarness {
             modes,
         }
     }
-}
-
-fn row_plain_text(row: &Row, cols: u16) -> String {
-    let mut s = String::new();
-    for x in 0..usize::from(cols) {
-        match row.cell(x).map(|c| &c.content) {
-            None | Some(CellContent::Empty | CellContent::WideSpacerHead) => s.push(' '),
-            Some(CellContent::WideTail) => {}
-            Some(CellContent::Char(ch) | CellContent::WideChar(ch)) => s.push(*ch),
-            Some(CellContent::Cluster(cl)) => s.extend(cl.cps.iter()),
-        }
-    }
-    s.trim_end().to_string()
 }
 
 fn g3d_color(c: StyleColor) -> NormColor {
@@ -1071,6 +1054,44 @@ fn random_resize_and_reflow_sequences_match_libghostty() {
         }
     }
     assert!(failures.is_empty(), "random resize/reflow mismatches:\n{}", failures.join("\n"));
+
+    // Also verify `R1` (`max_scrollback = 0` primary reflow shrinking both cols & rows) and
+    // `R2` (cursor scrolled off top while `pending_wrap` is set -> advances to `(1, 0)`).
+    {
+        let mut g3d = G3dHarness::new(40, 6, 0);
+        let mut gh = GhosttyHarness::new(40, 6, 0);
+        let payload = b"abcdefghijklmnopqrstuvwxyz0123456789ABCDE\r\n";
+        g3d.feed(payload);
+        gh.feed(payload);
+        g3d.resize(7, 2);
+        gh.resize(7, 2);
+        assert_eq!(
+            diff_snapshots(&g3d.snapshot(7, 2), &gh.snapshot(7, 2)),
+            None,
+            "R1: sb=0 primary shrink cols+rows diverged from libghostty"
+        );
+    }
+    {
+        let mut g3d = G3dHarness::new(40, 12, 10_000);
+        let mut gh = GhosttyHarness::new(40, 12, 10_000_000);
+        let mut payload = String::new();
+        for i in 0..12 {
+            let _ = write!(payload, "line{i:02}\r\n");
+        }
+        payload.push_str("\x1b[4;1H");
+        for _ in 0..40 {
+            payload.push('X');
+        }
+        g3d.feed(payload.as_bytes());
+        gh.feed(payload.as_bytes());
+        g3d.resize(40, 5);
+        gh.resize(40, 5);
+        assert_eq!(
+            diff_snapshots(&g3d.snapshot(40, 5), &gh.snapshot(40, 5)),
+            None,
+            "R2: off-top cursor with pending_wrap diverged from libghostty"
+        );
+    }
 }
 
 /// Differential oracle: extended modes (`?45`/`?1045` reverse wrap, `?47`/`?1047`/`?1048`/`?1049`,

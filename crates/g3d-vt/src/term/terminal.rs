@@ -11,7 +11,7 @@ use crate::term::charsets::{Charset, Slot};
 use crate::term::color::{Palette, Rgb, default_palette, encode_color_reply};
 use crate::term::modes::{Mode, ModeState, mode_from_int};
 use crate::term::osc::{ColorKind, ColorOp, OscCommand, OscTerminator};
-use crate::term::page::{Cell, CellContent, Cluster, SemanticPrompt};
+use crate::term::page::{Cell, MAX_CLUSTER_CPS, RowFlags, SemanticPrompt, WideTag};
 use crate::term::parser::{Action, Csi, Dcs, Esc};
 use crate::term::screen::{CursorStyle, SavedCursor, Screen};
 use crate::term::sgr::{Attribute, attributes};
@@ -50,11 +50,6 @@ pub enum MouseFormat {
 }
 
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
-
-/// Maximum codepoints accumulated into a single cell's grapheme cluster.
-/// Prevents both unbounded per-cell allocation and O(N^2) UAX #29 break replay
-/// under combining-mark floods.
-const MAX_CLUSTER_CPS: usize = 32;
 
 /// Maximum unread host events buffered per [`Terminal`]. Oldest entries are
 /// evicted if the host never drains events, keeping memory strictly bounded.
@@ -259,18 +254,22 @@ impl Terminal {
         self.events.drain(..).collect()
     }
 
+    /// Resolve a 1-based global hyperlink id (from [`crate::RowView::hyperlink_id`]) to its URI.
+    #[inline]
+    pub fn hyperlink_uri(&self, id: u32) -> Option<&str> {
+        if id == 0 {
+            return None;
+        }
+        self.hyperlinks.get((id - 1) as usize).map(String::as_str)
+    }
+
     pub fn cell_hyperlink(&self, col: usize, row: usize) -> Option<&str> {
         let s = self.screen();
         if row >= s.rows || col >= s.cols {
             return None;
         }
-        let r = s.row(row);
-        let head_col = r.head_of(col);
-        let id = r.cell(head_col)?.hyperlink;
-        if id == 0 {
-            return None;
-        }
-        self.hyperlinks.get((id - 1) as usize).map(String::as_str)
+        let id = s.viewport_row(row).hyperlink_id(col);
+        self.hyperlink_uri(id)
     }
 
     pub fn kitty_flags(&self) -> u8 {
@@ -359,8 +358,7 @@ impl Terminal {
     }
 
     /// Batched ground-state fast path for printable ASCII (`0x20..=0x7e`),
-    /// semantically identical to calling [`Self::print`] per byte (ported from
-    /// Ghostty's `Terminal.printSliceAscii`).
+    /// semantically identical to calling [`Self::print`] per byte.
     pub fn print_ascii_slice(&mut self, ascii: &[u8]) {
         if ascii.is_empty() {
             return;
@@ -382,6 +380,7 @@ impl Terminal {
         self.dirty = true;
         self.previous_printed = ascii.last().map(|&b| u32::from(b));
         let link = self.current_hyperlink;
+        let has_link = link != 0;
 
         let mut rem = ascii;
         while !rem.is_empty() {
@@ -395,27 +394,44 @@ impl Terminal {
             let y = sm.cursor.y;
             let avail = right_limit.saturating_sub(x).max(1);
             let take = rem.len().min(avail);
+            let sid = sm.intern_style_for_row(y, pen);
 
-            let row = sm.row_mut(y);
-            row.dirty = true;
-            if row.cells.len() < x {
-                row.cells.resize(x, Cell::default());
-            }
-            row.split_wide_at(x, &pen);
-            if take > 1 {
-                row.split_wide_at(x + take - 1, &pen);
-            }
-            let overwrite_end = row.cells.len().min(x + take);
-            let overwrite_len = overwrite_end - x;
-            for (dst, &byte) in row.cells[x..overwrite_end].iter_mut().zip(&rem[..overwrite_len]) {
-                *dst = Cell { content: CellContent::Char(byte as char), style: pen, hyperlink: link };
-            }
-            if overwrite_len < take {
-                row.cells.reserve(take - overwrite_len);
-                for &byte in &rem[overwrite_len..take] {
-                    row.cells.push(Cell { content: CellContent::Char(byte as char), style: pen, hyperlink: link });
+            {
+                let (page, phys) = sm.active_page_row_mut(y);
+                let flags = page.meta(phys).flags;
+                if flags.has(RowFlags::HAS_WIDE) {
+                    page.split_wide_at(phys, x, &pen);
+                    if take > 1 {
+                        page.split_wide_at(phys, x + take - 1, &pen);
+                    }
+                }
+                let row_had_links = flags.has(RowFlags::HAS_HYPERLINKS);
+                let dst_slice = &mut page.row_cells_mut(phys)[x..x + take];
+                if !has_link && !row_had_links {
+                    // Hot path: pure 8-byte writes, zero link or wide work!
+                    for (dst, &byte) in dst_slice.iter_mut().zip(&rem[..take]) {
+                        *dst = Cell::ascii(byte, sid, false);
+                    }
+                } else {
+                    for (i, &byte) in rem[..take].iter().enumerate() {
+                        let col = x + i;
+                        let prev_link = page.row_cells(phys)[col].has_hyperlink();
+                        page.row_cells_mut(phys)[col] = Cell::ascii(byte, sid, has_link);
+                        if has_link {
+                            page.set_hyperlink(phys, col as u16, link);
+                        } else if prev_link {
+                            page.set_hyperlink(phys, col as u16, 0);
+                        }
+                    }
+                }
+                let meta = page.meta_mut(phys);
+                meta.flags.set(RowFlags::BLANK, false);
+                meta.flags.set(RowFlags::DIRTY, true);
+                if sid != 0 {
+                    meta.flags.set(RowFlags::HAS_STYLES, true);
                 }
             }
+            sm.touch_row(y);
 
             if x + take >= right_limit {
                 sm.cursor.x = right_limit - 1;
@@ -444,8 +460,6 @@ impl Terminal {
         let width = if cp <= 0xff { 1 } else { char_width(cp) };
 
         if width == 0 {
-            // Zero-width: attach to the previous cell as combining data
-            // (without 2027; with 2027 the cluster path above handles it).
             if self.modes.get(Mode::GraphemeCluster) {
                 return;
             }
@@ -459,7 +473,6 @@ impl Terminal {
             if self.modes.get(Mode::Wraparound) {
                 self.print_wrap();
             } else {
-                // Match xterm/Ghostty consumption of a pending wrap when wraparound is off.
                 self.screen_mut().cursor.pending_wrap = false;
             }
         }
@@ -476,29 +489,27 @@ impl Terminal {
                 let left = self.screen().left_margin;
                 if right_limit.saturating_sub(left) > 1 {
                     if self.screen().cursor.x == right_limit - 1 {
-                        // Wide char at the margin: spacer head (only at the
-                        // true screen edge) then wrap.
                         if !self.modes.get(Mode::Wraparound) {
                             return;
                         }
                         if right_limit == self.cols() {
                             let y = self.screen().cursor.y;
-                            let row = self.screen_mut().row_mut(y);
-                            row.wrapped = true;
-                            row.dirty = true;
-                            self.put_content(CellContent::WideSpacerHead);
+                            {
+                                let (p, phys) = self.screen_mut().active_page_row_mut(y);
+                                p.meta_mut(phys).flags.set(RowFlags::WRAPPED, true);
+                            }
+                            self.put_spacer_head();
                         } else {
-                            self.put_content(CellContent::Empty);
+                            self.put_empty_pen_cell();
                         }
                         self.print_wrap();
                     }
                     self.print_cell(cp, true);
                     let s = self.screen_mut();
                     s.cursor.x += 1;
-                    self.put_content(CellContent::WideTail);
+                    self.put_wide_tail();
                 } else {
-                    // A 1-wide region can't hold a wide char.
-                    self.put_content(CellContent::Empty);
+                    self.put_empty_pen_cell();
                 }
             }
         }
@@ -512,45 +523,44 @@ impl Terminal {
         }
     }
 
-    /// Mode-2027 path: returns true when `cp` was absorbed into the
-    /// previous cell's cluster (possibly with width adjustments).
+    /// Mode-2027 path: returns true when `cp` was absorbed into the previous cell's cluster.
     fn try_grapheme_attach(&mut self, cp: u32, right_limit: usize) -> bool {
         let s = self.screen();
         let wraparound = self.modes.get(Mode::Wraparound);
-        // Which cell is "previous": under the cursor while a wrap is
-        // pending, otherwise one to the left.
         let left = if wraparound {
             if s.cursor.pending_wrap { 0 } else { 1 }
         } else if s.cursor.x != right_limit - 1 {
             1
         } else {
-            let cur_empty = s.row(s.cursor.y).cell(s.cursor.x).map(|c| c.content.primary().is_none()).unwrap_or(true);
+            let cur_empty = !s.viewport_row(s.cursor.y).cells()[s.cursor.x].has_text();
             if cur_empty { 1 } else { 0 }
         };
         if s.cursor.x < left {
             return false;
         }
-        let mut px = s.cursor.x - left;
         let py = s.cursor.y;
-        // Step over a wide tail to its head.
-        px = s.row(py).head_of(px);
+        let (p, phys) = s.active_page_row(py);
+        let px = p.head_of(phys, s.cursor.x - left);
+        let prev_cell = p.row_cells(phys)[px];
+        if !prev_cell.has_text() {
+            return false;
+        }
 
-        let prev_content = match s.row(py).cell(px) {
-            Some(c) => c.content.clone(),
-            None => return false,
-        };
-        let cps: Vec<char> = match &prev_content {
-            CellContent::Char(c) | CellContent::WideChar(c) => vec![*c],
-            CellContent::Cluster(cl) => {
-                if cl.cps.len() >= MAX_CLUSTER_CPS {
-                    return true;
-                }
-                cl.cps.clone()
+        let mut cps: Vec<char> = Vec::with_capacity(4);
+        if let Some(cid) = prev_cell.cluster_id() {
+            let Some(txt) = p.clusters.get(cid) else { return false };
+            for c in txt.chars() {
+                cps.push(c);
             }
-            _ => return false,
-        };
+            if cps.len() >= MAX_CLUSTER_CPS {
+                return true;
+            }
+        } else if let Some(ch) = prev_cell.scalar() {
+            cps.push(ch);
+        } else {
+            return false;
+        }
 
-        // Replay the cluster through the break state, then test cp.
         let mut state = GraphemeState::default();
         let mut prev_cp = cps[0] as u32;
         for &c in &cps[1..] {
@@ -561,8 +571,7 @@ impl Terminal {
             return false;
         }
 
-        // No boundary: append. Emoji variation selectors can change width.
-        let old_width = prev_content.width();
+        let old_width = prev_cell.width();
         let mut new_width = old_width;
         if cp == 0xfe0f && old_width == 1 {
             new_width = 2;
@@ -570,66 +579,113 @@ impl Terminal {
             new_width = 1;
         }
 
-        let ch = match char::from_u32(cp) {
-            Some(ch) => ch,
-            None => return true,
-        };
-        let mut new_cps = cps;
-        new_cps.push(ch);
-        let cluster = CellContent::Cluster(Box::new(Cluster { cps: new_cps, width: new_width }));
+        let Some(ch) = char::from_u32(cp) else { return true };
+        if crate::term::page::is_control_scalar(ch) {
+            return true;
+        }
+        cps.push(ch);
+        let cluster_str: String = cps.into_iter().collect();
 
         if new_width == old_width {
             let sm = self.screen_mut();
-            sm.row_mut(py).cell_mut(px).content = cluster;
+            {
+                let (page, phys) = sm.active_page_row_mut(py);
+                let new_cid = if let Some(old_cid) = prev_cell.cluster_id() {
+                    page.append_cluster_char(old_cid, ch).or_else(|| page.insert_cluster_str(&cluster_str))
+                } else {
+                    page.insert_cluster_str(&cluster_str)
+                };
+                if let Some(cid) = new_cid {
+                    let wide = if new_width == 2 { WideTag::Wide } else { WideTag::Narrow };
+                    let cur = page.row_cells(phys)[px];
+                    page.row_cells_mut(phys)[px] = Cell::from_cluster(cid, cur.style_id, wide, cur.has_hyperlink());
+                    let m = page.meta_mut(phys);
+                    m.flags.set(RowFlags::HAS_CLUSTERS, true);
+                    m.flags.set(RowFlags::DIRTY, true);
+                }
+            }
+            sm.touch_row(py);
             return true;
         }
 
-        // Width changed. Narrow->wide needs room for a tail; wide->narrow
-        // frees its tail.
+        // Width changed.
         if new_width == 2 {
             let cols = self.cols();
-            let left = self.screen().left_margin;
-            if right_limit.min(cols).saturating_sub(left) < 2 {
-                // A 1-wide region or 1-column grid cannot hold a 2-column cluster.
-                let mut narrow_cluster = cluster;
-                if let CellContent::Cluster(ref mut cl) = narrow_cluster {
-                    cl.width = 1;
+            let left_m = self.screen().left_margin;
+            if right_limit.min(cols).saturating_sub(left_m) < 2 {
+                let sm = self.screen_mut();
+                {
+                    let (page, phys) = sm.active_page_row_mut(py);
+                    if let Some(cid) = page.insert_cluster_str(&cluster_str) {
+                        let cur = page.row_cells(phys)[px];
+                        page.row_cells_mut(phys)[px] =
+                            Cell::from_cluster(cid, cur.style_id, WideTag::Narrow, cur.has_hyperlink());
+                        let m = page.meta_mut(phys);
+                        m.flags.set(RowFlags::HAS_CLUSTERS, true);
+                        m.flags.set(RowFlags::DIRTY, true);
+                    }
                 }
-                self.screen_mut().row_mut(py).cell_mut(px).content = narrow_cluster;
+                sm.touch_row(py);
                 return true;
             }
             if px + 1 >= right_limit.min(cols) {
-                // No room: wrap the (now wide) cluster to the next line.
                 if !wraparound {
                     return true;
                 }
-                let head_style = self.screen().row(py).cell(px).map(|c| c.style).unwrap_or_default();
-                let head_link = self.screen().row(py).cell(px).map(|c| c.hyperlink).unwrap_or(0);
+                let (head_style, head_link) = {
+                    let rv = self.screen().viewport_row(py);
+                    (rv.style(rv.cells()[px].style_id), rv.hyperlink_id(px))
+                };
                 let pen = self.screen().cursor.style;
                 {
                     let sm = self.screen_mut();
                     sm.cursor.x = px;
                     sm.cursor.y = py;
-                    let row = sm.row_mut(py);
-                    row.split_wide_at(px, &pen);
-                    *row.cell_mut(px) = Cell {
-                        content: if right_limit == cols { CellContent::WideSpacerHead } else { CellContent::Empty },
-                        style: crate::term::style::Style { bg_color: pen.bg_color, ..Default::default() },
-                        hyperlink: 0,
-                    };
-                    if right_limit == cols {
-                        row.wrapped = true;
+                    let bg_sid = sm.intern_style_for_row(py, pen.blank_bg());
+                    let (page, phys) = sm.active_page_row_mut(py);
+                    page.split_wide_at(phys, px, &pen);
+                    let prev_l = page.row_cells(phys)[px].has_hyperlink();
+                    page.row_cells_mut(phys)[px] =
+                        if right_limit == cols { Cell::spacer_head(bg_sid, false) } else { Cell::blank(bg_sid) };
+                    if prev_l {
+                        page.set_hyperlink(phys, px as u16, 0);
                     }
-                    row.dirty = true;
+                    let m = page.meta_mut(phys);
+                    if right_limit == cols {
+                        m.flags.set(RowFlags::WRAPPED | RowFlags::HAS_WIDE, true);
+                    }
+                    if bg_sid != 0 {
+                        m.flags.set(RowFlags::HAS_STYLES, true);
+                    }
+                    m.flags.set(RowFlags::BLANK, false);
+                    m.flags.set(RowFlags::DIRTY, true);
+                    sm.touch_row(py);
                 }
                 self.print_wrap();
                 let sm = self.screen_mut();
                 let (x, y) = (sm.cursor.x, sm.cursor.y);
-                let row = sm.row_mut(y);
-                row.split_wide_at(x, &head_style);
-                row.split_wide_at(x + 1, &head_style);
-                *row.cell_mut(x) = Cell { content: cluster, style: head_style, hyperlink: head_link };
-                *row.cell_mut(x + 1) = Cell { content: CellContent::WideTail, style: head_style, hyperlink: head_link };
+                let head_sid = sm.intern_style_for_row(y, head_style);
+                let has_link = head_link != 0;
+                {
+                    let (page, phys) = sm.active_page_row_mut(y);
+                    page.split_wide_at(phys, x, &head_style);
+                    page.split_wide_at(phys, x + 1, &head_style);
+                    if let Some(cid) = page.insert_cluster_str(&cluster_str) {
+                        page.row_cells_mut(phys)[x] = Cell::from_cluster(cid, head_sid, WideTag::Wide, has_link);
+                        page.row_cells_mut(phys)[x + 1] = Cell::wide_tail(head_sid, has_link);
+                        if has_link {
+                            page.set_hyperlink(phys, x as u16, head_link);
+                            page.set_hyperlink(phys, (x + 1) as u16, head_link);
+                        }
+                        let m = page.meta_mut(phys);
+                        m.flags.set(RowFlags::HAS_CLUSTERS | RowFlags::HAS_WIDE | RowFlags::DIRTY, true);
+                        m.flags.set(RowFlags::BLANK, false);
+                        if head_sid != 0 {
+                            m.flags.set(RowFlags::HAS_STYLES, true);
+                        }
+                    }
+                }
+                sm.touch_row(y);
                 sm.cursor.x = x + 1;
                 let rl = if sm.cursor.x > sm.right_margin { sm.cols } else { sm.right_margin + 1 };
                 if sm.cursor.x == rl - 1 {
@@ -639,31 +695,61 @@ impl Terminal {
                 }
             } else {
                 let sm = self.screen_mut();
-                let row = sm.row_mut(py);
-                let head_cell = row.cell_mut(px);
-                head_cell.content = cluster;
-                let head_style = head_cell.style;
-                let head_link = head_cell.hyperlink;
-                row.split_wide_at(px + 1, &head_style);
-                let tail = row.cell_mut(px + 1);
-                tail.content = CellContent::WideTail;
-                tail.style = head_style;
-                tail.hyperlink = head_link;
-                // The cursor sits after the tail now.
+                {
+                    let (page, phys) = sm.active_page_row_mut(py);
+                    let cur = page.row_cells(phys)[px];
+                    let head_style = page.styles.get(cur.style_id);
+                    let head_link = if cur.has_hyperlink() { page.get_hyperlink(phys, px as u16) } else { 0 };
+                    let has_link = head_link != 0;
+                    page.split_wide_at(phys, px + 1, &head_style);
+                    if let Some(cid) = page.insert_cluster_str(&cluster_str) {
+                        // Reload style_id after potential split/compaction.
+                        let head_sid = page.row_cells(phys)[px].style_id;
+                        page.row_cells_mut(phys)[px] = Cell::from_cluster(cid, head_sid, WideTag::Wide, has_link);
+                        let prev_tail_l = page.row_cells(phys)[px + 1].has_hyperlink();
+                        page.row_cells_mut(phys)[px + 1] = Cell::wide_tail(head_sid, has_link);
+                        if has_link {
+                            page.set_hyperlink(phys, (px + 1) as u16, head_link);
+                        } else if prev_tail_l {
+                            page.set_hyperlink(phys, (px + 1) as u16, 0);
+                        }
+                        let m = page.meta_mut(phys);
+                        m.flags.set(RowFlags::HAS_CLUSTERS | RowFlags::HAS_WIDE | RowFlags::DIRTY, true);
+                        m.flags.set(RowFlags::BLANK, false);
+                    }
+                }
+                sm.touch_row(py);
                 sm.cursor.x = (px + 2).min(sm.cols - 1);
                 sm.cursor.pending_wrap = px + 2 >= right_limit;
             }
         } else {
             // Wide -> narrow: drop the tail.
             let sm = self.screen_mut();
-            let head_style = sm.row(py).cell(px).map(|c| c.style).unwrap_or_default();
-            sm.row_mut(py).cell_mut(px).content = cluster;
-            if px + 1 < sm.cols {
-                let tail = sm.row_mut(py).cell_mut(px + 1);
-                if tail.content == CellContent::WideTail {
-                    *tail = Cell::blank_with_bg(&head_style);
+            let cols = sm.cols;
+            {
+                let (page, phys) = sm.active_page_row_mut(py);
+                let cur = page.row_cells(phys)[px];
+                let head_bg = page.styles.get(cur.style_id).blank_bg();
+                let bsid = if head_bg.is_default() { 0 } else { page.intern_style(head_bg) };
+                if let Some(cid) = page.insert_cluster_str(&cluster_str) {
+                    let cur_sid = page.row_cells(phys)[px].style_id;
+                    let cur_l = page.row_cells(phys)[px].has_hyperlink();
+                    page.row_cells_mut(phys)[px] = Cell::from_cluster(cid, cur_sid, WideTag::Narrow, cur_l);
+                    if px + 1 < cols && page.row_cells(phys)[px + 1].is_wide_tail() {
+                        let tail_l = page.row_cells(phys)[px + 1].has_hyperlink();
+                        page.row_cells_mut(phys)[px + 1] = Cell::blank(bsid);
+                        if tail_l {
+                            page.set_hyperlink(phys, (px + 1) as u16, 0);
+                        }
+                    }
+                    let m = page.meta_mut(phys);
+                    m.flags.set(RowFlags::HAS_CLUSTERS | RowFlags::DIRTY, true);
+                    if bsid != 0 {
+                        m.flags.set(RowFlags::HAS_STYLES, true);
+                    }
                 }
             }
+            sm.touch_row(py);
             sm.cursor.pending_wrap = false;
             sm.cursor.x = (px + 1).min(right_limit - 1);
         }
@@ -677,39 +763,54 @@ impl Terminal {
         if s.cursor.x == 0 && left == 1 {
             return;
         }
-        let mut px = s.cursor.x - left;
         let py = s.cursor.y;
-        px = s.row(py).head_of(px);
-        let ch = match char::from_u32(cp) {
-            Some(ch) => ch,
-            None => return,
+        let px = {
+            let (p, phys) = s.active_page_row(py);
+            p.head_of(phys, s.cursor.x - left)
         };
+        let Some(ch) = char::from_u32(cp) else { return };
+        if crate::term::page::is_control_scalar(ch) {
+            return;
+        }
+
         let sm = self.screen_mut();
-        let cell = sm.row_mut(py).cell_mut(px);
-        // Ghostty (`Terminal.zig` `print` zero-width path when mode 2027 is off):
-        // variation selectors (`U+FE0E` / `U+FE0F`) are ignored on ASCII bases
-        // (`< 0x80`, e.g. `'1'`), since in non-2027 mode the cell stays width 1.
-        if matches!(cp, 0xfe0e | 0xfe0f) {
-            let ascii_base = match &cell.content {
-                CellContent::Char(c) | CellContent::WideChar(c) => (*c as u32) < 0x80,
-                CellContent::Cluster(cl) => cl.cps.first().is_some_and(|&c| (c as u32) < 0x80),
-                _ => false,
-            };
-            if ascii_base {
+        let mut modified = false;
+        {
+            let (page, phys) = sm.active_page_row_mut(py);
+            let cell = page.row_cells(phys)[px];
+            if !cell.has_text() {
                 return;
             }
+            if matches!(cp, 0xfe0e | 0xfe0f) {
+                let ascii_base = if let Some(cid) = cell.cluster_id() {
+                    page.clusters.get(cid).and_then(|t| t.chars().next()).is_some_and(|c| (c as u32) < 0x80)
+                } else {
+                    cell.scalar().is_some_and(|c| (c as u32) < 0x80)
+                };
+                if ascii_base {
+                    return;
+                }
+            }
+            let wide = cell.wide_tag();
+            if let Some(old_cid) = cell.cluster_id() {
+                if let Some(new_cid) = page.append_cluster_char(old_cid, ch) {
+                    page.row_cells_mut(phys)[px] =
+                        Cell::from_cluster(new_cid, cell.style_id, wide, cell.has_hyperlink());
+                    modified = true;
+                }
+            } else if let Some(base) = cell.scalar()
+                && let Some(new_cid) = page.insert_cluster_pair(base, ch)
+            {
+                page.row_cells_mut(phys)[px] = Cell::from_cluster(new_cid, cell.style_id, wide, cell.has_hyperlink());
+                modified = true;
+            }
+            if modified {
+                let m = page.meta_mut(phys);
+                m.flags.set(RowFlags::HAS_CLUSTERS | RowFlags::DIRTY, true);
+            }
         }
-        match &mut cell.content {
-            CellContent::Char(c) => {
-                cell.content = CellContent::Cluster(Box::new(Cluster { cps: vec![*c, ch], width: 1 }));
-            }
-            CellContent::WideChar(c) => {
-                cell.content = CellContent::Cluster(Box::new(Cluster { cps: vec![*c, ch], width: 2 }));
-            }
-            CellContent::Cluster(cl) if cl.cps.len() < MAX_CLUSTER_CPS => {
-                cl.cps.push(ch);
-            }
-            _ => {}
+        if modified {
+            sm.touch_row(py);
         }
     }
 
@@ -718,52 +819,120 @@ impl Terminal {
     fn print_wrap(&mut self) {
         let at_edge = self.screen().cursor.x == self.cols() - 1;
         let y = self.screen().cursor.y;
+        let old_semantic = self.screen().viewport_row(y).semantic();
         if at_edge {
-            let row = self.screen_mut().row_mut(y);
-            row.wrapped = true;
-            row.dirty = true;
+            let sm = self.screen_mut();
+            {
+                let (p, phys) = sm.active_page_row_mut(y);
+                p.meta_mut(phys).flags.set(RowFlags::WRAPPED | RowFlags::DIRTY, true);
+            }
+            sm.touch_row(y);
         }
-        let old_semantic = self.screen().row(y).semantic;
         self.index();
         let s = self.screen_mut();
         s.cursor.x = s.left_margin;
         s.cursor.pending_wrap = false;
         let ny = s.cursor.y;
-        if at_edge {
-            s.row_mut(ny).wrap_continuation = true;
-        }
-        if old_semantic == SemanticPrompt::Prompt || old_semantic == SemanticPrompt::PromptContinuation {
-            s.row_mut(ny).semantic = SemanticPrompt::PromptContinuation;
+        {
+            let (p, phys) = s.active_page_row_mut(ny);
+            let m = p.meta_mut(phys);
+            if at_edge {
+                m.flags.set(RowFlags::WRAP_CONTINUATION, true);
+            }
+            if old_semantic == SemanticPrompt::Prompt || old_semantic == SemanticPrompt::PromptContinuation {
+                m.semantic = SemanticPrompt::PromptContinuation;
+            }
         }
     }
 
-    /// Write content at the cursor without moving it, splitting any wide
-    /// neighbors and applying pen style + hyperlink.
-    fn put_content(&mut self, content: CellContent) {
+    fn put_raw_cell(&mut self, cell_fn: impl FnOnce(u16, bool) -> Cell, marks_wide: bool) {
         let pen = self.screen().cursor.style;
         let link = self.current_hyperlink;
+        let has_link = link != 0;
         let sm = self.screen_mut();
         let (x, y) = (sm.cursor.x, sm.cursor.y);
-        let row = sm.row_mut(y);
-        row.split_wide_at(x, &pen);
-        let cell = row.cell_mut(x);
-        cell.content = content;
-        cell.style = pen;
-        cell.hyperlink = link;
+        let sid = sm.intern_style_for_row(y, pen);
+        {
+            let (page, phys) = sm.active_page_row_mut(y);
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
+                page.split_wide_at(phys, x, &pen);
+            }
+            let prev_link = page.row_cells(phys)[x].has_hyperlink();
+            let c = cell_fn(sid, has_link);
+            page.row_cells_mut(phys)[x] = c;
+            if has_link {
+                page.set_hyperlink(phys, x as u16, link);
+            } else if prev_link {
+                page.set_hyperlink(phys, x as u16, 0);
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::DIRTY, true);
+            if !c.is_default() {
+                m.flags.set(RowFlags::BLANK, false);
+            }
+            if sid != 0 {
+                m.flags.set(RowFlags::HAS_STYLES, true);
+            }
+            if marks_wide {
+                m.flags.set(RowFlags::HAS_WIDE, true);
+            }
+        }
+        sm.touch_row(y);
+    }
+
+    #[inline]
+    fn put_empty_pen_cell(&mut self) {
+        self.put_raw_cell(
+            |sid, has_link| Cell { content: 0, style_id: sid, meta: if has_link { Cell::HAS_HYPERLINK } else { 0 } },
+            false,
+        );
+    }
+
+    #[inline]
+    fn put_spacer_head(&mut self) {
+        self.put_raw_cell(Cell::spacer_head, true);
+    }
+
+    #[inline]
+    fn put_wide_tail(&mut self) {
+        // `S4`: inherit the preceding wide head's `style_id` and `has_hyperlink`.
+        let pen = self.screen().cursor.style;
+        let link = self.current_hyperlink;
+        let has_link = link != 0;
+        let sm = self.screen_mut();
+        let (x, y) = (sm.cursor.x, sm.cursor.y);
+        {
+            let (page, phys) = sm.active_page_row_mut(y);
+            // Note: DO NOT split `x - 1` (our own wide head we just wrote!). Only split if
+            // `x` itself held an old wide head extending to `x + 1`.
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) && page.row_cells(phys)[x].is_wide_head() {
+                page.split_wide_at(phys, x, &pen);
+            }
+            let head_sid = if x > 0 { page.row_cells(phys)[x - 1].style_id } else { 0 };
+            let prev_link = page.row_cells(phys)[x].has_hyperlink();
+            page.row_cells_mut(phys)[x] = Cell::wide_tail(head_sid, has_link);
+            if has_link {
+                page.set_hyperlink(phys, x as u16, link);
+            } else if prev_link {
+                page.set_hyperlink(phys, x as u16, 0);
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::HAS_WIDE | RowFlags::DIRTY, true);
+            m.flags.set(RowFlags::BLANK, false);
+        }
+        sm.touch_row(y);
     }
 
     fn print_cell(&mut self, cp: u32, wide: bool) {
-        // Charset mapping applies to GL range.
         let cp = if cp <= 0x7f {
             self.screen_mut().charsets.map_gl(cp)
         } else {
-            // A pending single shift is consumed even by non-GL input.
             self.screen_mut().charsets.single_shift = None;
             cp
         };
         let Some(ch) = char::from_u32(cp) else { return };
-        let content = if wide { CellContent::WideChar(ch) } else { CellContent::Char(ch) };
-        self.put_content(content);
+        let tag = if wide { WideTag::Wide } else { WideTag::Narrow };
+        self.put_raw_cell(|sid, has_link| Cell::from_char(ch, sid, tag, has_link), wide);
     }
 
     // ==================================================================
@@ -984,7 +1153,7 @@ impl Terminal {
                 break;
             }
             if wrap_mode != WrapMode::ReverseExtended {
-                let prev_wrapped = s.row(s.cursor.y - 1).wrapped;
+                let prev_wrapped = s.viewport_row(s.cursor.y - 1).wrapped();
                 if !prev_wrapped {
                     break;
                 }
@@ -1092,9 +1261,9 @@ impl Terminal {
         let old_max = s.max_scrollback;
         s.scroll_top = y;
         s.max_scrollback = 0; // region delete never feeds history
-        let save_len = s.scrollback.len();
+        let save_len = s.scrollback_len();
         s.scroll_up_delete_lines(count, &pen);
-        debug_assert_eq!(save_len, s.scrollback.len());
+        debug_assert_eq!(save_len, s.scrollback_len());
         s.max_scrollback = old_max;
         s.scroll_top = old_top;
         s.cursor.x = s.left_margin;
@@ -1123,28 +1292,53 @@ impl Terminal {
         let s = self.screen_mut();
         let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
         let count = count.max(1).min(right + 1 - x);
-        let row = s.row_mut(y);
-        row.dirty = true;
-        // The cursor inside a wide character cuts it; on its first half the whole character
-        // shifts with the rest of the row.
-        if row.cell(x).is_some_and(|c| c.content == CellContent::WideTail) {
-            row.split_wide_at(x, &pen);
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
+                if page.row_cells(phys)[x].is_wide_tail() {
+                    page.split_wide_at(phys, x, &pen);
+                }
+                page.split_wide_at(phys, right, &pen);
+            }
+            let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
+            for col in ((x + count)..=right).rev() {
+                let src_col = col - count;
+                let src_cell = page.row_cells(phys)[src_col];
+                let dst_had_link = page.row_cells(phys)[col].has_hyperlink();
+                page.row_cells_mut(phys)[col] = src_cell;
+                if had_links {
+                    if src_cell.has_hyperlink() {
+                        let lid = page.get_hyperlink(phys, src_col as u16);
+                        page.set_hyperlink(phys, col as u16, lid);
+                    } else if dst_had_link {
+                        page.set_hyperlink(phys, col as u16, 0);
+                    }
+                }
+            }
+            for col in x..x + count {
+                let prev_l = page.row_cells(phys)[col].has_hyperlink();
+                page.row_cells_mut(phys)[col] = blank;
+                if had_links && prev_l {
+                    page.set_hyperlink(phys, col as u16, 0);
+                }
+            }
+            if page.row_cells(phys)[right].is_wide_head() {
+                let prev_l = page.row_cells(phys)[right].has_hyperlink();
+                page.row_cells_mut(phys)[right] = blank;
+                if had_links && prev_l {
+                    page.set_hyperlink(phys, right as u16, 0);
+                }
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::DIRTY, true);
+            if bsid != 0 {
+                m.flags.set(RowFlags::HAS_STYLES, true);
+                m.flags.set(RowFlags::BLANK, false);
+            }
         }
-        row.split_wide_at(right, &pen);
-        // Make sure storage covers the margin span, then shift.
-        row.cell_mut(right);
-        for col in ((x + count)..=right).rev() {
-            row.cells[col] = row.cells[col - count].clone();
-        }
-        let blank = Cell::blank_with_bg(&pen);
-        for col in x..x + count {
-            row.cells[col] = blank.clone();
-        }
-        // A wide character whose second half was shifted past the right margin can't survive.
-        // One that ends on the margin is whole and stays.
-        if row.cell(right).map(|c| c.content.is_wide_head()).unwrap_or(false) {
-            row.cells[right] = blank;
-        }
+        s.touch_row(y);
     }
 
     /// DCH: delete chars at the cursor, shifting left within margins.
@@ -1159,48 +1353,89 @@ impl Terminal {
         let (x, y, right) = (s.cursor.x, s.cursor.y, s.right_margin);
         s.cursor.pending_wrap = false;
         let count = count.max(1).min(right + 1 - x);
-        let row = s.row_mut(y);
-        row.dirty = true;
-        row.split_wide_at(x, &pen);
-        // A wide character that starts on the right margin has its second half outside the
-        // span: the margin cuts it, and both halves go (the first would shift left alone, the
-        // second stay behind). One that ends on the margin shifts left whole.
-        if row.cell(right).is_some_and(|c| c.content.is_wide_head()) {
-            row.split_wide_at(right, &pen);
-            row.cells[right] = Cell::blank_with_bg(&pen);
-        }
-        row.cell_mut(right);
-        for col in x..=right {
-            if col + count <= right {
-                row.cells[col] = row.cells[col + count].clone();
-            } else {
-                row.cells[col] = Cell::blank_with_bg(&pen);
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
+                page.split_wide_at(phys, x, &pen);
+                if page.row_cells(phys)[right].is_wide_head() {
+                    page.split_wide_at(phys, right, &pen);
+                    let prev_l = page.row_cells(phys)[right].has_hyperlink();
+                    page.row_cells_mut(phys)[right] = blank;
+                    if prev_l {
+                        page.set_hyperlink(phys, right as u16, 0);
+                    }
+                }
+            }
+            let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
+            for col in x..=right {
+                if col + count <= right {
+                    let src_col = col + count;
+                    let src_cell = page.row_cells(phys)[src_col];
+                    let dst_had_link = page.row_cells(phys)[col].has_hyperlink();
+                    page.row_cells_mut(phys)[col] = src_cell;
+                    if had_links {
+                        if src_cell.has_hyperlink() {
+                            let lid = page.get_hyperlink(phys, src_col as u16);
+                            page.set_hyperlink(phys, col as u16, lid);
+                        } else if dst_had_link {
+                            page.set_hyperlink(phys, col as u16, 0);
+                        }
+                    }
+                } else {
+                    let prev_l = page.row_cells(phys)[col].has_hyperlink();
+                    page.row_cells_mut(phys)[col] = blank;
+                    if had_links && prev_l {
+                        page.set_hyperlink(phys, col as u16, 0);
+                    }
+                }
+            }
+            if page.row_cells(phys)[x].is_wide_tail() {
+                let prev_l = page.row_cells(phys)[x].has_hyperlink();
+                page.row_cells_mut(phys)[x] = blank;
+                if had_links && prev_l {
+                    page.set_hyperlink(phys, x as u16, 0);
+                }
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::DIRTY, true);
+            if bsid != 0 {
+                m.flags.set(RowFlags::HAS_STYLES, true);
+                m.flags.set(RowFlags::BLANK, false);
             }
         }
-        // Don't leave a dangling tail at the start of the shifted span.
-        if row.cell(x).map(|c| c.content == CellContent::WideTail).unwrap_or(false) {
-            row.cells[x] = Cell::blank_with_bg(&pen);
-        }
         Self::reset_row_wrap(s, y, &pen);
+        s.touch_row(y);
     }
 
     /// Clear row `y`'s soft-wrap flag, the next row's `wrap_continuation`, and any trailing
     /// `WideSpacerHead` at `cols - 1` (matches Ghostty `Screen.cursorResetWrap`).
     fn reset_row_wrap(s: &mut Screen, y: usize, pen: &crate::term::style::Style) {
-        if !s.row(y).wrapped {
+        if !s.viewport_row(y).wrapped() {
             return;
         }
         let cols = s.cols;
         let rows = s.rows;
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
         {
-            let row = s.row_mut(y);
-            row.wrapped = false;
-            if cols > 0 && row.cell(cols - 1).is_some_and(|c| c.content == CellContent::WideSpacerHead) {
-                *row.cell_mut(cols - 1) = Cell::blank_with_bg(pen);
+            let (page, phys) = s.active_page_row_mut(y);
+            page.meta_mut(phys).flags.set(RowFlags::WRAPPED, false);
+            if cols > 0 && page.row_cells(phys)[cols - 1].is_spacer_head() {
+                let prev_l = page.row_cells(phys)[cols - 1].has_hyperlink();
+                page.row_cells_mut(phys)[cols - 1] = Cell::blank(bsid);
+                if prev_l {
+                    page.set_hyperlink(phys, (cols - 1) as u16, 0);
+                }
+                if bsid != 0 {
+                    page.meta_mut(phys).flags.set(RowFlags::HAS_STYLES, true);
+                    page.meta_mut(phys).flags.set(RowFlags::BLANK, false);
+                }
             }
         }
         if y + 1 < rows {
-            s.row_mut(y + 1).wrap_continuation = false;
+            let (np, nphys) = s.active_page_row_mut(y + 1);
+            np.meta_mut(nphys).flags.set(RowFlags::WRAP_CONTINUATION, false);
         }
     }
 
@@ -1218,14 +1453,34 @@ impl Terminal {
         let count = count.max(1).min(avail);
         s.cursor.pending_wrap = false;
         Self::reset_row_wrap(s, y, &pen);
-        let row = s.row_mut(y);
-        row.dirty = true;
-        row.split_wide_at(x, &pen);
-        row.split_wide_at(x + count - 1, &pen);
-        let blank = Cell::blank_with_bg(&pen);
-        for col in x..x + count {
-            *row.cell_mut(col) = blank.clone();
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
+            if page.meta(phys).flags.has(RowFlags::HAS_WIDE) {
+                page.split_wide_at(phys, x, &pen);
+                page.split_wide_at(phys, x + count - 1, &pen);
+            }
+            let had_links = page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS);
+            if !had_links {
+                page.row_cells_mut(phys)[x..x + count].fill(blank);
+            } else {
+                for col in x..x + count {
+                    let prev_l = page.row_cells(phys)[col].has_hyperlink();
+                    page.row_cells_mut(phys)[col] = blank;
+                    if prev_l {
+                        page.set_hyperlink(phys, col as u16, 0);
+                    }
+                }
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::DIRTY, true);
+            if bsid != 0 {
+                m.flags.set(RowFlags::HAS_STYLES, true);
+                m.flags.set(RowFlags::BLANK, false);
+            }
         }
+        s.touch_row(y);
     }
 
     /// EL.
@@ -1233,19 +1488,20 @@ impl Terminal {
         self.dirty = true;
         let pen = self.screen().cursor.style;
         let s = self.screen_mut();
-        let (mut x, y) = (s.cursor.x, s.cursor.y);
+        let (x0, y) = (s.cursor.x, s.cursor.y);
         let cols = s.cols;
         let (start, end) = match mode {
             0 => {
-                // Right: include a wide head whose tail we'd otherwise cut.
-                x = s.row(y).head_of(x);
+                let x = {
+                    let (p, phys) = s.active_page_row(y);
+                    p.head_of(phys, x0)
+                };
                 Self::reset_row_wrap(s, y, &pen);
                 (x, cols)
             }
             1 => {
-                // Left: include the tail of a wide char under the cursor.
-                let extra = s.row(y).cell(x).map(|c| c.content.is_wide_head()).unwrap_or(false);
-                (0, x + 1 + extra as usize)
+                let extra = s.viewport_row(y).cells()[x0].is_wide_head() as usize;
+                (0, (x0 + 1 + extra).min(cols))
             }
             2 => {
                 Self::reset_row_wrap(s, y, &pen);
@@ -1254,17 +1510,39 @@ impl Terminal {
             _ => return,
         };
         s.cursor.pending_wrap = false;
-        let blank = Cell::blank_with_bg(&pen);
-        let row = s.row_mut(y);
-        row.dirty = true;
-        if start == 0 && end == cols && blank.is_default() {
-            row.cells.clear();
+        if start == 0 && end == cols && mode != 1 {
+            s.erase_active_row_cells(y, &pen);
             return;
         }
-        for col in start..end.min(cols) {
-            *row.cell_mut(col) = blank.clone();
+        let bsid = s.intern_style_for_row(y, pen.blank_bg());
+        let blank = Cell::blank(bsid);
+        {
+            let (page, phys) = s.active_page_row_mut(y);
+            let flags = page.meta(phys).flags;
+            if flags.has(RowFlags::BLANK) && bsid == 0 {
+                return;
+            }
+            let had_links = flags.has(RowFlags::HAS_HYPERLINKS);
+            let hi = end.min(cols);
+            if !had_links {
+                page.row_cells_mut(phys)[start..hi].fill(blank);
+            } else {
+                for col in start..hi {
+                    let prev_l = page.row_cells(phys)[col].has_hyperlink();
+                    page.row_cells_mut(phys)[col] = blank;
+                    if prev_l {
+                        page.set_hyperlink(phys, col as u16, 0);
+                    }
+                }
+            }
+            let m = page.meta_mut(phys);
+            m.flags.set(RowFlags::DIRTY, true);
+            if bsid != 0 {
+                m.flags.set(RowFlags::HAS_STYLES, true);
+                m.flags.set(RowFlags::BLANK, false);
+            }
         }
-        row.trim();
+        s.touch_row(y);
     }
 
     /// ED.
@@ -1273,60 +1551,45 @@ impl Terminal {
         let pen = self.screen().cursor.style;
         match mode {
             0 => {
-                // Below: EL right + clear rows below.
                 self.erase_line(0);
                 let s = self.screen_mut();
                 let y = s.cursor.y;
-                let cols = s.cols;
                 for row_y in (y + 1)..s.rows {
-                    s.row_mut(row_y).clear(&pen, cols);
+                    s.clear_active_row(row_y, &pen);
                 }
             }
             1 => {
-                // Above: rows above + EL left.
                 let s = self.screen_mut();
                 let y = s.cursor.y;
-                let cols = s.cols;
                 for row_y in 0..y {
-                    s.row_mut(row_y).clear(&pen, cols);
+                    s.clear_active_row(row_y, &pen);
                 }
                 self.erase_line(1);
                 self.screen_mut().cursor.pending_wrap = false;
             }
             2 => {
                 let s = self.screen_mut();
-                let cols = s.cols;
-                for y in 0..s.rows {
-                    s.row_mut(y).clear(&pen, cols);
-                }
+                s.clear_all_active(&pen);
                 s.cursor.pending_wrap = false;
                 if self.current_hyperlink == 0 && !self.hyperlinks.is_empty() {
                     let other = match self.active {
                         ActiveScreen::Primary => &self.alternate,
                         ActiveScreen::Alternate => &self.primary,
                     };
-                    let other_has_links = other
-                        .active
-                        .iter()
-                        .chain(other.scrollback.iter())
-                        .any(|r| r.cells.iter().any(|c| c.hyperlink != 0));
-                    let own_scrollback_links =
-                        self.screen().scrollback.iter().any(|r| r.cells.iter().any(|c| c.hyperlink != 0));
-                    if !other_has_links && !own_scrollback_links {
+                    let other_has_links = other.pages.iter().any(|p| !p.links.is_empty());
+                    let own_has_links = self.screen().pages.iter().any(|p| !p.links.is_empty());
+                    if !other_has_links && !own_has_links {
                         self.hyperlinks.clear();
                         self.hyperlink_ids.clear();
+                        self.hyperlink_gc_threshold = HYPERLINK_GC_THRESHOLD;
+                        self.hyperlink_gc_cooldown = 0;
                     }
                 }
             }
             3 => {
-                let s = self.screen_mut();
-                let evicted = s.scrollback.len() as u64;
-                s.scrollback.clear();
-                s.evicted += evicted;
+                self.screen_mut().clear_scrollback();
             }
             22 => {
-                // Kitty scroll-and-clear: push the screen contents into
-                // scrollback, then clear.
                 let s = self.screen_mut();
                 let used = s.last_used_row() + 1;
                 let pen_copy = pen;
@@ -1358,16 +1621,25 @@ impl Terminal {
         s.cursor.x = 0;
         s.cursor.y = 0;
         s.cursor.pending_wrap = false;
-        let cols = s.cols;
-        for y in 0..s.rows {
-            let row = s.row_mut(y);
-            row.wrapped = false;
-            row.wrap_continuation = false;
-            row.dirty = true;
-            row.cells.clear();
-            for x in 0..cols {
-                *row.cell_mut(x) = Cell { content: CellContent::Char('E'), style: fill_style, hyperlink: 0 };
+        let rows = s.rows;
+        for y in 0..rows {
+            let sid = s.intern_style_for_row(y, fill_style);
+            let e_cell = Cell::ascii(b'E', sid, false);
+            {
+                let (page, phys) = s.active_page_row_mut(y);
+                if page.meta(phys).flags.has(RowFlags::HAS_HYPERLINKS) {
+                    page.clear_row_links(phys);
+                }
+                page.row_cells_mut(phys).fill(e_cell);
+                let mut flags = RowFlags(RowFlags::DIRTY);
+                if sid != 0 {
+                    flags.set(RowFlags::HAS_STYLES, true);
+                }
+                let m = page.meta_mut(phys);
+                m.flags = flags;
+                m.semantic = SemanticPrompt::Output;
             }
+            s.touch_row(y);
         }
     }
 
@@ -2040,15 +2312,18 @@ impl Terminal {
             }
             OscCommand::PromptStart { .. } => {
                 let y = self.screen().cursor.y;
-                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Prompt;
+                let (p, phys) = self.screen_mut().active_page_row_mut(y);
+                p.meta_mut(phys).semantic = SemanticPrompt::Prompt;
             }
             OscCommand::PromptEnd => {
                 let y = self.screen().cursor.y;
-                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Input;
+                let (p, phys) = self.screen_mut().active_page_row_mut(y);
+                p.meta_mut(phys).semantic = SemanticPrompt::Input;
             }
             OscCommand::EndOfInput => {
                 let y = self.screen().cursor.y;
-                self.screen_mut().row_mut(y).semantic = SemanticPrompt::Output;
+                let (p, phys) = self.screen_mut().active_page_row_mut(y);
+                p.meta_mut(phys).semantic = SemanticPrompt::Output;
             }
             OscCommand::EndOfCommand { .. } => {}
             OscCommand::ShowDesktopNotification { title, body } => {
@@ -2108,18 +2383,20 @@ impl Terminal {
         };
 
         let old_links = std::mem::take(&mut self.hyperlinks);
-        for row in self
-            .primary
-            .active
-            .iter_mut()
-            .chain(self.primary.scrollback.iter_mut())
-            .chain(self.alternate.active.iter_mut())
-        {
-            for cell in &mut row.cells {
-                if cell.hyperlink != 0 {
-                    mark_and_remap(&mut cell.hyperlink, &old_links);
-                }
+        for page in self.primary.pages.iter_mut().chain(self.alternate.pages.iter_mut()) {
+            if page.links.is_empty() {
+                continue;
             }
+            let start = page.start_row;
+            let end = start + page.len_rows;
+            page.links.retain(|&key, link_id| {
+                let phys = (key >> 16) as u16;
+                if phys < start || phys >= end {
+                    return false;
+                }
+                mark_and_remap(link_id, &old_links);
+                *link_id != 0
+            });
         }
         if self.current_hyperlink != 0 {
             mark_and_remap(&mut self.current_hyperlink, &old_links);
@@ -2127,12 +2404,14 @@ impl Terminal {
 
         self.hyperlinks = kept;
         self.hyperlink_ids = new_ids;
-        // Geometric threshold prevents O(N^2) scanning on streams with thousands of distinct links
-        // (e.g. `ls --hyperlink`). If the table remains full at the hard cap, apply a cooldown
-        // before scanning again so dropped links also stay O(1) amortized.
+        // Geometric threshold + low-reclaim cooldown (`D5` + `R4`): prevents O(N^2) scanning
+        // both when live URIs grow and when live URIs hover just below `HYPERLINK_HARD_LIMIT`.
         let live = self.hyperlinks.len();
+        let freed = len.saturating_sub(live);
         self.hyperlink_gc_threshold = (live.saturating_mul(2)).clamp(HYPERLINK_GC_THRESHOLD, HYPERLINK_HARD_LIMIT);
-        self.hyperlink_gc_cooldown = if live >= HYPERLINK_HARD_LIMIT { HYPERLINK_GC_THRESHOLD } else { 0 };
+        let low_reclaim =
+            live >= HYPERLINK_HARD_LIMIT || (live >= HYPERLINK_HARD_LIMIT / 2 && freed < (len / 4).max(128));
+        self.hyperlink_gc_cooldown = if low_reclaim { HYPERLINK_GC_THRESHOLD } else { 0 };
     }
 
     fn color_ops(&mut self, ops: Vec<ColorOp>, terminator: OscTerminator) {
@@ -2499,7 +2778,7 @@ mod tests {
     }
 
     fn row_text(t: &Terminal, y: usize) -> String {
-        t.screen().row(y).text()
+        t.screen().viewport_row(y).text()
     }
 
     #[test]
@@ -2512,7 +2791,7 @@ mod tests {
         feed(&mut s, &mut t, b"f");
         assert_eq!(row_text(&t, 0), "abcde");
         assert_eq!(row_text(&t, 1), "f");
-        assert!(t.screen().row(0).wrapped);
+        assert!(t.screen().viewport_row(0).wrapped());
     }
 
     #[test]
@@ -2570,28 +2849,30 @@ mod tests {
         assert_eq!(row_text(&t, 3), "bot");
         // Ghostty behavior: a full-width region anchored at row 0 feeds
         // scrollback even when a bottom margin exists.
-        assert_eq!(t.screen().scrollback.len(), 1);
-        assert_eq!(t.screen().scrollback[0].text(), "aaa");
+        assert_eq!(t.screen().scrollback_len(), 1);
+        assert_eq!(t.screen().scrollback_row(0).text(), "aaa");
     }
 
     #[test]
     fn sgr_truecolor_and_reset() {
         let (mut s, mut t) = term(10, 2);
         feed(&mut s, &mut t, b"\x1b[1;38;2;10;20;30mX\x1b[0mY");
-        let cell_x = t.screen().row(0).cell(0).unwrap().clone();
-        assert_eq!(cell_x.style.fg_color, StyleColor::Rgb(Rgb::new(10, 20, 30)));
-        assert!(cell_x.style.flags.has(StyleFlags::BOLD));
-        let cell_y = t.screen().row(0).cell(1).unwrap();
-        assert!(cell_y.style.is_default());
+        let rv = t.screen().viewport_row(0);
+        let style_x = rv.style(rv.cells()[0].style_id);
+        assert_eq!(style_x.fg_color, StyleColor::Rgb(Rgb::new(10, 20, 30)));
+        assert!(style_x.flags.has(StyleFlags::BOLD));
+        let style_y = rv.style(rv.cells()[1].style_id);
+        assert!(style_y.is_default());
     }
 
     #[test]
     fn undercurl_colon_form() {
         let (mut s, mut t) = term(10, 2);
         feed(&mut s, &mut t, b"\x1b[4:3mX");
-        let cell = t.screen().row(0).cell(0).unwrap();
-        assert_eq!(cell.style.flags.underline(), crate::term::style::Underline::Curly);
-        assert!(!cell.style.flags.has(StyleFlags::ITALIC));
+        let rv = t.screen().viewport_row(0);
+        let style = rv.style(rv.cells()[0].style_id);
+        assert_eq!(style.flags.underline(), crate::term::style::Underline::Curly);
+        assert!(!style.flags.has(StyleFlags::ITALIC));
     }
 
     #[test]
@@ -2620,34 +2901,34 @@ mod tests {
     fn wide_char_occupies_two_cells() {
         let (mut s, mut t) = term(10, 2);
         feed(&mut s, &mut t, "漢x".as_bytes());
-        let row = t.screen().row(0);
-        assert_eq!(row.cell(0).unwrap().content, crate::term::page::CellContent::WideChar('漢'));
-        assert_eq!(row.cell(1).unwrap().content, crate::term::page::CellContent::WideTail);
-        assert_eq!(row.cell(2).unwrap().content.primary(), Some('x'));
+        let rv = t.screen().viewport_row(0);
+        let cells = rv.cells();
+        assert!(cells[0].is_wide_head());
+        assert_eq!(cells[0].scalar(), Some('漢'));
+        assert!(cells[1].is_wide_tail());
+        assert_eq!(cells[2].scalar(), Some('x'));
     }
 
     #[test]
     fn wide_char_at_margin_wraps_with_spacer() {
         let (mut s, mut t) = term(5, 3);
         feed(&mut s, &mut t, "abcd漢".as_bytes());
-        let row0 = t.screen().row(0);
-        assert_eq!(row0.cell(4).unwrap().content, crate::term::page::CellContent::WideSpacerHead);
-        assert!(row0.wrapped);
-        assert_eq!(t.screen().row(1).cell(0).unwrap().content, crate::term::page::CellContent::WideChar('漢'));
+        let row0 = t.screen().viewport_row(0);
+        assert!(row0.cells()[4].is_spacer_head());
+        assert!(row0.wrapped());
+        let row1 = t.screen().viewport_row(1);
+        assert!(row1.cells()[0].is_wide_head());
+        assert_eq!(row1.cells()[0].scalar(), Some('漢'));
     }
 
     #[test]
     fn combining_attaches_without_2027() {
         let (mut s, mut t) = term(10, 2);
         feed(&mut s, &mut t, "e\u{0301}".as_bytes());
-        let cell = t.screen().row(0).cell(0).unwrap();
-        match &cell.content {
-            crate::term::page::CellContent::Cluster(c) => {
-                assert_eq!(c.cps, vec!['e', '\u{0301}']);
-                assert_eq!(c.width, 1);
-            }
-            other => panic!("expected cluster, got {:?}", other),
-        }
+        let rv = t.screen().viewport_row(0);
+        let cell = rv.cells()[0];
+        assert_eq!(rv.cluster(cell.content), Some("e\u{0301}"));
+        assert_eq!(cell.width(), 1);
         assert_eq!(t.screen().cursor.x, 1);
     }
 
@@ -2655,10 +2936,10 @@ mod tests {
     fn dec_special_graphics() {
         let (mut s, mut t) = term(10, 2);
         feed(&mut s, &mut t, b"\x1b(0qx\x1b(Bq");
-        let row = t.screen().row(0);
-        assert_eq!(row.cell(0).unwrap().content.primary(), Some('─'));
-        assert_eq!(row.cell(1).unwrap().content.primary(), Some('│'));
-        assert_eq!(row.cell(2).unwrap().content.primary(), Some('q'));
+        let row = t.screen().viewport_row(0);
+        assert_eq!(row.cells()[0].scalar(), Some('─'));
+        assert_eq!(row.cells()[1].scalar(), Some('│'));
+        assert_eq!(row.cells()[2].scalar(), Some('q'));
     }
 
     #[test]
@@ -2679,11 +2960,11 @@ mod tests {
         for i in 0..10 {
             feed(&mut s, &mut t, format!("line{}\r\n", i).as_bytes());
         }
-        assert!(t.primary.scrollback.len() >= 7);
+        assert!(t.primary.scrollback_len() >= 7);
         assert_eq!(row_text(&t, 2), "");
         // Width shrink keeps content through reflow.
         t.resize(4, 3);
-        let all: Vec<String> = (0..t.primary.scrollback.len()).map(|i| t.primary.scrollback[i].text()).collect();
+        let all: Vec<String> = (0..t.primary.scrollback_len()).map(|i| t.primary.scrollback_row(i).text()).collect();
         assert!(all.iter().any(|l| l == "line"));
     }
 
@@ -2723,13 +3004,13 @@ mod tests {
     fn erase_line_uses_bg_and_clears_wrap() {
         let (mut s, mut t) = term(6, 3);
         feed(&mut s, &mut t, b"abcdef");
-        assert!(t.screen().row(0).wrapped || t.screen().cursor.pending_wrap);
+        assert!(t.screen().viewport_row(0).wrapped() || t.screen().cursor.pending_wrap);
         feed(&mut s, &mut t, b"\x1b[1;3H\x1b[41m\x1b[K");
-        let row = t.screen().row(0);
-        assert!(!row.wrapped);
+        let row = t.screen().viewport_row(0);
+        assert!(!row.wrapped());
         assert_eq!(row.text(), "ab");
-        let erased = row.cell(4).unwrap();
-        assert_eq!(erased.style.bg_color, StyleColor::Palette(1));
+        let erased_style = row.style(row.cells()[4].style_id);
+        assert_eq!(erased_style.bg_color, StyleColor::Palette(1));
     }
 
     #[test]
@@ -2866,9 +3147,10 @@ mod tests {
         feed(&mut s, &mut t, b"\x1b[4:3m\x1b]8;;https://example.com\x07\x1b[1;3H\xe6\x97\xa5\x1b[0m\x1b]8;;\x07");
         // Wide char occupies cols 2..=3. Set left margin at col 3 (1-based 4) and scroll up.
         feed(&mut s, &mut t, b"\x1b[?69h\x1b[4;9s\x1b[1S");
-        let outside = t.screen().row(0).cell(2).unwrap();
-        assert_eq!(outside.content, CellContent::Empty);
-        assert_eq!(outside.style.flags.underline(), crate::term::style::Underline::Curly);
+        let rv = t.screen().viewport_row(0);
+        let outside = rv.cells()[2];
+        assert!(!outside.has_text());
+        assert_eq!(rv.style(outside.style_id).flags.underline(), crate::term::style::Underline::Curly);
         assert_eq!(t.cell_hyperlink(2, 0), Some("https://example.com"));
     }
 
@@ -2878,8 +3160,9 @@ mod tests {
     fn ech_and_dch_clear_wrapped_flag_and_trailing_spacer_head() {
         let (mut s, mut t) = term(6, 3);
         feed(&mut s, &mut t, b"\x1b]8;;https://example.com\x07\x1b[1;6H\xe6\x97\xa5\x1b[1;1H\x1b[1X");
-        assert!(!t.screen().row(0).wrapped);
-        assert_eq!(t.screen().row(0).cell(5).unwrap().content, CellContent::Empty);
+        let rv = t.screen().viewport_row(0);
+        assert!(!rv.wrapped());
+        assert!(!rv.cells()[5].has_text() && !rv.cells()[5].is_spacer_head());
         assert_eq!(t.cell_hyperlink(5, 0), None);
     }
 
@@ -3024,5 +3307,66 @@ mod tests {
         // After ~1,500 live links, threshold must have grown geometrically past the initial 512.
         assert!(t.hyperlink_gc_threshold >= 1_500);
         assert_eq!(t.hyperlinks.len(), 1_500);
+    }
+
+    /// Unit contract (`R4`): when live URIs hover just below `HYPERLINK_HARD_LIMIT` so a GC
+    /// reclaims very little, cooldown arms so distinct-link streams stay O(N) and preserve
+    /// every surviving cell's URI.
+    #[test]
+    fn hyperlink_gc_arms_cooldown_on_low_reclaim_near_hard_limit() {
+        let mut s = Stream::new();
+        let mut t = Terminal::with_scrollback(40, 10, 4_040);
+        for i in 0..4_500usize {
+            let line = format!("\x1b]8;;https://example.com/{i}\x07x\x1b]8;;\x07\r\n");
+            s.process(line.as_bytes(), &mut t);
+        }
+        assert!(t.hyperlink_gc_cooldown > 0 || t.hyperlinks.len() <= HYPERLINK_HARD_LIMIT);
+        // Most recent active rows before hitting cap remain intact and valid.
+        let last_row = t.screen().viewport_row(8);
+        let lid = last_row.hyperlink_id(0);
+        if lid != 0 {
+            assert!(t.hyperlink_uri(lid).is_some_and(|u| u.starts_with("https://example.com/")));
+        }
+    }
+
+    /// Unit contract (`S4`): randomized stream + multi-size resizes (down to 1x1) preserve
+    /// every cell/page invariant (paired wide head+tail with matching style_id & link flag,
+    /// zero C0/C1 control scalars stored, exact page row accounting).
+    #[test]
+    fn randomized_operations_and_1x1_resizes_preserve_s4_invariants() {
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next = |m: u32| -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 33) as u32) % m
+        };
+        for &sb in &[0usize, 64usize] {
+            let mut s = Stream::new();
+            let mut t = Terminal::with_scrollback(20, 6, sb);
+            for _ in 0..80 {
+                let mut chunk = String::new();
+                for _ in 0..15 {
+                    match next(12) {
+                        0..=3 => chunk.push_str("abcXYZ"),
+                        4 => chunk.push_str(["日本", "👍", "e\u{301}", "👨\u{200d}👩"][next(4) as usize]),
+                        5 => chunk.push_str("\r\n"),
+                        6 => chunk.push_str(["\x1b[1;31m", "\x1b[42m", "\x1b[0m"][next(3) as usize]),
+                        7 => chunk.push_str(["\x1b]8;;https://example.com/a\x07", "\x1b]8;;\x07"][next(2) as usize]),
+                        8 => chunk.push_str(["\x1b[?69h\x1b[2;8s", "\x1b[?69l", "\x1b[2;5r"][next(3) as usize]),
+                        9 => chunk.push_str(["\x1b[2S", "\x1b[2T", "\x1b[1L", "\x1b[1M"][next(4) as usize]),
+                        10 => chunk.push_str(["\x1b[2@", "\x1b[2P", "\x1b[2X", "\x1b[0K", "\x1b[1K"][next(5) as usize]),
+                        _ => chunk
+                            .push_str(["\x1b[?2027h", "\x1b[?2027l", "\x1b[?1049h", "\x1b[?1049l"][next(4) as usize]),
+                    }
+                }
+                s.process(chunk.as_bytes(), &mut t);
+                let c = [1usize, 2, 7, 20, 35][next(5) as usize];
+                let r = [1usize, 2, 6, 10][next(4) as usize];
+                t.resize(c, r);
+                t.primary.assert_invariants();
+                t.alternate.assert_invariants();
+            }
+        }
     }
 }

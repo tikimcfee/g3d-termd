@@ -1,9 +1,50 @@
-//! Byte stream -> terminal. Port of ghostty `src/terminal/stream.zig`
-//! (scalar path; the SIMD fast paths are not ported).
+//! Byte stream -> terminal with SWAR 8-byte printable-ASCII fast scanning.
 
 use crate::term::parser::{Parser, State};
 use crate::term::terminal::Terminal;
 use crate::term::utf8::Utf8Decoder;
+
+/// Scan the length of the leading printable ASCII (`0x20..=0x7E`) prefix in
+/// `bytes`, processing 8 bytes at a time via SWAR before finishing any tail.
+#[inline]
+fn scan_printable_ascii(bytes: &[u8]) -> usize {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LO_SUB: u64 = 0x2020_2020_2020_2020;
+    const HI_ADD: u64 = 0x0101_0101_0101_0101;
+
+    let mut i = 0;
+    let len = bytes.len();
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        // Every lane is in 0x20..=0x7E iff:
+        // - no lane has bit 7 set (`w & HIGH_BITS == 0`),
+        // - `w - 0x20` borrows in no lane (`(w - 0x20) & HIGH_BITS == 0`),
+        // - `w + 0x01` sets bit 7 in no lane (excludes 0x7F: `0x7F + 1 = 0x80`).
+        let bad = (w | w.wrapping_sub(LO_SUB) | w.wrapping_add(HI_ADD)) & HIGH_BITS;
+        if bad != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        if (0x20..=0x7e).contains(&b) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
 
 pub struct Stream {
     pub parser: Parser,
@@ -32,17 +73,10 @@ impl Stream {
         let len = bytes.len();
         while i < len {
             if self.parser.state == State::Ground && self.utf8.is_ground() {
-                let start = i;
-                while i < len {
-                    let b = bytes[i];
-                    if (0x20..=0x7e).contains(&b) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if i > start {
-                    terminal.print_ascii_slice(&bytes[start..i]);
+                let run = scan_printable_ascii(&bytes[i..]);
+                if run > 0 {
+                    terminal.print_ascii_slice(&bytes[i..i + run]);
+                    i += run;
                     if i >= len {
                         break;
                     }
@@ -71,9 +105,19 @@ impl Stream {
                     }
                     _ => {}
                 }
+                self.next_utf8(bytes[i], terminal);
+                i += 1;
+            } else if self.parser.state != State::Ground {
+                // Stay in tight parser loop until returning to Ground, avoiding per-byte
+                // UTF-8 / ASCII-scan checks inside CSI/SGR/OSC sequences.
+                while i < len && self.parser.state != State::Ground {
+                    self.parser.step(bytes[i], |action| terminal.dispatch(action));
+                    i += 1;
+                }
+            } else {
+                self.next_utf8(bytes[i], terminal);
+                i += 1;
             }
-            self.next(bytes[i], terminal);
-            i += 1;
         }
     }
 
@@ -102,8 +146,7 @@ impl Stream {
     }
 
     /// A decoded codepoint in ground state: C0 executes, ESC enters the
-    /// parser, UTF-8-decoded C1 is ignored (xterm behavior), the rest
-    /// prints.
+    /// parser, UTF-8-decoded C1 is ignored (xterm behavior), the rest prints.
     #[inline]
     fn handle_codepoint(&mut self, cp: u32, terminal: &mut Terminal) {
         if (cp & !0x9f) == 0 {

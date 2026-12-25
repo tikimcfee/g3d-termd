@@ -62,12 +62,11 @@ Local changes to the vendored core (`src/term/`)
      mode `2027` (`GraphemeCluster`) is off: ignore `U+FE0E`/`U+FE0F` variation
      selectors on ASCII base characters (`< 0x80`, e.g. `'1'` in `1\u{FE0F}\u{20E3}`).
 4. Hot-path performance (`page.rs`, `screen.rs`, `stream.rs`, `parser.rs`, `terminal.rs`):
-   - Added per-row `Row::dirty` + `Terminal::all_rows_dirty` so incremental
-     `Vt::fill` skips clean rows instead of re-resolving the whole grid, plus
+   - Added per-row dirty tracking, `Terminal::all_rows_dirty`,
      `Screen::pending_scroll`, `Terminal::resized_since_fill`, and
-     `Terminal::screen_switched_since_fill` so `Vt::fill` reports whole-screen
-     vs margin scroll counts and per-row in-place rewritten column spans for
-     terminal text-selection tracking.
+     `Terminal::screen_switched_since_fill` so incremental snapshot syncs skip
+     clean rows and report whole-screen vs margin scroll counts and per-row
+     in-place rewritten column spans for terminal text-selection tracking.
    - Recycled evicted `Row` buffers in full-width `scroll_up` / `scroll_down`
      via in-place `Row::clear` + `slice::rotate_left` instead of dropping and
      reallocating `Vec<Cell>` or re-marking all rows dirty on every linefeed.
@@ -90,6 +89,16 @@ Local changes to the vendored core (`src/term/`)
      style/hyperlink preservation, and `Screen::resize_reflow` (`PageList.resize` ordering,
      cursor-pinned `preserved_cursor`, `hasTextAny` trailing-blank trim, and `pending_wrap`
      advance on widen).
+6. Stage 2 packed page-ring storage, wire-aligned cell/style layout, and fast paths (`page.rs`, `screen.rs`, `style.rs`, `stream.rs`, `terminal.rs`):
+   - Replaced 40-byte inline `Cell` + per-row `Vec<Cell>` with packed 8-byte `Cell`
+     (`CLUSTER_BASE = 0x11_0000`, 16-bit page `style_id`, 2-bit `WideTag`, hyperlink/protected
+     flags), 16-byte `RowMeta` with monotonic engine `row_id`, active-area `row_gen`,
+     page-local interned `PageStyleTable`, UTF-8 `PageClusterTable`, sparse `PageLinkMap`,
+     unified `RowView` across viewport and scrollback, and a zero-alloc steady-state page ring.
+   - Aligned `StyleFlags` bit order with `g3d_wire::cells::cell_attrs`, added SWAR 8-byte
+     ASCII scanning in `Stream::process`, cached cursor `style_id`, bulk-run pin-based reflow,
+     `max_scrollback == 0` reflow retention (`R1`), off-top `pending_wrap` advance (`R2`), and
+     low-reclaim hyperlink GC cooldown (`R4`).
 
 ------------------------------------------------------------------------------
 1. Makepad (`apps/terminal/src/term`, `libs/cell_width`) — MIT License

@@ -31,7 +31,9 @@ temporary directory.
   streams, 200 chunk-split streams, PTY query replies including DECRQSS, and 400 multi-step random
   resize/reflow sequences with mid-screen cursors, erases, `DECSC`/`DECRC`, `?7l`, and `?1049h`),
   and a thread-local `CountingAlloc` steady-state parse/alloc/reflow baseline
-  (`tests/baseline_bench.rs`); `g3d-wire` decodes and re-encodes
+  (`tests/baseline_bench.rs`, asserting `Cell == 8 B`, `RowMeta == 16 B`, zero steady-state
+  allocations across `plain`/`sgr`/`redraw`/`unicode`/`wrapflood` at both `sb=0` and full-ring
+  `sb=500`, and 5k-line history heap `<= 1,100 B/row`); `g3d-wire` decodes and re-encodes
   PROTOCOL.md's hex examples byte for byte (read straight out of the spec), filters terminal
   queries split at every byte, measures a reply as the JSON it is sent as, and finds every error
   code it names in PROTOCOL.md's table for the way that code is sent; `g3d-hold`'s units (no fd of the holder's reaches a program, with

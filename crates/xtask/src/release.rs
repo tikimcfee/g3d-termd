@@ -17,6 +17,7 @@ use std::process::Command;
 use std::{fs, io};
 
 const BINS: [&str; 2] = ["g3d-termd", "g3d"];
+const ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 
 /// The places on this machine a source file can sit.
 struct Machine {
@@ -158,6 +159,58 @@ pub fn install(root: &Path, bindir: &Path) -> Result<(), String> {
     for (src, bin) in built.iter().zip(BINS) {
         replace_file(src, &bindir.join(bin))?;
         println!("installed {}", bindir.join(bin).display());
+    }
+    Ok(())
+}
+
+/// Find `zig` inside uv's `cargo-zigbuild` tool environment when `zig` is not on `PATH`.
+fn uv_zig(home: &Path) -> Option<PathBuf> {
+    let mut dirs = vec![home.join(".local/share/uv/tools/cargo-zigbuild")];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dirs.push(path),
+                Ok(kind) if kind.is_file() && path.file_name() == Some(std::ffi::OsStr::new("zig")) => {
+                    return Some(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Builds static Linux arm64 (`aarch64-unknown-linux-musl`) `g3d-termd` and `g3d` via
+/// `cargo-zigbuild`, reads both back to ensure no machine path leaked, and copies them to `out`.
+pub fn arm64(root: &Path, out: &Path) -> Result<(), String> {
+    let machine = Machine::discover(root)?;
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["zigbuild", "--release", "--locked", "--target", ARM64_TARGET])
+        .args(BINS.iter().flat_map(|bin| ["-p", bin]))
+        .args(["--config", &machine.remap_config()]);
+    if std::env::var_os("CARGO_ZIGBUILD_ZIG_PATH").is_none() && !on_path("zig") {
+        cmd.envs(uv_zig(&machine.home).map(|zig| ("CARGO_ZIGBUILD_ZIG_PATH", zig)));
+    }
+    let status = cmd.status().map_err(|e| format!("cannot run cargo zigbuild: {e}"))?;
+    if !status.success() {
+        return Err(format!("the arm64 release build failed ({status})"));
+    }
+    let built = BINS.map(|bin| machine.target.join(ARM64_TARGET).join("release").join(bin));
+    built.iter().try_for_each(|bin| machine.read_back(bin))?;
+
+    fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    for (src, bin) in built.iter().zip(BINS) {
+        replace_file(src, &out.join(bin))?;
+        println!("staged {}", out.join(bin).display());
     }
     Ok(())
 }

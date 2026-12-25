@@ -12,7 +12,7 @@
 //!   g3d key [--option-as-alt auto|true|false] <id> <chord>...   (shift+enter, ctrl+c, alt+left)
 //!   g3d paste <id> [text] [--unsafe]   (stdin when no text)
 //!   g3d kill <id> [--signal HUP|TERM|KILL]
-//!   g3d upgrade [--binary PATH] [--holder [--rescue]]
+//!   g3d upgrade [--all] [--binary PATH] [--holder [--rescue]]
 //!   g3d status [--json] [--follow [--interval MS]]
 //!   g3d capabilities [--json]
 //!   g3d stop
@@ -231,6 +231,10 @@ enum Cmd {
     /// Replace the daemon's engine (its brain) without ending any terminal. With the brain
     /// failed, retries it now (SIGHUP to the holder).
     Upgrade {
+        /// Upgrade every daemon whose socket lives in the default socket directory
+        /// (`$G3D_TERMD_DIR`, `/run/user/<uid>/g3d`, or `/tmp/g3d-<uid>`).
+        #[arg(long, conflicts_with_all = ["ns", "socket", "fd", "rescue"])]
+        all: bool,
         /// The new g3d-termd (default: the path the daemon was started from).
         #[arg(long)]
         binary: Option<PathBuf>,
@@ -349,6 +353,13 @@ fn main() {
                 println!("{cap}");
             }
         }
+        return;
+    }
+    if let Cmd::Upgrade { all: true, binary, holder, rescue: _ } = cli.cmd {
+        if let Err(msg) = validate_upgrade_all_args(cli.ns.is_some(), cli.socket.is_some(), cli.fd.is_some()) {
+            usage(msg);
+        }
+        upgrade_all(binary, holder);
         return;
     }
     let window = Duration::from_secs(cli.reconnect_window);
@@ -564,13 +575,14 @@ fn main() {
             let _: Empty = c.request(Op::Stop).unwrap_or_else(|e| req_err(&src, e));
         }
         Cmd::Capabilities { .. } => unreachable!("handled before source resolution"),
-        Cmd::Upgrade { binary, holder, rescue } => match &src {
+        Cmd::Upgrade { all: false, binary, holder, rescue } => match &src {
             Source::Target(target) => upgrade(target, binary, holder, rescue),
             Source::Fd(_) => {
                 eprintln!("g3d: upgrade cannot run over --fd (use --ns or --socket)");
                 std::process::exit(2);
             }
         },
+        Cmd::Upgrade { all: true, .. } => unreachable!("handled before source resolution"),
         Cmd::Status { json, follow, interval } => status(&src, json, follow, interval, window),
         Cmd::Attach { id, take, restore, if_vacant, detach_key } => {
             let role = if take { Role::Own } else { Role::Attach };
@@ -1554,7 +1566,7 @@ fn attach(src: &Source, id: &str, opts: AttachOpts, detach: u8, window: Duration
 /// Waits up to 15 s for a brain of `instance` newer than `generation` to answer. Nothing listening
 /// means the namespace ended meanwhile: its holder keeps its socket across a brain's restart and
 /// its own re-exec.
-fn wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Client {
+fn try_wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Result<Client, String> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -1562,19 +1574,23 @@ fn wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Clien
         match start::connect_timeout(target, "g3d", step) {
             Ok(c) if c.welcome.generation.unwrap_or(0) > generation => {
                 if instance.is_some() && c.welcome.instance.as_deref() != instance {
-                    die("a different namespace answered: the old one ended during the upgrade");
+                    return Err("a different namespace answered: the old one ended during the upgrade".into());
                 }
-                return c;
+                return Ok(c);
             }
             Ok(_) => {}
             Err(e) if start::not_running(&e) => {
-                die(format!("the namespace ended meanwhile: nothing listens at {}", target.socket().display()))
+                return Err(format!("the namespace ended meanwhile: nothing listens at {}", target.socket().display()));
             }
-            Err(e) if std::time::Instant::now() >= until => die(format!("no new brain answered: {e}")),
+            Err(e) if std::time::Instant::now() >= until => return Err(format!("no new brain answered: {e}")),
             Err(_) => {}
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+fn wait_brain(target: &Target, instance: Option<&str>, generation: u64) -> Client {
+    try_wait_brain(target, instance, generation).unwrap_or_else(|e| die(e))
 }
 
 /// `g3d upgrade --holder --rescue`: re-execs a holder whose brain is not serving into the binary
@@ -1623,101 +1639,170 @@ fn rescue_holder(target: &Target) {
 
 /// `g3d upgrade`: the brain hands every terminal to a new one at an exact cut (DESIGN.md,
 /// "Screens after an upgrade"). A failed brain is retried instead: SIGHUP to the holder.
+fn validate_upgrade_all_args(has_ns: bool, has_socket: bool, has_fd: bool) -> Result<(), &'static str> {
+    if has_ns || has_socket || has_fd {
+        return Err("g3d upgrade --all cannot be combined with --ns, --socket, or --fd");
+    }
+    Ok(())
+}
+
+enum UpgradeError {
+    NotRunning(String),
+    Failed(String),
+}
+
+impl UpgradeError {
+    fn message(self) -> String {
+        match self {
+            Self::NotRunning(m) | Self::Failed(m) => m,
+        }
+    }
+}
+
+fn upgrade_all(binary: Option<PathBuf>, holder: bool) {
+    let binary = binary.map(|b| std::fs::canonicalize(&b).unwrap_or_else(|e| die(format!("{}: {e}", b.display()))));
+    let dir = g3d::paths::socket_dir();
+    let sockets = g3d::paths::discover_sockets(&dir)
+        .unwrap_or_else(|e| die(format!("cannot read socket dir {}: {e}", dir.display())));
+    if sockets.is_empty() {
+        println!("no running daemons in {}", dir.display());
+        return;
+    }
+    let mut failures = 0usize;
+    for sock in sockets {
+        let name = sock.file_name().map_or_else(|| sock.display().to_string(), |n| n.to_string_lossy().into_owned());
+        match try_upgrade(&Target::Socket(sock), binary.clone(), holder) {
+            Ok(msg) => println!("{name}: {msg}"),
+            Err(UpgradeError::NotRunning(_)) => println!("{name}: skipped (not listening)"),
+            Err(UpgradeError::Failed(msg)) => {
+                eprintln!("g3d: {name}: {msg}");
+                failures += 1;
+            }
+        }
+    }
+    if failures > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn upgrade(target: &Target, binary: Option<PathBuf>, holder: bool, rescue: bool) {
     if rescue {
         rescue_holder(target);
         return;
     }
     let binary = binary.map(|b| std::fs::canonicalize(&b).unwrap_or_else(|e| die(format!("{}: {e}", b.display()))));
+    match try_upgrade(target, binary, holder) {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => die(e.message()),
+    }
+}
+
+fn try_upgrade(target: &Target, binary: Option<PathBuf>, holder: bool) -> Result<String, UpgradeError> {
     let mut c = if holder {
         match start::probe(target, "g3d", Duration::from_secs(15)) {
             Probe::Connected(c) => *c,
-            Probe::BrainFailed(e) => match start::check_holder_rescue(&target.socket()) {
-                Ok(info) => die(format!(
-                    "no brain is serving ({e}); holder pid {} advertises rescue re-exec: \
-                     run `g3d upgrade --holder --rescue` (terminals restore from their saved screens)",
-                    info.pid
-                )),
-                Err(why) => die(format!(
-                    "no brain is serving ({e}); this holder cannot re-exec without a running brain ({why})"
-                )),
-            },
-            Probe::Unanswered(reason) => match start::check_holder_rescue(&target.socket()) {
-                Ok(info) => die(format!(
-                    "{reason} (the brain may be busy starting or wedged; check the log); \
-                     if it is stuck, holder pid {} advertises rescue re-exec: `g3d upgrade --holder --rescue` \
-                     (terminals restore from their saved screens)",
-                    info.pid
-                )),
-                Err(why) => die(format!("{reason}; this holder cannot re-exec without a running brain ({why})")),
-            },
-            Probe::NotRunning(e) => die(format!("{}: {e}", target.socket().display())),
-            Probe::Error(e) => die(format!("{}: {e}", target.socket().display())),
+            Probe::BrainFailed(e) => {
+                return Err(UpgradeError::Failed(match start::check_holder_rescue(&target.socket()) {
+                    Ok(info) => format!(
+                        "no brain is serving ({e}); holder pid {} advertises rescue re-exec: \
+                         run `g3d upgrade --holder --rescue` (terminals restore from their saved screens)",
+                        info.pid
+                    ),
+                    Err(why) => {
+                        format!("no brain is serving ({e}); this holder cannot re-exec without a running brain ({why})")
+                    }
+                }));
+            }
+            Probe::Unanswered(reason) => {
+                return Err(UpgradeError::Failed(match start::check_holder_rescue(&target.socket()) {
+                    Ok(info) => format!(
+                        "{reason} (the brain may be busy starting or wedged; check the log); \
+                         if it is stuck, holder pid {} advertises rescue re-exec: `g3d upgrade --holder --rescue` \
+                         (terminals restore from their saved screens)",
+                        info.pid
+                    ),
+                    Err(why) => format!("{reason}; this holder cannot re-exec without a running brain ({why})"),
+                }));
+            }
+            Probe::NotRunning(e) => {
+                return Err(UpgradeError::NotRunning(format!("{}: {e}", target.socket().display())));
+            }
+            Probe::Error(e) => return Err(UpgradeError::Failed(format!("{}: {e}", target.socket().display()))),
         }
     } else {
         match start::connect(target, "g3d") {
             Ok(c) => c,
             Err(e) if e.code() == Some(code::BRAIN_FAILED) => {
                 let lock = format!("{}.lock", target.socket().display());
-                let pid: i32 = std::fs::read_to_string(&lock)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or_else(|| die(format!("the brain is failed and {lock} names no holder pid")));
+                let pid: i32 =
+                    std::fs::read_to_string(&lock).ok().and_then(|s| s.trim().parse().ok()).ok_or_else(|| {
+                        UpgradeError::Failed(format!("the brain is failed and {lock} names no holder pid"))
+                    })?;
                 eprintln!("g3d: the brain is failed ({e}); retrying it now (SIGHUP to holder pid {pid})");
-                let _ = rustix::process::kill_process(
-                    rustix::process::Pid::from_raw(pid).unwrap_or_else(|| die("bad pid")),
-                    rustix::process::Signal::HUP,
-                );
-                let c = wait_brain(target, None, 0);
-                println!(
+                let raw_pid =
+                    rustix::process::Pid::from_raw(pid).ok_or_else(|| UpgradeError::Failed("bad pid".into()))?;
+                let _ = rustix::process::kill_process(raw_pid, rustix::process::Signal::HUP);
+                let c = try_wait_brain(target, None, 0).map_err(UpgradeError::Failed)?;
+                return Ok(format!(
                     "brain generation {} (pid {}) serves",
                     c.welcome.generation.unwrap_or(0),
                     c.welcome.pid.unwrap_or(0)
-                );
-                return;
+                ));
             }
-            Err(e) => die(format!("{}: {e}", target.socket().display())),
+            Err(e) if start::not_running(&e) => {
+                return Err(UpgradeError::NotRunning(format!("{}: {e}", target.socket().display())));
+            }
+            Err(e) => return Err(UpgradeError::Failed(format!("{}: {e}", target.socket().display()))),
         }
     };
     if !c.welcome.features.iter().any(|f| f == "upgrade") {
-        die(format!(
+        return Err(UpgradeError::Failed(format!(
             "{} cannot upgrade itself (no feature `upgrade`); stop it and start the new one",
             c.welcome.daemon
-        ));
+        )));
     }
     let instance = c.welcome.instance.clone();
-    let before =
-        holder.then(|| c.request::<StatusReply>(Op::Status).map(|s| s.status.daemon.holder).unwrap_or_else(|e| die(e)));
+    let before = holder
+        .then(|| c.request::<StatusReply>(Op::Status).map(|s| s.status.daemon.holder))
+        .transpose()
+        .map_err(|e| UpgradeError::Failed(e.to_string()))?;
     let r: UpgradeReply = c
         .request(Op::Upgrade(Upgrade {
             binary: binary.map(|b| b.display().to_string()),
             holder: holder.then_some(true),
         }))
-        .unwrap_or_else(|e| die(e));
+        .map_err(|e| UpgradeError::Failed(e.to_string()))?;
     loop {
         match c.next_frame() {
             Ok(f) if f.ty == ty::EVENT && f.stream == 0 => {
                 if let Ok(Event::UpgradeFailed { message }) = serde_json::from_slice(&f.payload) {
-                    die(format!("upgrade failed; the running brain carries on: {message}"));
+                    return Err(UpgradeError::Failed(format!(
+                        "upgrade failed; the running brain carries on: {message}"
+                    )));
                 }
             }
             Ok(_) => {}
             Err(e) if e.code() == Some(code::RESTART) => break,
-            Err(e) => die(format!("the daemon went away during the upgrade: {e}")),
+            Err(e) => {
+                return Err(UpgradeError::Failed(format!("the daemon went away during the upgrade: {e}")));
+            }
         }
     }
     // The old brain lets its connections drain before it exits: this one goes now.
     drop(c);
-    let mut c = wait_brain(target, instance.as_deref(), r.generation);
+    let mut c = try_wait_brain(target, instance.as_deref(), r.generation).map_err(UpgradeError::Failed)?;
     if let Some(before) = before {
-        let st = c.request::<StatusReply>(Op::Status).map(|s| s.status).unwrap_or_else(|e| die(e));
+        let st =
+            c.request::<StatusReply>(Op::Status).map(|s| s.status).map_err(|e| UpgradeError::Failed(e.to_string()))?;
         let h = &st.daemon.holder;
         if h.upgrades <= before.upgrades {
             let why =
                 st.errors.iter().find(|e| e.code == "upgrade_failed").map_or("see the log", |e| e.message.as_str());
-            die(format!("the holder did not re-exec (a brain of its own took the terminals back): {why}"));
+            return Err(UpgradeError::Failed(format!(
+                "the holder did not re-exec (a brain of its own took the terminals back): {why}"
+            )));
         }
-        println!(
+        return Ok(format!(
             "upgraded the holder: pid {} now {} (hold {}.{}, was {}); brain generation {} (pid {}); every terminal carried over",
             h.pid,
             h.version,
@@ -1726,15 +1811,14 @@ fn upgrade(target: &Target, binary: Option<PathBuf>, holder: bool, rescue: bool)
             before.version,
             c.welcome.generation.unwrap_or(0),
             c.welcome.pid.unwrap_or(0)
-        );
-        return;
+        ));
     }
-    println!(
+    Ok(format!(
         "upgraded: {} brain generation {} (pid {}); every terminal carried over",
         c.welcome.daemon,
         c.welcome.generation.unwrap_or(0),
         c.welcome.pid.unwrap_or(0)
-    );
+    ))
 }
 
 /// `g3d status`: the daemon's status document, rendered (or as JSON). With `--follow`, each
@@ -2226,5 +2310,34 @@ mod tests {
             "tty must be restored to cooked mode: {modes:?}"
         );
         assert!(text.contains("[detached from t]"), "detach notice missing: {text:?}");
+    }
+
+    #[test]
+    fn cli_command_and_upgrade_all_flags_are_well_formed() {
+        use clap::CommandFactory as _;
+        Cli::command().debug_assert();
+
+        let parsed = Cli::try_parse_from(["g3d", "upgrade", "--all", "--binary", "/tmp/g3d-termd"]).unwrap();
+        assert!(validate_upgrade_all_args(parsed.ns.is_some(), parsed.socket.is_some(), parsed.fd.is_some()).is_ok());
+        assert!(matches!(parsed.cmd, Cmd::Upgrade { all: true, binary: Some(_), holder: false, rescue: false }));
+        let reject_ns = Cli::try_parse_from(["g3d", "--ns", "agents", "upgrade", "--all"]);
+        assert!(
+            reject_ns
+                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
+                .unwrap_or(true)
+        );
+        let reject_sock = Cli::try_parse_from(["g3d", "--socket", "/tmp/a.sock", "upgrade", "--all"]);
+        assert!(
+            reject_sock
+                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
+                .unwrap_or(true)
+        );
+        let reject_fd = Cli::try_parse_from(["g3d", "--fd", "3", "upgrade", "--all"]);
+        assert!(
+            reject_fd
+                .map(|c| validate_upgrade_all_args(c.ns.is_some(), c.socket.is_some(), c.fd.is_some()).is_err())
+                .unwrap_or(true)
+        );
+        assert!(Cli::try_parse_from(["g3d", "upgrade", "--all", "--holder", "--rescue"]).is_err());
     }
 }

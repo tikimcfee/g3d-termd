@@ -70,6 +70,34 @@ pub fn socket_path(ns: &str) -> PathBuf {
     socket_dir().join(format!("termd-{ns}.sock"))
 }
 
+/// Every live `termd-*.sock` Unix domain socket in `dir`, sorted deterministically.
+/// Returns an empty list when `dir` does not exist; ignores regular files, directories,
+/// symlinks, and non-matching names.
+pub fn discover_sockets(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut sockets = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("termd-") || !name_str.ends_with(".sock") || name_str.len() <= "termd-.sock".len() {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+            sockets.push(path);
+        }
+    }
+    sockets.sort();
+    Ok(sockets)
+}
+
 /// The daemon log of namespace `ns`.
 pub fn log_path(ns: &str) -> PathBuf {
     let dir = env_dir("G3D_TERMD_DIR")
@@ -128,5 +156,32 @@ mod tests {
         assert_eq!(too_long.as_os_str().len(), MAX_SOCKET_PATH_BYTES + 1);
         let err = check_socket_path_len(&too_long).unwrap_err();
         assert!(err.contains("exceeding the 100-byte Unix socket limit"), "{err}");
+    }
+
+    #[test]
+    fn discover_sockets_finds_sorted_unix_sockets_and_ignores_other_entries() {
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!("g3d-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Missing dir returns empty Ok.
+        assert_eq!(discover_sockets(&base).unwrap(), Vec::<PathBuf>::new());
+
+        std::fs::create_dir_all(&base).unwrap();
+        // Empty dir returns empty Ok.
+        assert_eq!(discover_sockets(&base).unwrap(), Vec::<PathBuf>::new());
+
+        let sock_b = base.join("termd-b.sock");
+        let sock_a = base.join("termd-a.sock");
+        let other = base.join("other.sock");
+        let _lb = UnixListener::bind(&sock_b).unwrap();
+        let _la = UnixListener::bind(&sock_a).unwrap();
+        let _lo = UnixListener::bind(&other).unwrap();
+        let _lempty = UnixListener::bind(base.join("termd-.sock")).unwrap();
+        std::fs::write(base.join("termd-file.sock"), b"not a socket").unwrap();
+        std::os::unix::fs::symlink(&sock_a, base.join("termd-link.sock")).unwrap();
+
+        assert_eq!(discover_sockets(&base).unwrap(), vec![sock_a, sock_b]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

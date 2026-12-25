@@ -4408,3 +4408,100 @@ fn fd_flag_live_vs_pre_live_exit_codes_and_capabilities() {
         assert_eq!(String::from_utf8_lossy(&out_ver.stdout).trim(), format!("g3d {}", g3d::DISPLAY_VERSION));
     }
 }
+
+#[test]
+fn upgrade_all_upgrades_every_running_daemon_in_socket_dir_and_handles_empty_dir() {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    // 1. Empty socket directory exits 0 without touching any daemon.
+    let empty_dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("upgrade-all-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&empty_dir).unwrap();
+    let mut cmd_empty = Command::new(env!("CARGO_BIN_EXE_g3d"));
+    scrub_attach_env(&mut cmd_empty);
+    cmd_empty.env("G3D_TERMD_DIR", &empty_dir);
+    let out = cmd_empty.args(["upgrade", "--all"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "empty dir failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("no running daemons"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&empty_dir);
+
+    // 2. Two live daemons in one G3D_TERMD_DIR both advance brain generation on `g3d upgrade --all`.
+    struct ManagedDaemon {
+        socket: PathBuf,
+        child: Child,
+    }
+    impl Drop for ManagedDaemon {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.child.try_wait().unwrap().is_none() {
+                if Instant::now() > until {
+                    let _ = self.child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.child.wait();
+        }
+    }
+
+    let g3d_bin = PathBuf::from(env!("CARGO_BIN_EXE_g3d"));
+    let termd_bin = g3d_bin.with_file_name("g3d-termd");
+    assert!(termd_bin.is_file(), "no {} — build g3d-termd first", termd_bin.display());
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("upgrade-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+
+    let start_in = |ns: &str| {
+        let socket = dir.join(format!("termd-{ns}.sock"));
+        let child = Command::new(&termd_bin)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--idle-exit", "0", "--config"])
+            .arg(dir.join(format!("{ns}.toml")))
+            .stderr(std::fs::File::create(dir.join(format!("{ns}.log"))).unwrap())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(Instant::now() < until, "daemon {ns} did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ManagedDaemon { socket, child }
+    };
+
+    let d1 = start_in("alpha");
+    let d2 = start_in("beta");
+    // A stale un-listening socket in the same dir must be skipped without aborting live upgrades.
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(dir.join("termd-stale.sock")).unwrap();
+    }
+    let g1_before = g3d::client::Client::connect(&d1.socket, "test").unwrap().welcome.generation.unwrap_or(0);
+    let g2_before = g3d::client::Client::connect(&d2.socket, "test").unwrap().welcome.generation.unwrap_or(0);
+
+    let mut cmd = Command::new(&g3d_bin);
+    scrub_attach_env(&mut cmd);
+    cmd.env("G3D_TERMD_DIR", &dir);
+    let out = cmd.args(["upgrade", "--all", "--binary"]).arg(&termd_bin).stdin(Stdio::null()).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "g3d upgrade --all failed:\nstdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("termd-alpha.sock:"), "missing alpha line:\n{stdout}");
+    assert!(stdout.contains("termd-beta.sock:"), "missing beta line:\n{stdout}");
+    assert!(stdout.contains("termd-stale.sock: skipped (not listening)"), "missing stale skip line:\n{stdout}");
+
+    let g1_after = g3d::client::Client::connect(&d1.socket, "test").unwrap().welcome.generation.unwrap_or(0);
+    let g2_after = g3d::client::Client::connect(&d2.socket, "test").unwrap().welcome.generation.unwrap_or(0);
+    assert!(g1_after > g1_before, "alpha gen did not advance ({g1_before} -> {g1_after})");
+    assert!(g2_after > g2_before, "beta gen did not advance ({g2_before} -> {g2_after})");
+
+    drop(d1);
+    drop(d2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

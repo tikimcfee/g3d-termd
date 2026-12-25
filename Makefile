@@ -1,6 +1,7 @@
 # termd — the terminal daemon (g3d-termd) and its client (g3d).
 #
 #   make            Build g3d-termd and g3d (release) and install them into $(G3D_BIN_DIR)
+#   make arm64      Build static Linux arm64 g3d-termd and g3d into bin/linux-arm64 (cargo-zigbuild)
 #   make check      cargo fmt --check, clippy (with and without the test hooks), cargo test
 #   make notices    make, then write the third-party notices beside the binaries (needs cargo-about)
 #   make audit      hold the locked dependency graph to deny.toml (needs cargo-deny and the network)
@@ -21,18 +22,18 @@
 
 G3D_BIN_DIR ?= $(HOME)/.local/bin
 BIN_DIR     := $(abspath $(G3D_BIN_DIR))
+ARM64_DIR   ?= $(CURDIR)/bin/linux-arm64
 CARGO_ABOUT ?= cargo-about
 CARGO_DENY  ?= cargo-deny
 XTASK       := cargo run -q --release --locked -p xtask --
 
-.PHONY: install vendor check notices audit clean
+.PHONY: install arm64 check notices audit clean
 
 install:
 	$(XTASK) install --bindir "$(BIN_DIR)"
 
-# Retained as a no-op while the pinned g3d-termd-check script still invokes `make vendor`.
-vendor:
-	@true
+arm64:
+	$(XTASK) arm64 --out "$(ARM64_DIR)"
 
 check:
 	cargo fmt --check

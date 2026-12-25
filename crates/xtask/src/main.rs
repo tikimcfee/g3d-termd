@@ -26,6 +26,13 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         bindir: PathBuf,
     },
+    /// Build static Linux arm64 (`aarch64-unknown-linux-musl`) g3d-termd and g3d via
+    /// cargo-zigbuild, check that they name no path on this machine, and stage them into DIR.
+    Arm64 {
+        /// Where the staged arm64 binaries go.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
     /// Write the third-party notices beside the installed binaries.
     Notices {
         /// Where the binaries are.
@@ -48,6 +55,7 @@ fn run(cmd: Cmd) -> Result<(), String> {
     let root = root()?;
     match cmd {
         Cmd::Install { bindir } => release::install(&root, &bindir),
+        Cmd::Arm64 { out } => release::arm64(&root, &out),
         Cmd::Notices { bindir, cargo_about } => {
             notices::write(&root, &cargo_about, &bindir.join(notices::NOTICES_FILE))
         }

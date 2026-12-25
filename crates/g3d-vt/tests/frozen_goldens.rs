@@ -749,3 +749,60 @@ fn format_rows_vt_replay_reproduces_grid_styles_and_modes() {
     );
     assert!(String::from_utf8_lossy(&plain).contains("hello world"));
 }
+
+/// Regression (`C1`): byte-budget widening under `?7l` (`resize_clamped`) lowers
+/// `primary.max_scrollback`, and MUST prune excess scrollback rows (including down to
+/// `max_scrollback == 0`) so `encode_snapshot` / `decode_snapshot` always round-trip cleanly.
+#[test]
+fn byte_budget_clamped_widen_and_zero_cap_prunes_scrollback_for_snapshot_decode() {
+    // Case 1: Opus C1 repro — 80x24, 200 KB budget, 2,000 lines, `?7l`, widen to 200x50.
+    {
+        let mut term = Terminal::new(80, 24);
+        term.set_scrollback_max_bytes(200_000);
+        let mut stream = Stream::new();
+        for i in 0..2_000usize {
+            let line = format!("line-{i:04} padded history row\r\n");
+            stream.process(line.as_bytes(), &mut term);
+        }
+        stream.process(b"\x1b[?7l", &mut term);
+        let evicted_anchor = term.primary.screen_row(0).row_id();
+        let kept_anchor = term.primary.viewport_row(0).row_id();
+        let mut anchors = [evicted_anchor, kept_anchor];
+        term.resize_tracking_rows(200, 50, &mut anchors);
+
+        assert!(
+            term.primary.scrollback_len() <= term.primary.max_scrollback,
+            "clamped widen must prune scrollback ({} <= {})",
+            term.primary.scrollback_len(),
+            term.primary.max_scrollback
+        );
+        assert_eq!(anchors[0], 0, "evicted anchor must be cleared to 0");
+        assert_ne!(anchors[1], 0, "surviving viewport anchor must remain tracked");
+        term.primary.assert_invariants();
+
+        let snap = encode_snapshot(&term, &stream);
+        let (decoded, _) = decode_snapshot(&snap, 4096).expect("C1 snapshot must decode cleanly");
+        assert_eq!(snapshot_g3d(&decoded, 200, 50), snapshot_g3d(&term, 200, 50));
+    }
+
+    // Case 2: Tiny byte budget where widening drops `max_scrollback` all the way to 0.
+    {
+        let mut term = Terminal::new(20, 6);
+        term.set_scrollback_max_bytes(1_000);
+        let mut stream = Stream::new();
+        for i in 0..40usize {
+            let line = format!("row-{i:02}\r\n");
+            stream.process(line.as_bytes(), &mut term);
+        }
+        assert!(term.primary.scrollback_len() > 0);
+        stream.process(b"\x1b[?7l", &mut term);
+        term.resize(200, 10);
+        assert_eq!(term.primary.max_scrollback, 0);
+        assert_eq!(term.primary.scrollback_len(), 0);
+        term.primary.assert_invariants();
+
+        let snap = encode_snapshot(&term, &stream);
+        let (decoded, _) = decode_snapshot(&snap, 4096).expect("zero-cap snapshot must decode");
+        assert_eq!(snapshot_g3d(&decoded, 200, 10), snapshot_g3d(&term, 200, 10));
+    }
+}

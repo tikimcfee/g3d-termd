@@ -1439,6 +1439,7 @@ impl Screen {
         }
 
         let _ = self.resize_rows_inner(rows, pull_on_grow, false, false);
+        self.prune_scrollback_to_cap(anchors);
         self.apply_pending_wrap_advance(cols);
         self.bump_all_active_gens();
         self.reset_margins();
@@ -1466,6 +1467,7 @@ impl Screen {
         match cols.cmp(&self.cols) {
             Ordering::Equal => {
                 let _ = self.resize_rows_inner(rows, pull_on_grow, false, false);
+                self.prune_scrollback_to_cap(anchors);
                 self.apply_pending_wrap_advance(cols);
                 self.bump_all_active_gens();
             }
@@ -1475,6 +1477,7 @@ impl Screen {
                 let saved_pin = self.saved_cursor.as_ref().map(|s| (sb + s.y, s.x));
                 self.reflow_cols_only(cols, cur_pin, saved_pin, anchors);
                 let _ = self.resize_rows_inner(rows, pull_on_grow, false, false);
+                self.prune_scrollback_to_cap(anchors);
                 self.apply_pending_wrap_advance(cols);
                 self.bump_all_active_gens();
             }
@@ -1484,6 +1487,7 @@ impl Screen {
                 // reflow before `eraseHistory`).
                 let (cur_pin, saved_pin) = self.resize_rows_inner(rows, pull_on_grow, true, true);
                 self.reflow_cols_only(cols, cur_pin, saved_pin, anchors);
+                self.prune_scrollback_to_cap(anchors);
                 self.apply_pending_wrap_advance(cols);
                 self.bump_all_active_gens();
             }
@@ -2146,25 +2150,29 @@ impl Screen {
         let mut cursor_virt: Option<usize> = Some(sb0 + self.cursor.y);
         let mut saved_virt: Option<usize> = self.saved_cursor.as_ref().map(|s| sb0 + s.y);
 
-        // If we are in `max_scrollback == 0` single-page ring mode and changing row count,
+        // If we are in `max_scrollback == 0` mode and changing row count (including when a
+        // byte-budget widen just lowered `max_scrollback` to 0 from a multi-page screen),
         // unpack active rows into exact linear order first so growth/shrink matches PageRing.
         if self.max_scrollback == 0 && new_rows != self.rows {
             let cap = if keep_dropped_for_reflow { self.rows.max(new_rows) } else { new_rows };
             let mut lin = Page::new(self.cols, cap.max(self.rows));
-            let old_page = &self.pages[0];
             for y in 0..self.rows {
-                let (_, phys) = self.active_map[y];
+                let (pidx, phys) = self.active_map[y];
                 let dphys = lin.start_row + lin.len_rows;
                 lin.len_rows += 1;
-                copy_row_into_page(old_page, phys, &mut lin, dphys);
+                copy_row_into_page(&self.pages[pidx as usize], phys, &mut lin, dphys);
             }
             self.pages.clear();
             self.pages.push_back(lin);
+            self.recycled_page = None;
             self.active_map.clear();
             for y in 0..self.rows {
                 self.active_map.push((0, y as u16));
             }
             self.total_rows = self.rows;
+            self.page_cap_rows = cap.max(self.rows).max(1);
+            cursor_virt = Some(self.cursor.y);
+            saved_virt = self.saved_cursor.as_ref().map(|s| s.y);
             self.style_cache.valid = false;
         }
 
@@ -2315,6 +2323,51 @@ impl Screen {
         self.reset_margins();
         self.previous_char = None;
         (cursor_virt.map(|vy| (vy, self.cursor.x)), saved_virt.zip(self.saved_cursor.as_ref().map(|s| s.x)))
+    }
+
+    /// Enforce `scrollback_len() <= max_scrollback` (and the single-page invariant when
+    /// `max_scrollback == 0`), pruning oldest scrollback rows and clearing any tracked
+    /// `anchors` whose row was evicted (`C1`).
+    fn prune_scrollback_to_cap(&mut self, anchors: &mut [u64]) {
+        if self.max_scrollback == 0 {
+            if self.total_rows > self.rows || self.pages.len() != 1 {
+                let mut single = Page::new(self.cols, self.rows);
+                let mut new_active = Vec::with_capacity(self.rows);
+                for y in 0..self.rows {
+                    let (spidx, sphys) = self.active_map[y];
+                    let dphys = single.start_row + single.len_rows;
+                    single.len_rows += 1;
+                    copy_row_into_page(&self.pages[spidx as usize], sphys, &mut single, dphys);
+                    new_active.push((0, dphys));
+                }
+                self.pages.clear();
+                self.pages.push_back(single);
+                self.recycled_page = None;
+                self.active_map = new_active;
+                self.total_rows = self.rows;
+                self.page_cap_rows = self.rows.max(1);
+                self.style_cache.valid = false;
+            }
+        } else {
+            while self.scrollback_len() > self.max_scrollback {
+                if !anchors.is_empty() && !self.pages.is_empty() && self.pages[0].len_rows > 0 {
+                    let evicted_id = self.pages[0].meta(self.pages[0].start_row).row_id;
+                    for a in anchors.iter_mut() {
+                        if *a == evicted_id {
+                            *a = 0;
+                        }
+                    }
+                }
+                self.prune_one_front_row();
+            }
+        }
+        if !anchors.is_empty() {
+            for a in anchors.iter_mut() {
+                if *a != 0 && self.find_row_id(*a).is_none() {
+                    *a = 0;
+                }
+            }
+        }
     }
 
     fn prune_one_front_row(&mut self) {

@@ -169,16 +169,28 @@ pub fn verify_zero_steady_state_allocs(report: &BenchReport) -> Result<(), Strin
     Ok(())
 }
 
-/// Fails loud if any binary in `current` grew past `max_growth_pct` relative to `baseline`.
+/// Expected steady-state VT workload count printed by `crates/g3d-vt/tests/baseline_bench.rs`
+/// (5 workload families x 2 scrollback depths).
+const EXPECTED_VT_WORKLOADS: usize = 10;
+
+/// Fails loud if any binary in `current` is missing from `baseline` (or has baseline size 0),
+/// or grew past `max_growth_pct` relative to `baseline` (`D3`).
 pub fn check_binary_growth(baseline: &BenchReport, current: &BenchReport, max_growth_pct: f64) -> Result<(), String> {
     if !max_growth_pct.is_finite() || max_growth_pct < 0.0 {
         return Err(format!("invalid --max-binary-growth-pct: {max_growth_pct}"));
     }
+    if current.binary_sizes.is_empty() {
+        return Err("current benchmark report contains no binary sizes".to_owned());
+    }
     let base_map: HashMap<&str, u64> = baseline.binary_sizes.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let mut violations = Vec::new();
     for (bin, cur_size) in &current.binary_sizes {
-        let Some(&base_size) = base_map.get(bin.as_str()) else { continue };
+        let Some(&base_size) = base_map.get(bin.as_str()) else {
+            violations.push(format!("{bin}: missing from baseline report"));
+            continue;
+        };
         if base_size == 0 {
+            violations.push(format!("{bin}: baseline size is 0 B"));
             continue;
         }
         let growth_pct = (*cur_size as f64 - base_size as f64) / base_size as f64 * 100.0;
@@ -189,9 +201,29 @@ pub fn check_binary_growth(baseline: &BenchReport, current: &BenchReport, max_gr
         }
     }
     if !violations.is_empty() {
-        return Err(format!("binary size growth limit exceeded: {}", violations.join("; ")));
+        return Err(format!("binary size comparison failed: {}", violations.join("; ")));
     }
     Ok(())
+}
+
+/// Fails loud if `baseline` and `current` do not cover the same set of VT workloads (`D3`), so a
+/// truncated or stale baseline never silently exits 0.
+pub fn check_baseline_workload_parity(baseline: &BenchReport, current: &BenchReport) -> Result<(), String> {
+    let base_names: std::collections::BTreeSet<&str> = baseline.vt_workloads.iter().map(|w| w.name.as_str()).collect();
+    let cur_names: std::collections::BTreeSet<&str> = current.vt_workloads.iter().map(|w| w.name.as_str()).collect();
+    let missing_in_base: Vec<&str> = cur_names.difference(&base_names).copied().collect();
+    let missing_in_cur: Vec<&str> = base_names.difference(&cur_names).copied().collect();
+    if missing_in_base.is_empty() && missing_in_cur.is_empty() {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    if !missing_in_base.is_empty() {
+        parts.push(format!("missing in baseline: {}", missing_in_base.join(", ")));
+    }
+    if !missing_in_cur.is_empty() {
+        parts.push(format!("vanished from current: {}", missing_in_cur.join(", ")));
+    }
+    Err(format!("VT workload mismatch between baseline and current report ({})", parts.join("; ")))
 }
 
 /// Atomically writes `report` as pretty-printed JSON to `path`.
@@ -427,6 +459,10 @@ fn run_capture(root: &Path, args: &[&str]) -> Result<String, String> {
 /// Runs the release benchmarks, validates zero steady-state allocations, and saves / compares
 /// according to `opts`.
 pub fn run(root: &Path, opts: &BenchOpts) -> Result<(), String> {
+    // Validate CLI cap upfront before spending ~20 s running release benchmarks (`J7`).
+    if !opts.max_binary_growth_pct.is_finite() || opts.max_binary_growth_pct < 0.0 {
+        return Err(format!("invalid --max-binary-growth-pct: {}", opts.max_binary_growth_pct));
+    }
     let baseline = match &opts.compare {
         Some(path) => Some(load_report(path)?),
         None => None,
@@ -435,6 +471,12 @@ pub fn run(root: &Path, opts: &BenchOpts) -> Result<(), String> {
     let vt_stdout =
         run_capture(root, &["test", "--release", "-p", "g3d-vt", "--test", "baseline_bench", "--", "--nocapture"])?;
     let parsed_vt = parse_vt_bench_output(&vt_stdout)?;
+    if parsed_vt.vt_workloads.len() != EXPECTED_VT_WORKLOADS {
+        return Err(format!(
+            "expected {EXPECTED_VT_WORKLOADS} VT workloads from `baseline_bench`, parsed {}",
+            parsed_vt.vt_workloads.len()
+        ));
+    }
 
     let cells_stdout = run_capture(
         root,
@@ -481,6 +523,7 @@ pub fn run(root: &Path, opts: &BenchOpts) -> Result<(), String> {
 
     if let Some(base) = &baseline {
         print!("{}", format_comparison(base, &report));
+        check_baseline_workload_parity(base, &report)?;
         check_binary_growth(base, &report, opts.max_binary_growth_pct)?;
     } else {
         print!("{}", format_summary(&report));
@@ -603,9 +646,42 @@ test cells::tests::bench_extract_cells ... ok
         assert!(table.contains("`g3d-termd`"), "{table}");
 
         // +10% growth passes a 15% cap, fails a 5% cap.
+        check_baseline_workload_parity(&base, &faster).unwrap();
         check_binary_growth(&base, &faster, 15.0).unwrap();
         let err = check_binary_growth(&base, &faster, 5.0).unwrap_err();
         assert!(err.contains("g3d-termd"), "{err}");
         assert!(err.contains("exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn compare_fails_loud_on_missing_baseline_binaries_or_mismatched_workloads() {
+        let cur = sample_report("head222", 1.0, 0, 5_000_000);
+
+        let mut empty_bins = sample_report("base111", 1.0, 0, 5_000_000);
+        empty_bins.binary_sizes.clear();
+        let err = check_binary_growth(&empty_bins, &cur, 15.0).unwrap_err();
+        assert!(err.contains("missing from baseline"), "{err}");
+
+        let mut zero_bin = sample_report("base111", 1.0, 0, 0);
+        zero_bin.binary_sizes[0].1 = 0;
+        let err = check_binary_growth(&zero_bin, &cur, 15.0).unwrap_err();
+        assert!(err.contains("baseline size is 0 B"), "{err}");
+
+        let mut truncated = sample_report("base111", 1.0, 0, 5_000_000);
+        truncated.vt_workloads.pop();
+        let err = check_baseline_workload_parity(&truncated, &cur).unwrap_err();
+        assert!(err.contains("missing in baseline"), "{err}");
+        assert!(err.contains("sgr/sb=0"), "{err}");
+
+        let mut vanished = sample_report("base111", 1.0, 0, 5_000_000);
+        vanished.vt_workloads.push(VtWorkloadMetric {
+            name: "retired/sb=0".to_owned(),
+            mb_per_sec: 100.0,
+            allocs_per_mb: 0,
+            alloc_bytes_per_mb: 0,
+        });
+        let err = check_baseline_workload_parity(&vanished, &cur).unwrap_err();
+        assert!(err.contains("vanished from current"), "{err}");
+        assert!(err.contains("retired/sb=0"), "{err}");
     }
 }

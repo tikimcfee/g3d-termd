@@ -46,9 +46,6 @@ enum Cmd {
         /// Maximum allowed release binary growth (%) when comparing against --compare.
         #[arg(long, value_name = "PCT", default_value_t = 15.0)]
         max_binary_growth_pct: f64,
-        /// Enforce zero steady-state allocations (always enforced; accepted explicitly for scripts).
-        #[arg(long)]
-        fail_on_alloc: bool,
     },
     /// Run `g3d-vt` seeded fuzz suites in release mode with G3D_VT_FUZZ_SEEDS=N.
     VerifyDeep {
@@ -93,7 +90,7 @@ fn run(cmd: Cmd) -> Result<(), String> {
     match cmd {
         Cmd::Check { clean } => check::run(&root, clean),
         Cmd::DocRefs => doc_refs::run(&root),
-        Cmd::Bench { save, compare, max_binary_growth_pct, fail_on_alloc: _ } => {
+        Cmd::Bench { save, compare, max_binary_growth_pct } => {
             bench::run(&root, &bench::BenchOpts { save, compare, max_binary_growth_pct })
         }
         Cmd::VerifyDeep { seeds } => verify_deep::run(&root, seeds),

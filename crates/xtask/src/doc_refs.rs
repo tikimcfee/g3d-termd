@@ -140,11 +140,46 @@ fn fence_delimiter(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((ch, count))
 }
 
-/// Extracts inline backtick-delimited code spans from a single markdown line.
-fn extract_inline_backticks(line: &str) -> Vec<&str> {
+/// Scans `line` for inline backtick-delimited code spans while tracking spans that wrap across
+/// consecutive lines of a markdown paragraph (`D2`). `open` holds `(tick_len, start_line, buf)`
+/// while inside a multi-line span; callers reset `open = None` on blank lines, headings, and fences.
+fn scan_inline_backticks_line(
+    line: &str,
+    line_no: usize,
+    open: &mut Option<(usize, usize, String)>,
+    out: &mut Vec<(usize, String)>,
+) {
     let bytes = line.as_bytes();
-    let mut out = Vec::new();
     let mut i = 0;
+
+    if let Some((need_ticks, start_line, mut buf)) = open.take() {
+        let mut closed_at = None;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let close_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                if i - close_start == need_ticks {
+                    closed_at = Some(close_start);
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(close_start) = closed_at {
+            buf.push(' ');
+            buf.push_str(&line[..close_start]);
+            out.push((start_line, buf));
+        } else {
+            buf.push(' ');
+            buf.push_str(line);
+            *open = Some((need_ticks, start_line, buf));
+            return;
+        }
+    }
+
     while i < bytes.len() {
         if bytes[i] != b'`' {
             i += 1;
@@ -172,12 +207,12 @@ fn extract_inline_backticks(line: &str) -> Vec<&str> {
             }
         }
         if let Some(span) = found {
-            out.push(span);
+            out.push((line_no, span.to_owned()));
         } else {
+            *open = Some((tick_len, line_no, line[content_start..].to_owned()));
             break;
         }
     }
-    out
 }
 
 /// Strips an optional `:LINE` or `:START-END` suffix from a path token.
@@ -234,6 +269,8 @@ fn check_markdown_paths(root: &Path, errors: &mut Vec<String>) -> (usize, usize)
         let mut fence: Option<(char, usize)> = None;
         let mut skip_section_level: Option<usize> = None;
         let mut in_historical_note = false;
+        let mut open_backticks: Option<(usize, usize, String)> = None;
+        let mut line_spans: Vec<(usize, String)> = Vec::new();
 
         for (idx, line) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -249,11 +286,13 @@ fn check_markdown_paths(root: &Path, errors: &mut Vec<String>) -> (usize, usize)
                 continue;
             }
             if let Some(delim) = fence_delimiter(line) {
+                open_backticks = None;
                 fence = Some(delim);
                 continue;
             }
 
             if let Some((level, title)) = parse_heading(line) {
+                open_backticks = None;
                 in_historical_note = false;
                 if skip_section_level.is_some_and(|skip_lvl| level <= skip_lvl) {
                     skip_section_level = None;
@@ -265,10 +304,14 @@ fn check_markdown_paths(root: &Path, errors: &mut Vec<String>) -> (usize, usize)
             }
 
             if skip_section_level.is_some() {
+                open_backticks = None;
                 continue;
             }
 
             let trimmed = line.trim();
+            if trimmed.is_empty() {
+                open_backticks = None;
+            }
             if in_historical_note {
                 if trimmed.is_empty() || trimmed.ends_with(")*") {
                     in_historical_note = false;
@@ -276,21 +319,26 @@ fn check_markdown_paths(root: &Path, errors: &mut Vec<String>) -> (usize, usize)
                 continue;
             }
             if trimmed.starts_with("*(Historical note:") {
+                open_backticks = None;
                 if !trimmed.ends_with(")*") {
                     in_historical_note = true;
                 }
                 continue;
             }
 
-            for span in extract_inline_backticks(line) {
+            line_spans.clear();
+            scan_inline_backticks_line(line, line_no, &mut open_backticks, &mut line_spans);
+            for (span_line, span) in &line_spans {
                 let Some(candidate) = repo_path_candidate(span) else { continue };
                 paths_checked += 1;
                 let check_rel = candidate.trim_end_matches('/');
                 let has_parent_ref =
                     Path::new(check_rel).components().any(|c| matches!(c, std::path::Component::ParentDir));
                 if has_parent_ref || !root.join(check_rel).exists() {
-                    errors
-                        .push(format!("{}:{line_no}: dead repo path `{span}` (missing `{candidate}`)", rel.display()));
+                    errors.push(format!(
+                        "{}:{span_line}: dead repo path `{span}` (missing `{candidate}`)",
+                        rel.display()
+                    ));
                 }
             }
         }
@@ -688,6 +736,18 @@ mod tests {
         assert!(err.contains("crates/missing/foo.rs"), "expected missing crate path: {err}");
         assert!(err.contains("docs/DESIGN.md:3"), "expected file+line: {err}");
         assert!(err.contains("vendor/ghostty/LICENSE"), "expected missing vendor path: {err}");
+    }
+
+    #[test]
+    fn dead_path_after_line_wrapped_inline_code_span_is_caught() {
+        let fx = minimal_valid_fixture("wrapped-code-span");
+        fx.write(
+            "docs/DESIGN.md",
+            concat!("# Design\n", "Run `cargo test\n", "--workspace` then read `crates/nope/gone.rs` carefully.\n",),
+        );
+        let err = check_doc_refs(fx.path()).unwrap_err();
+        assert!(err.contains("docs/DESIGN.md:3"), "expected line 3: {err}");
+        assert!(err.contains("crates/nope/gone.rs"), "expected dead path after wrapped span: {err}");
     }
 
     #[test]

@@ -333,6 +333,15 @@ fn format_row_vt(
         return;
     }
 
+    // Track whether the viewer may have scroll-created this row under a non-default BCE background
+    // (`D1`): hard CRLFs always reset SGR first, and `materialize_pending_wrap` resets SGR before
+    // firing autowrap, so the only case where the viewer fills a newly scrolled row with a colored
+    // BCE background is when `entered_pending_wrap` is active and the first emitted glyph at col 0
+    // triggers autowrap with `st.bg_color != StyleColor::None`. On such rows, default-styled
+    // unwritten runs must clear the scrolled-in fill with default `ECH` before `CUF`, and trailing
+    // unwritten cells past `end` must clear with default `EL 0` (`CSI K`).
+    let mut row_has_scrolled_bce_bg = false;
+
     let mut x = 0usize;
     while x < end {
         let cell = cells[x];
@@ -342,7 +351,8 @@ fn format_row_vt(
         }
 
         // Preserve unwritten empty cells (`content == 0`) without turning them into literal `' '`:
-        // - Default-styled, unlinked empty runs advance the cursor with `CSI n C` (CUF).
+        // - Default-styled, unlinked empty runs advance the cursor with `CSI n C` (CUF), preceded
+        //   by default `CSI n X` (ECH) if this row may carry a scrolled-in BCE background (`D1`).
         // - BCE background-only empty runs erase with `CSI n X` (ECH) + `CSI n C` (CUF).
         // If this run starts at col 0 while the viewer is parked in `pending_wrap` from the
         // previous soft-wrapped row, materialize the wrap onto this row before emitting CUF/ECH.
@@ -365,6 +375,17 @@ fn format_row_vt(
                 let cuf_len = if need_margin_space { run - 1 } else { run };
                 if x == 0 && opts.entered_pending_wrap && cuf_len > 0 {
                     materialize_pending_wrap(cur_style, cur_link, true, out);
+                }
+                if row_has_scrolled_bce_bg && cuf_len > 0 {
+                    if *cur_link != 0 {
+                        out.push_str("\x1b]8;;\x1b\\");
+                        *cur_link = 0;
+                    }
+                    if !cur_style.is_default() {
+                        out.push_str("\x1b[0m");
+                        *cur_style = Style::default();
+                    }
+                    push_ech(cuf_len, out);
                 }
                 push_cuf(cuf_len, out);
                 if need_margin_space {
@@ -422,6 +443,9 @@ fn format_row_vt(
         }
 
         let st = row.style(cell.style_id);
+        if x == 0 && opts.entered_pending_wrap && st.bg_color != StyleColor::None {
+            row_has_scrolled_bce_bg = true;
+        }
         if st != *cur_style {
             write_sgr(st, out);
             *cur_style = st;
@@ -447,6 +471,18 @@ fn format_row_vt(
             out.push(' ');
         }
         x += 1;
+    }
+
+    if row_has_scrolled_bce_bg && !opts.will_soft_wrap && end < cells.len() {
+        if *cur_link != 0 {
+            out.push_str("\x1b]8;;\x1b\\");
+            *cur_link = 0;
+        }
+        if !cur_style.is_default() {
+            out.push_str("\x1b[0m");
+            *cur_style = Style::default();
+        }
+        out.push_str("\x1b[K");
     }
 }
 

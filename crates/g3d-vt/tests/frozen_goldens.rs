@@ -972,7 +972,67 @@ fn byte_budget_clamped_widen_and_zero_cap_prunes_scrollback_for_snapshot_decode(
     }
 }
 
-/// Seeded `format_rows` VT repaint roundtrip fuzz (default 50 seeds; scaled by `G3D_VT_FUZZ_SEEDS`
+/// Regression pin (`D1`): when a soft-wrapped wide character carrying a non-default BCE background
+/// scrolls a new row into view (`repaint::live` history path, `FormatOptions::vt(true, true, NONE)`),
+/// subsequent default-styled unwritten cells before a dropped trailing `WideSpacerHead` (or at the
+/// end of the row) must clear the scrolled-in BCE fill with default `ECH`/`EL` instead of leaving
+/// the colored background behind via bare `CUF`.
+#[test]
+fn format_rows_history_repaint_clears_scrolled_bce_bg_before_dropped_spacer() {
+    let mut src = Terminal::with_scrollback(4, 2, 6);
+    Stream::new().process("x\r\ny\r\nabc\x1b[41m漢\x1b[0m\x1b[K\x1b[C字".as_bytes(), &mut src);
+
+    let total = src.screen().total_rows();
+    assert!(total >= 5, "expected scrolled history rows, got {total}");
+    let vt = format_rows(&src, 0, total - 1, FormatOptions::vt(true, true, FormatExtras::NONE));
+
+    let mut dst = Terminal::with_scrollback(4, 2, 6);
+    Stream::new().process(&vt, &mut dst);
+    dst.primary.assert_invariants();
+
+    assert_eq!(
+        dst.screen().total_rows(),
+        src.screen().total_rows(),
+        "row count mismatch; vt={:?}",
+        String::from_utf8_lossy(&vt)
+    );
+    for sy in 0..total {
+        let srow = src.screen().screen_row(sy);
+        let drow = dst.screen().screen_row(sy);
+        assert_eq!(drow.wrapped(), srow.wrapped(), "wrapped flag mismatch on row {sy}");
+        for col in 0..4 {
+            let sc = srow.cells()[col];
+            let dc = drow.cells()[col];
+            let norm = |c: g3d_vt::Cell| if c.content == u32::from(b' ') { 0 } else { c.content };
+            assert_eq!(
+                norm(dc),
+                norm(sc),
+                "visible content mismatch at row {sy} col {col}; vt={:?}",
+                String::from_utf8_lossy(&vt)
+            );
+            assert_eq!(
+                drow.style(dc.style_id),
+                srow.style(sc.style_id),
+                "style mismatch at row {sy} col {col}; vt={:?}",
+                String::from_utf8_lossy(&vt)
+            );
+        }
+    }
+    // Pin exact strict preservation on row 3 col 2 (unwritten `content == 0` + default bg)
+    // and row 3 col 3 (`WideSpacerHead` before `字` on row 4).
+    let drow3 = dst.screen().screen_row(3);
+    let c3_2 = drow3.cells()[2];
+    assert_eq!(
+        c3_2.content,
+        0,
+        "row 3 col 2 must stay unwritten (content == 0); vt={:?}",
+        String::from_utf8_lossy(&vt)
+    );
+    assert_eq!(drow3.style(c3_2.style_id), Style::default(), "row 3 col 2 must clear scrolled-in BCE bg");
+    assert_eq!(drow3.cells()[3].wide_tag(), WideTag::WideSpacerHead, "row 3 col 3 must recreate WideSpacerHead");
+}
+
+/// Seeded `format_rows` VT repaint roundtrip fuzz (default 120 seeds; scaled by `G3D_VT_FUZZ_SEEDS`
 /// / `xtask verify-deep --seeds N`): proves that formatting any randomized active screen with
 /// `FormatOptions::vt(false, true, FormatExtras::ALL)` and replaying into a fresh viewer reproduces
 /// cells, styles, hyperlinks, soft-wrap flags, unwritten empty cells (`content == 0`), cursor,
@@ -1031,7 +1091,7 @@ fn format_rows_vt_repaint_roundtrip_fuzz() {
     ];
     let zwj_op: &[u8] = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".as_bytes();
 
-    let seeds = fuzz_seeds(50);
+    let seeds = fuzz_seeds(120);
     for seed in 1..=seeds {
         let mut r = FuzzRng::from_seed(seed ^ 0x5A5A_A5A5_1234_5678);
         let cols = 4 + r.below(28);

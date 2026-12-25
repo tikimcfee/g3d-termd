@@ -11,11 +11,13 @@ pub mod cell_width;
 pub mod term;
 
 pub use term::color::{Palette, Rgb, default_palette};
+pub use term::format::{FormatExtras, FormatKind, FormatOptions, format_rows, write_sgr};
 pub use term::modes::Mode;
 pub use term::page::{
     CLUSTER_BASE, Cell, Page, PageClusterTable, PageStyleTable, RowFlags, RowMeta, RowView, SemanticPrompt, WideTag,
 };
 pub use term::screen::{CursorStyle, Screen};
+pub use term::snapshot::{SnapshotError, decode_snapshot, encode_snapshot};
 pub use term::stream::Stream;
 pub use term::style::{Style, StyleColor, StyleFlags, Underline};
 pub use term::terminal::{ActiveScreen, MouseFormat, MouseTracking, TermEvent, Terminal};

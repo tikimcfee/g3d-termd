@@ -104,7 +104,7 @@ pub fn mode_entry(mode: Mode) -> (u16, bool, bool) {
 /// Every mode, in declaration order. `ALL_MODES[i] as usize == i` holds (see
 /// tests), which is what lets the state below key its bit sets on the enum
 /// discriminant.
-const ALL_MODES: [Mode; MODE_COUNT] = {
+pub const ALL_MODES: [Mode; MODE_COUNT] = {
     use Mode::*;
     [
         DisableKeyboard,
@@ -272,6 +272,17 @@ impl ModeState {
         let bit = mode_bit(mode);
         self.values = (self.values & !bit) | (self.saved & bit);
         self.values & bit != 0
+    }
+
+    /// Raw `(values, saved)` bitsets for compact binary snapshots.
+    pub fn raw_bits(&self) -> (u64, u64) {
+        (self.values, self.saved)
+    }
+
+    /// Reconstruct from raw `(values, saved)` bitsets captured by [`Self::raw_bits`].
+    pub fn from_raw_bits(values: u64, saved: u64) -> Self {
+        let mask = if MODE_COUNT == 64 { u64::MAX } else { (1u64 << MODE_COUNT) - 1 };
+        Self { values: values & mask, saved: saved & mask, default: default_bits() }
     }
 
     /// Reset all modes to defaults, clearing saved state (RIS/DECSTR use).

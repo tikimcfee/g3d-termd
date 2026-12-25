@@ -71,6 +71,7 @@ pub enum TermEvent {
     ClipboardRead { kind: u8 },
     PwdChanged(String),
     Notification { title: String, body: String },
+    Reset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +159,16 @@ pub struct Terminal {
     row_id_gen: Arc<AtomicU64>,
     row_gen_counter: Arc<AtomicU64>,
 
+    // Optional daemon configuration (scrollback byte budget, cell pixel size,
+    // XTVERSION / XTGETTCAP identity, and OSC 52 write/read policy).
+    scrollback_max_bytes: Option<usize>,
+    cell_width_px: u32,
+    cell_height_px: u32,
+    xtversion: String,
+    terminfo_name: String,
+    reply_clipboard_read: bool,
+    max_clipboard_bytes: Option<usize>,
+
     // DCS accumulation (DECRQSS / XTGETTCAP replies only).
     dcs_kind: DcsKind,
     dcs_buf: Vec<u8>,
@@ -215,6 +226,13 @@ impl Terminal {
             screen_switched_since_fill: false,
             row_id_gen,
             row_gen_counter,
+            scrollback_max_bytes: None,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            xtversion: "terminal 0.1.0".to_owned(),
+            terminfo_name: "xterm-256color".to_owned(),
+            reply_clipboard_read: true,
+            max_clipboard_bytes: None,
             dcs_kind: DcsKind::Ignore,
             dcs_buf: Vec::new(),
         }
@@ -298,6 +316,115 @@ impl Terminal {
         }
     }
 
+    /// Configure scrollback as a byte budget (recomputed in rows on each column resize).
+    pub fn set_scrollback_max_bytes(&mut self, bytes: usize) {
+        self.scrollback_max_bytes = Some(bytes);
+        let row_bytes =
+            self.cols().saturating_mul(std::mem::size_of::<crate::Cell>()) + std::mem::size_of::<crate::RowMeta>();
+        let max_rows = if bytes == 0 || row_bytes == 0 { 0 } else { bytes / row_bytes };
+        self.primary.set_max_scrollback(max_rows);
+    }
+
+    /// Configured scrollback byte budget, if any.
+    pub fn scrollback_max_bytes(&self) -> Option<usize> {
+        self.scrollback_max_bytes
+    }
+
+    /// Configure the theme baseline foreground, background, and cursor colors (updating the live
+    /// defaults when not overridden by OSC 10/11/12).
+    pub fn set_default_colors(&mut self, fg: Rgb, bg: Rgb, cursor: Option<Rgb>) {
+        self.base_fg = fg;
+        self.base_bg = bg;
+        self.base_cursor = cursor;
+        if !self.foreground_override {
+            self.default_fg = fg;
+        }
+        if !self.background_override {
+            self.default_bg = bg;
+        }
+        self.known_theme_colors[256] = true;
+        self.known_theme_colors[257] = true;
+        self.known_theme_colors[258] = true;
+    }
+
+    /// Configure cell pixel dimensions reported by CSI 14 t / 16 t / mode 2048.
+    pub fn set_cell_pixel_size(&mut self, width_px: u32, height_px: u32) {
+        self.cell_width_px = width_px.max(1);
+        self.cell_height_px = height_px.max(1);
+    }
+
+    /// Cell pixel dimensions `(width_px, height_px)`.
+    pub fn cell_pixel_size(&self) -> (u32, u32) {
+        (self.cell_width_px, self.cell_height_px)
+    }
+
+    /// Configure the identity string returned by `CSI > q` (`XTVERSION`).
+    pub fn set_xtversion(&mut self, version: impl Into<String>) {
+        self.xtversion = version.into();
+    }
+
+    /// Configure the terminfo name returned by `DCS + q 544E ST` (`XTGETTCAP TN`).
+    pub fn set_terminfo_name(&mut self, name: impl Into<String>) {
+        self.terminfo_name = name.into();
+    }
+
+    /// Control whether `OSC 52;?;` emits an empty reply (`true`, default) or stays silent (`false`).
+    pub fn set_reply_clipboard_read(&mut self, allow: bool) {
+        self.reply_clipboard_read = allow;
+    }
+
+    /// Maximum decoded byte length accepted for `OSC 52` clipboard writes (`None` = unbounded
+    /// beyond the OSC parser limit).
+    pub fn set_clipboard_write_max_bytes(&mut self, max: Option<usize>) {
+        self.max_clipboard_bytes = max;
+    }
+
+    /// True when any mouse tracking mode (`?9`, `?1000`, `?1002`, `?1003`) is active.
+    #[inline]
+    pub fn is_mouse_tracking(&self) -> bool {
+        self.modes.get(Mode::MouseEventX10)
+            || self.modes.get(Mode::MouseEventNormal)
+            || self.modes.get(Mode::MouseEventButton)
+            || self.modes.get(Mode::MouseEventAny)
+    }
+
+    /// Current active hyperlink id (`0` = none), for snapshot & formatter serialization.
+    #[inline]
+    pub fn current_hyperlink_id(&self) -> u32 {
+        self.current_hyperlink
+    }
+
+    /// Restore the active hyperlink id (internal helper for snapshots).
+    pub(crate) fn set_current_hyperlink_id(&mut self, id: u32) {
+        self.current_hyperlink = if (id as usize) <= self.hyperlinks.len() { id } else { 0 };
+    }
+
+    /// Approximate heap bytes currently owned by this terminal's screens and hyperlink tables.
+    pub fn memory_usage_bytes(&self) -> usize {
+        let links: usize = self.hyperlinks.capacity() * std::mem::size_of::<String>()
+            + self.hyperlinks.iter().map(String::capacity).sum::<usize>()
+            + self.hyperlink_ids.capacity() * (std::mem::size_of::<String>() + 12);
+        self.primary.memory_usage_bytes() + self.alternate.memory_usage_bytes() + links
+    }
+
+    /// Rebuild `hyperlink_ids` index from `self.hyperlinks` (after snapshot restore).
+    pub(crate) fn rebuild_hyperlink_index(&mut self) {
+        self.hyperlink_ids.clear();
+        for (i, uri) in self.hyperlinks.iter().enumerate() {
+            self.hyperlink_ids.insert(uri.clone(), (i + 1) as u32);
+        }
+        let live = self.hyperlinks.len();
+        self.hyperlink_gc_threshold = (live.saturating_mul(2)).clamp(HYPERLINK_GC_THRESHOLD, HYPERLINK_HARD_LIMIT);
+        self.hyperlink_gc_cooldown = 0;
+    }
+
+    /// Advance the terminal-wide monotonic `row_id` and `row_gen` counters to at least `min_id`
+    /// and `min_gen` (after snapshot restore).
+    pub(crate) fn advance_row_counters(&self, min_id: u64, min_gen: u64) {
+        self.row_id_gen.fetch_max(min_id.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.row_gen_counter.fetch_max(min_gen.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -308,6 +435,12 @@ impl Terminal {
         }
         if cols == self.cols() && rows == self.rows() {
             return;
+        }
+        if let Some(bytes) = self.scrollback_max_bytes {
+            let row_bytes =
+                cols.saturating_mul(std::mem::size_of::<crate::Cell>()) + std::mem::size_of::<crate::RowMeta>();
+            let max_rows = if bytes == 0 || row_bytes == 0 { 0 } else { bytes / row_bytes };
+            self.primary.max_scrollback = max_rows;
         }
         if self.modes.get(Mode::Wraparound) {
             self.primary.resize_reflow(cols, rows);
@@ -331,8 +464,9 @@ impl Terminal {
             return;
         }
         // Mode 2048 in-band size report: CSI 48 ; rows ; cols ; height ; width t
-        // (pixel sizes unknown here; 0 is allowed).
-        let s = format!("\x1b[48;{};{};0;0t", self.rows(), self.cols());
+        let h_px = self.rows().saturating_mul(self.cell_height_px as usize);
+        let w_px = self.cols().saturating_mul(self.cell_width_px as usize);
+        let s = format!("\x1b[48;{};{};{};{}t", self.rows(), self.cols(), h_px, w_px);
         self.push_outbound(s.as_bytes());
     }
 
@@ -1843,15 +1977,24 @@ impl Terminal {
             Mode::MouseEventAny => MouseTracking::Any,
             _ => return,
         };
+        // Ghostty keeps the 4 mouse tracking bits independent in `self.modes`
+        // (`is_mouse_tracking` is their OR). On `DECSET`, the newly enabled mode
+        // becomes active; on `DECRST`, only fall back when disabling the active
+        // mode (or recompute from remaining active bits by priority).
         if enable {
-            for sibling in [Mode::MouseEventX10, Mode::MouseEventNormal, Mode::MouseEventButton, Mode::MouseEventAny] {
-                if sibling != mode {
-                    self.modes.set(sibling, false);
-                }
-            }
             self.mouse_tracking = target;
         } else if self.mouse_tracking == target {
-            self.mouse_tracking = MouseTracking::Off;
+            self.mouse_tracking = if self.modes.get(Mode::MouseEventAny) {
+                MouseTracking::Any
+            } else if self.modes.get(Mode::MouseEventButton) {
+                MouseTracking::Button
+            } else if self.modes.get(Mode::MouseEventNormal) {
+                MouseTracking::Normal
+            } else if self.modes.get(Mode::MouseEventX10) {
+                MouseTracking::X10
+            } else {
+                MouseTracking::Off
+            };
         }
     }
 
@@ -1864,16 +2007,19 @@ impl Terminal {
             _ => return,
         };
         if enable {
-            for sibling in
-                [Mode::MouseFormatUtf8, Mode::MouseFormatSgr, Mode::MouseFormatUrxvt, Mode::MouseFormatSgrPixels]
-            {
-                if sibling != mode {
-                    self.modes.set(sibling, false);
-                }
-            }
             self.mouse_format = target;
         } else if self.mouse_format == target {
-            self.mouse_format = MouseFormat::X10;
+            self.mouse_format = if self.modes.get(Mode::MouseFormatSgrPixels) {
+                MouseFormat::SgrPixels
+            } else if self.modes.get(Mode::MouseFormatSgr) {
+                MouseFormat::Sgr
+            } else if self.modes.get(Mode::MouseFormatUrxvt) {
+                MouseFormat::Urxvt
+            } else if self.modes.get(Mode::MouseFormatUtf8) {
+                MouseFormat::Utf8
+            } else {
+                MouseFormat::X10
+            };
         }
     }
 
@@ -2144,7 +2290,8 @@ impl Terminal {
             }
             (b'q', [b'>']) => {
                 // XTVERSION.
-                self.push_outbound(b"\x1bP>|terminal 0.1.0\x1b\\");
+                let reply = format!("\x1bP>|{}\x1b\\", self.xtversion);
+                self.push_outbound(reply.as_bytes());
             }
             (b'r', []) if !private => {
                 let s = self.screen();
@@ -2205,13 +2352,14 @@ impl Terminal {
                 if !self.passive {
                     match csi.get_allow_zero(0, 0) {
                         14 => {
-                            // Text area size in pixels: unknown, report cells*8x16
-                            // (apps mostly want a nonzero sane value).
-                            let s = format!("\x1b[4;{};{}t", self.rows() * 16, self.cols() * 8);
+                            let h_px = self.rows().saturating_mul(self.cell_height_px as usize);
+                            let w_px = self.cols().saturating_mul(self.cell_width_px as usize);
+                            let s = format!("\x1b[4;{h_px};{w_px}t");
                             self.push_outbound(s.as_bytes());
                         }
                         16 => {
-                            self.push_outbound(b"\x1b[6;16;8t");
+                            let s = format!("\x1b[6;{};{}t", self.cell_height_px, self.cell_width_px);
+                            self.push_outbound(s.as_bytes());
                         }
                         18 => {
                             let s = format!("\x1b[8;{};{}t", self.rows(), self.cols());
@@ -2348,15 +2496,16 @@ impl Terminal {
             OscCommand::ClipboardContents { kind, data, terminator } => {
                 if data == "?" {
                     self.push_event(TermEvent::ClipboardRead { kind });
-                    if !self.passive {
+                    if !self.passive && self.reply_clipboard_read {
                         // Clipboard reads are denied (secure default): reply
-                        // with an empty payload.
+                        // with an empty payload when replies are enabled.
                         let mut reply = format!("\x1b]52;{};", kind as char).into_bytes();
                         reply.extend_from_slice(terminator.bytes());
                         self.push_outbound(&reply);
                     }
-                } else if let Some(text) = base64_decode(data.as_bytes())
-                    && let Ok(text) = String::from_utf8(text)
+                } else if let Some(decoded) = base64_decode(data.as_bytes())
+                    && self.max_clipboard_bytes.is_none_or(|max| decoded.len() <= max)
+                    && let Ok(text) = String::from_utf8(decoded)
                 {
                     self.push_event(TermEvent::ClipboardSet { kind, text });
                 }
@@ -2723,7 +2872,19 @@ impl Terminal {
                 }
             }
             DcsKind::Xtgettcap => {
-                self.push_outbound(b"\x1bP0+r\x1b\\");
+                // Support `TN` (`544E`, terminfo name) matching libghostty-vt; reply
+                // `ESC P 0 + r ESC \` for unsupported capabilities.
+                if self.dcs_buf.eq_ignore_ascii_case(b"544E") && !self.terminfo_name.is_empty() {
+                    let mut reply = String::from("\x1bP1+r544E=");
+                    for &b in self.terminfo_name.as_bytes() {
+                        use std::fmt::Write as _;
+                        let _ = write!(reply, "{b:02X}");
+                    }
+                    reply.push_str("\x1b\\");
+                    self.push_outbound(reply.as_bytes());
+                } else {
+                    self.push_outbound(b"\x1bP0+r\x1b\\");
+                }
             }
             DcsKind::Ignore => {}
         }
@@ -2809,6 +2970,7 @@ impl Terminal {
         self.screen_switched_since_fill = true;
         self.dirty = true;
         self.all_rows_dirty = true;
+        self.push_event(TermEvent::Reset);
     }
 }
 
@@ -3503,6 +3665,27 @@ mod tests {
         assert!(st.flags.has(StyleFlags::BOLD));
         assert_eq!(st.fg_color, StyleColor::Rgb(Rgb::new(1, 2, 3)));
         assert_eq!(st.bg_color, StyleColor::Rgb(Rgb::new(9, 9, 9)));
+    }
+
+    /// Disabling an inactive mouse tracking mode (`?1000l`) while another (`?1002`) is active
+    /// must keep `mouse_tracking == Button` and `is_mouse_tracking() == true`, and disabling
+    /// `?1002l` while `?1000` is also set falls back to `Normal`.
+    #[test]
+    fn mouse_mode_decrst_preserves_other_active_tracking_and_format_modes() {
+        let mut s = Stream::new();
+        let mut t = Terminal::new(40, 10);
+        feed(&mut s, &mut t, b"\x1b[?1002h\x1b[?1006h\x1b[?1000l");
+        assert!(t.is_mouse_tracking());
+        assert_eq!(t.mouse_tracking, MouseTracking::Button);
+        assert_eq!(t.mouse_format, MouseFormat::Sgr);
+
+        feed(&mut s, &mut t, b"\x1b[?1000h\x1b[?1002h\x1b[?1002l");
+        assert!(t.is_mouse_tracking());
+        assert_eq!(t.mouse_tracking, MouseTracking::Normal);
+
+        feed(&mut s, &mut t, b"\x1b[?1000l");
+        assert!(!t.is_mouse_tracking());
+        assert_eq!(t.mouse_tracking, MouseTracking::Off);
     }
 
     /// Unit contract (`D2b` + `D3`): reflowing 300 lines of 80 unique truecolor cells across

@@ -49,6 +49,12 @@ fn scan_printable_ascii(bytes: &[u8]) -> usize {
 pub struct Stream {
     pub parser: Parser,
     pub utf8: Utf8Decoder,
+    /// Maximum raw bytes recorded for an unfinished escape/UTF-8 sequence (`0` = disabled).
+    continuation_max: usize,
+    /// Raw bytes of the current unfinished escape or multibyte UTF-8 sequence.
+    continuation: Vec<u8>,
+    /// True when the current unfinished sequence exceeded `continuation_max`.
+    continuation_overflowed: bool,
 }
 
 impl Default for Stream {
@@ -59,7 +65,55 @@ impl Default for Stream {
 
 impl Stream {
     pub fn new() -> Self {
-        Self { parser: Parser::new(), utf8: Utf8Decoder::new() }
+        Self {
+            parser: Parser::new(),
+            utf8: Utf8Decoder::new(),
+            continuation_max: 0,
+            continuation: Vec::new(),
+            continuation_overflowed: false,
+        }
+    }
+
+    /// Enable (or disable with `0`) retention of unfinished escape/UTF-8 sequence bytes so a
+    /// live VT repaint can continue an in-flight sequence across a subscribe or upgrade cut.
+    pub fn set_continuation_max_bytes(&mut self, max: usize) {
+        self.continuation_max = max;
+        if max == 0 {
+            self.continuation.clear();
+            self.continuation_overflowed = false;
+        }
+    }
+
+    /// Raises the OSC 52 payload byte cap in the underlying OSC parser.
+    pub fn set_max_osc52_bytes(&mut self, max: usize) {
+        self.parser.osc_parser.set_max_osc52_data(max);
+    }
+
+    /// Unfinished escape/UTF-8 bytes currently mid-sequence, empty when at ground or overflowed.
+    #[inline]
+    pub fn continuation_bytes(&self) -> &[u8] {
+        if self.continuation_max == 0 || self.continuation_overflowed { &[] } else { &self.continuation }
+    }
+
+    #[inline]
+    fn record_cont_byte(&mut self, b: u8) {
+        if self.continuation_max == 0 || self.continuation_overflowed {
+            return;
+        }
+        if self.continuation.len() < self.continuation_max {
+            self.continuation.push(b);
+        } else {
+            self.continuation.clear();
+            self.continuation_overflowed = true;
+        }
+    }
+
+    #[inline]
+    fn maybe_clear_cont(&mut self) {
+        if self.continuation_max != 0 && self.parser.state == State::Ground && self.utf8.is_ground() {
+            self.continuation.clear();
+            self.continuation_overflowed = false;
+        }
     }
 
     /// Cumulative UTF-8 and VT escape sequence parse errors observed by this stream.
@@ -69,6 +123,7 @@ impl Stream {
     }
 
     pub fn process(&mut self, bytes: &[u8], terminal: &mut Terminal) {
+        let track_cont = self.continuation_max != 0;
         let mut i = 0;
         let len = bytes.len();
         while i < len {
@@ -86,6 +141,11 @@ impl Stream {
                     0x1b => {
                         self.parser.state = State::Escape;
                         self.parser.clear();
+                        if track_cont {
+                            self.continuation.clear();
+                            self.continuation_overflowed = false;
+                            self.record_cont_byte(0x1b);
+                        }
                         i += 1;
                         continue;
                     }
@@ -105,17 +165,57 @@ impl Stream {
                     }
                     _ => {}
                 }
-                self.next_utf8(bytes[i], terminal);
+                let b = bytes[i];
+                self.next_utf8(b, terminal);
+                if track_cont {
+                    if self.parser.state == State::Escape && b == 0x1b {
+                        self.continuation.clear();
+                        self.continuation_overflowed = false;
+                        self.record_cont_byte(b);
+                    } else if !self.utf8.is_ground() || self.parser.state != State::Ground {
+                        self.record_cont_byte(b);
+                    } else {
+                        self.continuation.clear();
+                        self.continuation_overflowed = false;
+                    }
+                }
                 i += 1;
             } else if self.parser.state != State::Ground {
                 // Stay in tight parser loop until returning to Ground, avoiding per-byte
                 // UTF-8 / ASCII-scan checks inside CSI/SGR/OSC sequences.
-                while i < len && self.parser.state != State::Ground {
-                    self.parser.step(bytes[i], |action| terminal.dispatch(action));
-                    i += 1;
+                if !track_cont {
+                    while i < len && self.parser.state != State::Ground {
+                        self.parser.step(bytes[i], |action| terminal.dispatch(action));
+                        i += 1;
+                    }
+                } else {
+                    while i < len && self.parser.state != State::Ground {
+                        let b = bytes[i];
+                        self.parser.step(b, |action| terminal.dispatch(action));
+                        if self.parser.state == State::Ground {
+                            self.continuation.clear();
+                            self.continuation_overflowed = false;
+                        } else {
+                            self.record_cont_byte(b);
+                        }
+                        i += 1;
+                    }
                 }
             } else {
-                self.next_utf8(bytes[i], terminal);
+                let b = bytes[i];
+                self.next_utf8(b, terminal);
+                if track_cont {
+                    if self.parser.state == State::Escape && b == 0x1b {
+                        self.continuation.clear();
+                        self.continuation_overflowed = false;
+                        self.record_cont_byte(b);
+                    } else if !self.utf8.is_ground() || self.parser.state != State::Ground {
+                        self.record_cont_byte(b);
+                    } else {
+                        self.continuation.clear();
+                        self.continuation_overflowed = false;
+                    }
+                }
                 i += 1;
             }
         }
@@ -127,6 +227,13 @@ impl Stream {
             self.next_utf8(byte, terminal);
         } else {
             self.next_non_utf8(byte, terminal);
+        }
+        if self.continuation_max != 0 {
+            if self.parser.state == State::Ground && self.utf8.is_ground() {
+                self.maybe_clear_cont();
+            } else {
+                self.record_cont_byte(byte);
+            }
         }
     }
 

@@ -329,6 +329,231 @@ impl Screen {
         }
     }
 
+    /// Visit screen rows `start_y..=end_y` (clamped to `0..total_rows()`) in strict O(N) linear
+    /// time without re-scanning pages per row.
+    pub fn for_each_screen_row(&self, start_y: usize, end_y: usize, mut f: impl FnMut(usize, RowView<'_>)) {
+        if self.total_rows == 0 || start_y >= self.total_rows || start_y > end_y {
+            return;
+        }
+        let end_y = end_y.min(self.total_rows - 1);
+        let sb = self.scrollback_len();
+        if self.max_scrollback == 0 || start_y >= sb {
+            for sy in start_y..=end_y {
+                f(sy, self.viewport_row(sy - sb));
+            }
+            return;
+        }
+        let mut sy = 0usize;
+        for page in &self.pages {
+            let len = page.len_rows();
+            let page_end = sy + len;
+            if page_end <= start_y {
+                sy = page_end;
+                continue;
+            }
+            let from = start_y.saturating_sub(sy);
+            let to = (end_y + 1 - sy).min(len);
+            let start_phys = usize::from(page.start_row);
+            for off in from..to {
+                let cur_sy = sy + off;
+                let rg = if cur_sy >= sb { self.active_row_gen[cur_sy - sb] } else { 0 };
+                f(cur_sy, RowView::new(page, (start_phys + off) as u16, rg));
+            }
+            sy = page_end;
+            if sy > end_y {
+                break;
+            }
+        }
+    }
+
+    /// Find the current screen row index (`0..total_rows()`) whose `row_id` equals `target`,
+    /// or `None` if that row has been evicted or replaced.
+    pub fn find_row_id(&self, target: u64) -> Option<usize> {
+        let sb = self.scrollback_len();
+        // Check active viewport rows first (O(rows)).
+        for y in 0..self.rows {
+            if self.row_id(y) == target {
+                return Some(sb + y);
+            }
+        }
+        if sb == 0 {
+            return None;
+        }
+        // Scan scrollback pages in linear order.
+        let mut linear = 0usize;
+        for page in &self.pages {
+            let len = usize::from(page.len_rows);
+            let start = usize::from(page.start_row);
+            let take = len.min(sb.saturating_sub(linear));
+            for i in 0..take {
+                if page.meta((start + i) as u16).row_id == target {
+                    return Some(linear + i);
+                }
+            }
+            linear += take;
+            if linear >= sb {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Update `max_scrollback` and evict oldest scrollback rows if currently above the new cap.
+    pub fn set_max_scrollback(&mut self, max: usize) {
+        if self.max_scrollback == max {
+            return;
+        }
+        // When transitioning between `sb == 0` (single-page permutation ring) and `sb > 0`
+        // (linear page ring), rebuild via `resize_clamped` at the same dimensions if needed so
+        // the linear page invariant holds strictly.
+        let was_zero = self.max_scrollback == 0;
+        let now_zero = max == 0;
+        self.max_scrollback = max;
+        if was_zero != now_zero {
+            let (c, r) = (self.cols, self.rows);
+            let saved = self.saved_cursor.clone();
+            let cursor = self.cursor.clone();
+            let margins = (self.scroll_top, self.scroll_bottom, self.left_margin, self.right_margin);
+            let charsets = self.charsets.clone();
+            self.resize_clamped(c, r);
+            self.cursor = cursor;
+            self.saved_cursor = saved;
+            self.scroll_top = margins.0;
+            self.scroll_bottom = margins.1;
+            self.left_margin = margins.2;
+            self.right_margin = margins.3;
+            self.charsets = charsets;
+            return;
+        }
+        let max_total = self.rows.saturating_add(max);
+        if self.total_rows > max_total {
+            self.prune_scrollback_excess();
+        }
+    }
+
+    /// Approximate heap bytes owned by this screen's pages, active map, and generation table.
+    pub fn memory_usage_bytes(&self) -> usize {
+        let pages: usize = self.pages.iter().map(Page::memory_usage_bytes).sum();
+        let recycled = self.recycled_page.as_ref().map_or(0, Page::memory_usage_bytes);
+        pages
+            + recycled
+            + self.active_map.capacity() * std::mem::size_of::<(u32, u16)>()
+            + self.active_row_gen.capacity() * std::mem::size_of::<u64>()
+    }
+
+    /// Reinitialize storage for [`crate::term::snapshot::decode_snapshot`].
+    pub(crate) fn reset_for_snapshot(&mut self, cols: usize, rows: usize, max_scrollback: usize) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let cap_rows = if max_scrollback == 0 { rows } else { default_page_rows(cols).max(rows) };
+        let mut page = Page::new(cols, cap_rows);
+        page.len_rows = 0;
+        self.pages.clear();
+        self.pages.push_back(page);
+        self.recycled_page = None;
+        self.active_map = vec![(0, 0); rows];
+        self.active_row_gen = vec![1; rows];
+        self.total_rows = 0;
+        self.cols = cols;
+        self.rows = rows;
+        self.max_scrollback = max_scrollback;
+        self.style_cache.valid = false;
+        self.pending_scroll = PendingScroll { margin_moved_cols: vec![(0, 0); rows], ..Default::default() };
+    }
+
+    /// Append one decoded snapshot row (`row_idx` in `0..total`) into `self`, populating
+    /// scrollback + active rows in exact linear order.
+    pub(crate) fn write_snapshot_row(
+        &mut self,
+        row_idx: usize,
+        total: usize,
+        row_id: u64,
+        wrap_flags: u8,
+        semantic: SemanticPrompt,
+        cells: &[(Cell, Style, Option<String>, u32)],
+    ) {
+        let (pidx, phys) = if self.max_scrollback == 0 {
+            let p = &mut self.pages[0];
+            let phys = p.len_rows;
+            if usize::from(phys) < usize::from(p.cap_rows) {
+                p.len_rows += 1;
+            }
+            (0usize, phys.min(p.cap_rows.saturating_sub(1)))
+        } else {
+            let need_new = self
+                .pages
+                .back()
+                .is_none_or(|p| usize::from(p.start_row) + usize::from(p.len_rows) >= usize::from(p.cap_rows));
+            if need_new {
+                let cap_rows = default_page_rows(self.cols).max(self.rows);
+                self.pages.push_back(Page::new(self.cols, cap_rows));
+            }
+            let pidx = self.pages.len() - 1;
+            let p = &mut self.pages[pidx];
+            let phys = p.start_row + p.len_rows;
+            p.len_rows += 1;
+            (pidx, phys)
+        };
+
+        let p = &mut self.pages[pidx];
+        p.init_blank_phys_row(phys, row_id, &Style::default());
+        let mut has_styles = false;
+        let mut has_clusters = false;
+        let mut has_links = false;
+        // Arm flags before writing cells (`D2`).
+        p.meta_mut(phys).flags.set(RowFlags::HAS_STYLES | RowFlags::HAS_CLUSTERS, true);
+
+        for (x, (cell, st, cluster, lid)) in cells.iter().enumerate() {
+            if x >= self.cols {
+                break;
+            }
+            let sid = if st.is_default() {
+                0
+            } else {
+                has_styles = true;
+                p.intern_style(*st)
+            };
+            let content = if let Some(cl) = cluster {
+                if let Some(cid) = p.insert_cluster_str(cl) {
+                    has_clusters = true;
+                    crate::term::page::CLUSTER_BASE + cid
+                } else {
+                    0
+                }
+            } else {
+                cell.content
+            };
+            let meta = (cell.wide_tag() as u16)
+                | if *lid != 0 { Cell::HAS_HYPERLINK } else { 0 }
+                | if cell.is_protected() { Cell::PROTECTED } else { 0 };
+            let c = Cell { content, style_id: sid, meta };
+            if *lid != 0 {
+                p.set_hyperlink(phys, x as u16, *lid);
+                has_links = true;
+            }
+            p.row_cells_mut(phys)[x] = c;
+        }
+        let m = p.meta_mut(phys);
+        m.row_id = row_id;
+        m.flags.set(RowFlags::WRAPPED, (wrap_flags & RowFlags::WRAPPED) != 0);
+        m.flags.set(RowFlags::WRAP_CONTINUATION, (wrap_flags & RowFlags::WRAP_CONTINUATION) != 0);
+        m.flags.set(RowFlags::HAS_STYLES, has_styles);
+        m.flags.set(RowFlags::HAS_CLUSTERS, has_clusters);
+        m.flags.set(RowFlags::HAS_HYPERLINKS, has_links);
+        m.flags.set(RowFlags::DIRTY, true);
+        m.semantic = semantic;
+
+        self.total_rows = self.total_rows.saturating_add(1);
+        let sb = total.saturating_sub(self.rows);
+        if row_idx >= sb {
+            let active_y = row_idx - sb;
+            if active_y < self.rows {
+                self.active_map[active_y] = (pidx as u32, phys);
+                self.active_row_gen[active_y] = 1;
+            }
+        }
+    }
+
     /// Locate logical row `idx` in `0..self.total_rows` inside `self.pages`.
     fn locate_linear_row(&self, mut idx: usize) -> (usize, u16) {
         if self.max_scrollback == 0 {

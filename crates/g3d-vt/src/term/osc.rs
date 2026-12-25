@@ -158,11 +158,14 @@ pub enum OscCommand {
 }
 
 pub struct OscParser {
-    /// The raw OSC string, numeric prefix included, bounded by MAX_OSC_DATA.
+    /// The raw OSC string, numeric prefix included, bounded by MAX_OSC_DATA
+    /// (or `max_osc52_data` when the command starts with `"52;"`).
     buf: Vec<u8>,
     /// Set once a byte had to be dropped; the command is then invalid, which
     /// is what ghostty does when a capture write fails.
     overflow: bool,
+    /// Optional larger bound for OSC 52 clipboard writes (`>= MAX_OSC_DATA`).
+    max_osc52_data: usize,
 }
 
 impl Default for OscParser {
@@ -173,17 +176,32 @@ impl Default for OscParser {
 
 impl OscParser {
     pub fn new() -> Self {
-        Self { buf: Vec::with_capacity(256), overflow: false }
+        Self { buf: Vec::with_capacity(256), overflow: false, max_osc52_data: MAX_OSC_DATA }
+    }
+
+    /// Raises the byte cap specifically for OSC 52 (`52;...`) payloads while
+    /// keeping every other OSC capped at [`MAX_OSC_DATA`].
+    pub fn set_max_osc52_data(&mut self, max: usize) {
+        self.max_osc52_data = max.max(MAX_OSC_DATA);
     }
 
     pub fn reset(&mut self) {
         self.buf.clear();
+        // Release oversized clipboard buffers after large OSC 52 sequences so
+        // steady-state heap usage stays small.
+        if self.buf.capacity() > MAX_OSC_DATA * 2 {
+            self.buf = Vec::with_capacity(256);
+        }
         self.overflow = false;
     }
 
     /// Feed one payload byte (between `ESC ]` / 0x9d and the terminator).
     pub fn next(&mut self, byte: u8) {
-        if self.buf.len() >= MAX_OSC_DATA {
+        if self.overflow {
+            return;
+        }
+        let limit = if self.buf.starts_with(b"52;") { self.max_osc52_data } else { MAX_OSC_DATA };
+        if self.buf.len() >= limit {
             self.overflow = true;
             return;
         }

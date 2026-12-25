@@ -5,7 +5,7 @@
 //! and the `seq_marks` page. It runs and supervises the brain (`g3d-termd --brain`), which does
 //! everything else and can crash, be killed or be upgraded while every shell keeps running.
 //!
-//! One thread around a `poll` loop; no libghostty, no tokio; it never reads a PTY and parses no
+//! One thread around a `poll` loop; no g3d-vt, no tokio; it never reads a PTY and parses no
 //! client input. Its panics abort (the binary sets `panic = "abort"` for the holder's code path
 //! by aborting in the panic hook): unwinding can't help a process whose death ends every shell.
 

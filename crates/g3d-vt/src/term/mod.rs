@@ -26,12 +26,14 @@
 
 pub mod charsets;
 pub mod color;
+pub mod format;
 pub mod modes;
 pub mod osc;
 pub mod page;
 pub mod parser;
 pub mod screen;
 pub mod sgr;
+pub mod snapshot;
 pub mod stream;
 pub mod style;
 pub mod tabstops;

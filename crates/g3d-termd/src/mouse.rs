@@ -1,23 +1,46 @@
-//! The `mouse` op (PROTOCOL.md, "`mouse`"): a pointer event on the terminal's cells, encoded by
-//! libghostty's mouse encoder (Ghostty's src/input/mouse_encode.zig) against the terminal's live
-//! mouse modes: the tracking the program asked for (9 X10, 1000 normal, 1002 button-event, 1003
-//! any-event) and the report format (default, 1005 UTF-8, 1006 SGR, 1015 urxvt, 1016 SGR-pixels).
-//! The encoder drops what the mode doesn't report, as Ghostty does: motion without 1002/1003, a
-//! release under X10, a press of a button X10 has no code for, a cell past 223 in the default
-//! format. A wheel the program doesn't hear is Ghostty's alternate scroll on the alternate screen
-//! (mode 1007): cursor keys (Surface.zig, `scrollCallback`). It runs on the terminal's owner
-//! thread, the one that holds its `Terminal`, as `key` does.
+//! The `mouse` op (PROTOCOL.md, "`mouse`"): a pointer event on the terminal's cells, encoded
+//! against the terminal's live mouse modes: the tracking the program asked for (9 X10, 1000
+//! normal, 1002 button-event, 1003 any-event) and the report format (default, 1005 UTF-8, 1006
+//! SGR, 1015 urxvt, 1016 SGR-pixels). The encoder drops what the mode doesn't report, as Ghostty
+//! does: motion without 1002/1003, a release under X10, a press of a button X10 has no code for, a
+//! cell past 223 in the default format. A wheel the program doesn't hear is Ghostty's alternate
+//! scroll on the alternate screen (mode 1007): cursor keys (Surface.zig, `scrollCallback`). It
+//! runs on the terminal's owner thread, the one that holds its `Terminal`, as `key` does.
+//!
+//! Mouse protocol encoding is ported from Ghostty (`src/input/mouse.zig`,
+//! `src/input/mouse_encode.zig`, `src/renderer/size.zig`; MIT License, Copyright (c) 2024 Mitchell
+//! Hashimoto, Ghostty contributors).
 
-use crate::keys;
+use crate::keys::{self, Mods};
+use g3d_vt::{ActiveScreen, Mode as VtMode, MouseFormat, MouseTracking, Terminal};
 use g3d_wire::code;
 use g3d_wire::msg::{Mouse as WireMouse, MouseAction, MouseButton};
-use libghostty_vt::Terminal;
-use libghostty_vt::key::Mods;
-use libghostty_vt::mode::Mode as VtMode;
-use libghostty_vt::mouse::{Action, Button, Encoder, EncoderSize, Event, Position};
-use libghostty_vt::screen::Screen;
 
-/// A `mouse` request, checked: what libghostty's mouse event gets.
+/// Mouse event action (Ghostty `src/input/mouse.zig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Press,
+    Release,
+    Motion,
+}
+
+/// Mouse button identity (Ghostty `src/input/mouse.zig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+    Four,
+    Five,
+    Six,
+    Seven,
+    Eight,
+    Nine,
+    Ten,
+    Eleven,
+}
+
+/// A `mouse` request, checked: what the mouse encoder gets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub action: Action,
@@ -94,82 +117,126 @@ pub struct Geometry {
 
 /// The DEC modes the encoder reads from the terminal: tracking, then format.
 const MODES: [VtMode; 8] = [
-    VtMode::X10_MOUSE,
-    VtMode::NORMAL_MOUSE,
-    VtMode::BUTTON_MOUSE,
-    VtMode::ANY_MOUSE,
-    VtMode::UTF8_MOUSE,
-    VtMode::SGR_MOUSE,
-    VtMode::URXVT_MOUSE,
-    VtMode::SGR_PIXELS_MOUSE,
+    VtMode::MouseEventX10,
+    VtMode::MouseEventNormal,
+    VtMode::MouseEventButton,
+    VtMode::MouseEventAny,
+    VtMode::MouseFormatUtf8,
+    VtMode::MouseFormatSgr,
+    VtMode::MouseFormatUrxvt,
+    VtMode::MouseFormatSgrPixels,
 ];
 
-/// One terminal's mouse encoder and the event it reuses, on its owner thread.
+/// One terminal's mouse encoder state, on its owner thread.
+#[derive(Debug, Default)]
 pub struct Mouse {
-    enc: Encoder<'static>,
-    ev: Event<'static>,
-    /// What the encoder was last set to: the modes (one bit each of [`MODES`]) and the geometry.
-    /// libghostty forgets the cell it last reported whenever either is set, so they are set only
-    /// when they change.
-    set: Option<(u8, Geometry)>,
+    /// What the encoder was last set to: the modes (one bit each of [`MODES`]), the active
+    /// tracking/format selections, and the geometry. The cell last reported is cleared whenever
+    /// any of these change.
+    set: Option<(u8, MouseTracking, MouseFormat, Geometry)>,
+    /// Last reported viewport cell for motion deduplication (Ghostty's `last_cell`).
+    last_cell: Option<(u32, u32)>,
 }
 
 impl Mouse {
     pub fn new() -> Result<Self, String> {
-        let mut enc = Encoder::new().map_err(|e| format!("mouse encoder: {e}"))?;
-        // Motion is reported once per cell (Ghostty's `last_cell`): a client that sends every
-        // pixel still makes one report per cell crossed. SGR-pixels reports every move.
-        enc.set_track_last_cell(true);
-        Ok(Self { enc, ev: Event::new().map_err(|e| format!("mouse event: {e}"))?, set: None })
+        Ok(Self { set: None, last_cell: None })
     }
 
     /// The bytes `s` is in `term`'s current mouse modes (empty: the program didn't ask for it).
-    pub fn encode(&mut self, term: &Terminal<'_, '_>, g: Geometry, s: &Spec) -> Result<Vec<u8>, String> {
-        let tracking = term.is_mouse_tracking().map_err(|e| format!("mouse tracking: {e}"))?;
-        if !tracking {
+    pub fn encode(&mut self, term: &Terminal, g: Geometry, s: &Spec) -> Result<Vec<u8>, String> {
+        if !term.is_mouse_tracking() {
             return Ok(match s.button.and_then(wheel_vertical) {
                 Some(up) => alternate_scroll(term, up),
                 None => Vec::new(),
             });
         }
-        let (w, h) = (u32::from(g.cols) * g.cell_w, u32::from(g.rows) * g.cell_h);
-        let modes = MODES.iter().enumerate().fold(0u8, |m, (i, &v)| m | (u8::from(term.mode(v).unwrap_or(false)) << i));
-        if self.set != Some((modes, g)) {
-            self.enc
-                .set_options_from_terminal(term)
-                .set_size(EncoderSize {
-                    screen_width: w,
-                    screen_height: h,
-                    cell_width: g.cell_w,
-                    cell_height: g.cell_h,
-                    padding_top: 0,
-                    padding_bottom: 0,
-                    padding_right: 0,
-                    padding_left: 0,
-                })
-                .map_err(|e| format!("mouse geometry {g:?}: {e}"))?;
-            self.set = Some((modes, g));
+        if g.cell_w == 0 || g.cell_h == 0 {
+            return Err(format!("mouse geometry {g:?}: cell width and height must be non-zero"));
         }
-        self.enc.set_any_button_pressed(s.button.is_some() && s.action != Action::Release);
+        let modes = MODES.iter().enumerate().fold(0u8, |m, (i, &v)| m | (u8::from(term.modes.get(v)) << i));
+        let tracking = term.mouse_tracking;
+        let format = term.mouse_format;
+        if self.set != Some((modes, tracking, format, g)) {
+            self.last_cell = None;
+            self.set = Some((modes, tracking, format, g));
+        }
+        if !should_report(s.action, s.button, tracking) {
+            return Ok(Vec::new());
+        }
+        let (w, h) = (u32::from(g.cols) * g.cell_w, u32::from(g.rows) * g.cell_h);
+        if w == 0 || h == 0 {
+            return Ok(Vec::new());
+        }
         // Clamped to the screen, as a terminal keeps reporting a drag that left it: the last pixel
         // is the last cell's.
         let px =
             |cells: f64, cell: u32, max: u32| (cells * f64::from(cell)).clamp(0.0, f64::from(max.saturating_sub(1)));
-        self.ev
-            .set_action(s.action)
-            .set_button(s.button)
-            .set_mods(s.mods)
-            .set_position(Position { x: px(s.col, g.cell_w, w) as f32, y: px(s.row, g.cell_h, h) as f32 });
-        let mut out = Vec::new();
-        self.enc.encode_to_vec(&self.ev, &mut out).map_err(|e| format!("mouse encoding: {e}"))?;
-        Ok(out)
+        let pos_x = px(s.col, g.cell_w, w) as f32;
+        let pos_y = px(s.row, g.cell_h, h) as f32;
+
+        let any_button_pressed = s.button.is_some() && s.action != Action::Release;
+        if s.action != Action::Release
+            && (pos_x < 0.0 || pos_y < 0.0 || pos_x > w as f32 || pos_y > h as f32)
+            && (!matches!(tracking, MouseTracking::Button | MouseTracking::Any) || !any_button_pressed)
+        {
+            return Ok(Vec::new());
+        }
+
+        let grid_cols = u32::from(g.cols).max(1);
+        let grid_rows = u32::from(g.rows).max(1);
+        let cell_x = ((f64::from(pos_x).max(0.0) / f64::from(g.cell_w)) as u32).min(grid_cols - 1);
+        let cell_y = ((f64::from(pos_y).max(0.0) / f64::from(g.cell_h)) as u32).min(grid_rows - 1);
+        let cell = (cell_x, cell_y);
+
+        // Motion is reported once per cell (Ghostty's `last_cell`); SGR-pixels reports every move.
+        if s.action == Action::Motion && format != MouseFormat::SgrPixels && self.last_cell == Some(cell) {
+            return Ok(Vec::new());
+        }
+        self.last_cell = Some(cell);
+
+        let Some(code) = button_code(s.action, s.button, s.mods, tracking, format) else {
+            return Ok(Vec::new());
+        };
+        Ok(match format {
+            MouseFormat::X10 => {
+                if cell_x > 222 || cell_y > 222 {
+                    Vec::new()
+                } else {
+                    vec![0x1b, b'[', b'M', 32 + code, 32 + (cell_x as u8) + 1, 32 + (cell_y as u8) + 1]
+                }
+            }
+            MouseFormat::Utf8 => {
+                let mut out = Vec::with_capacity(12);
+                out.extend_from_slice(b"\x1b[M");
+                let mut buf = [0u8; 4];
+                for cp in [32 + u32::from(code), cell_x + 33, cell_y + 33] {
+                    let Some(ch) = char::from_u32(cp) else {
+                        return Ok(Vec::new());
+                    };
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                out
+            }
+            MouseFormat::Sgr => {
+                let suffix = if s.action == Action::Release { 'm' } else { 'M' };
+                format!("\x1b[<{code};{};{}{suffix}", cell_x + 1, cell_y + 1).into_bytes()
+            }
+            MouseFormat::Urxvt => format!("\x1b[{};{};{}M", 32 + u16::from(code), cell_x + 1, cell_y + 1).into_bytes(),
+            MouseFormat::SgrPixels => {
+                let suffix = if s.action == Action::Release { 'm' } else { 'M' };
+                let pixel_x = f64::from(pos_x).round() as i32;
+                let pixel_y = f64::from(pos_y).round() as i32;
+                format!("\x1b[<{code};{pixel_x};{pixel_y}{suffix}").into_bytes()
+            }
+        })
     }
 
     /// Encodes a synthesized release of `button` at `(col, row)` with no modifiers in `term`'s
     /// current mouse modes (used by 1.9 `mouse_grab` on disconnect, takeover, or upgrade cut).
     pub fn encode_release(
         &mut self,
-        term: &Terminal<'_, '_>,
+        term: &Terminal,
         g: Geometry,
         button: Button,
         col: f64,
@@ -179,15 +246,69 @@ impl Mouse {
     }
 }
 
+/// Returns true if `action`/`button` should be reported in `tracking` (`mouse_encode.zig`).
+fn should_report(action: Action, button: Option<Button>, tracking: MouseTracking) -> bool {
+    match tracking {
+        MouseTracking::Off => false,
+        MouseTracking::X10 => {
+            action == Action::Press && matches!(button, Some(Button::Left | Button::Middle | Button::Right))
+        }
+        MouseTracking::Normal => action != Action::Motion,
+        MouseTracking::Button => button.is_some(),
+        MouseTracking::Any => true,
+    }
+}
+
+/// Encodes the X11/SGR button+modifier+motion byte (`mouse_encode.zig`, `buttonCode`).
+fn button_code(
+    action: Action,
+    button: Option<Button>,
+    mods: Mods,
+    tracking: MouseTracking,
+    format: MouseFormat,
+) -> Option<u8> {
+    let mut acc: u8 = match button {
+        None => 3,
+        Some(_) if action == Action::Release && !matches!(format, MouseFormat::Sgr | MouseFormat::SgrPixels) => 3,
+        Some(Button::Left) => 0,
+        Some(Button::Middle) => 1,
+        Some(Button::Right) => 2,
+        Some(Button::Four) => 64,
+        Some(Button::Five) => 65,
+        Some(Button::Six) => 66,
+        Some(Button::Seven) => 67,
+        Some(Button::Eight) => 128,
+        Some(Button::Nine) => 129,
+        Some(Button::Ten | Button::Eleven) => return None,
+    };
+
+    if tracking != MouseTracking::X10 {
+        if mods.contains(Mods::SHIFT) {
+            acc += 4;
+        }
+        if mods.contains(Mods::ALT) {
+            acc += 8;
+        }
+        if mods.contains(Mods::CTRL) {
+            acc += 16;
+        }
+    }
+
+    if action == Action::Motion {
+        acc += 32;
+    }
+
+    Some(acc)
+}
+
 /// A wheel notch for a program that hears no mouse: on the alternate screen with alternate
 /// scroll on (mode 1007, on by default), a cursor key, ESC O A / ESC O B under DECCKM, else
 /// CSI A / CSI B (Ghostty's `scrollCallback`). Anywhere else nothing: the client scrolls its view.
-fn alternate_scroll(term: &Terminal<'_, '_>, up: bool) -> Vec<u8> {
-    let alt = matches!(term.active_screen(), Ok(Screen::Alternate));
-    if !alt || !term.mode(VtMode::ALT_SCROLL).unwrap_or(false) {
+fn alternate_scroll(term: &Terminal, up: bool) -> Vec<u8> {
+    if term.active != ActiveScreen::Alternate || !term.modes.get(VtMode::MouseAlternateScroll) {
         return Vec::new();
     }
-    let app = term.mode(VtMode::DECCKM).unwrap_or(false);
+    let app = term.modes.get(VtMode::CursorKeys);
     let dir = if up { b'A' } else { b'B' };
     if app { vec![0x1b, b'O', dir] } else { vec![0x1b, b'[', dir] }
 }
@@ -486,6 +607,7 @@ impl MouseResetScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g3d_vt::Stream;
 
     const G: Geometry = Geometry { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
 
@@ -507,8 +629,9 @@ mod tests {
 
     /// Encodes each of `events` in turn, on one encoder, in a fresh terminal that has read `setup`.
     fn run(setup: &[u8], g: Geometry, events: &[WireMouse]) -> Vec<Vec<u8>> {
-        let mut t = Terminal::new(g.cols, g.rows).unwrap();
-        t.vt_write(setup);
+        let mut t = Terminal::new(usize::from(g.cols), usize::from(g.rows));
+        let mut s = Stream::new();
+        s.process(setup, &mut t);
         let mut mouse = Mouse::new().unwrap();
         events.iter().map(|e| mouse.encode(&t, g, &spec(e).unwrap()).unwrap()).collect()
     }
@@ -600,6 +723,8 @@ mod tests {
         assert_eq!(one(sgr, press(MouseButton::Extra(10), 0.0, 0.0)), b"");
         // X10 tracking reports left, middle and right presses only.
         assert_eq!(one(b"\x1b[?9h\x1b[?1006h", press(MouseButton::WheelUp, 0.0, 0.0)), b"");
+        // UTF-8 extended mouse button (8 -> 128 + 32 = U+00A0).
+        assert_eq!(one(b"\x1b[?1003h\x1b[?1005h", press(MouseButton::Extra(8), 2.0, 3.0)), "\x1b[M\u{a0}#$".as_bytes());
     }
 
     /// The default format writes a coordinate as one byte (32 + the 1-based cell), so it stops at
@@ -715,8 +840,9 @@ mod tests {
     #[test]
     fn encode_release_matches_every_supported_mouse_encoding() {
         let synth = |setup: &[u8], g: Geometry, btn: Button, col: f64, row: f64| -> Vec<u8> {
-            let mut t = Terminal::new(g.cols, g.rows).unwrap();
-            t.vt_write(setup);
+            let mut t = Terminal::new(usize::from(g.cols), usize::from(g.rows));
+            let mut s = Stream::new();
+            s.process(setup, &mut t);
             let mut m = Mouse::new().unwrap();
             m.encode_release(&t, g, btn, col, row).unwrap()
         };
@@ -766,17 +892,18 @@ mod tests {
             (b"\x1b[?1002h", b"\x1b[?1002\xe2l\x1b[?1002h"),
             (b"\x1b[?1002h", b"\x1b[?1002\xc2r\x1b[?1002h"),
         ] {
-            // Confirm Ghostty itself turns tracking off at some point inside each sequence.
-            let mut t = Terminal::new(80, 24).unwrap();
-            t.vt_write(setup);
-            let mut ghostty_saw_off = false;
+            // Confirm g3d-vt itself turns tracking off at some point inside each sequence.
+            let mut t = Terminal::new(80, 24);
+            let mut stream = Stream::new();
+            stream.process(setup, &mut t);
+            let mut vt_saw_off = false;
             for &b in seq {
-                t.vt_write(&[b]);
-                if !t.is_mouse_tracking().unwrap() {
-                    ghostty_saw_off = true;
+                stream.process(&[b], &mut t);
+                if !t.is_mouse_tracking() {
+                    vt_saw_off = true;
                 }
             }
-            assert!(ghostty_saw_off, "expected ghostty to turn tracking off during {seq:?}");
+            assert!(vt_saw_off, "expected terminal to turn tracking off during {seq:?}");
 
             let mut sc = MouseResetScanner::new();
             assert!(!sc.feed(setup));
@@ -806,7 +933,7 @@ mod tests {
         }
 
         // Non-resets must NOT trigger (even when 1002 is active), and differential-check against
-        // libghostty-vt that tracking remains on.
+        // g3d-vt that tracking remains on.
         let non_hits: Vec<Vec<u8>> = vec![
             b"hello world".to_vec(),
             b"\x1b[?1002h".to_vec(),
@@ -832,24 +959,26 @@ mod tests {
             format!("\x1b[?{}1002l", "0;".repeat(24)).into_bytes(),
         ];
         for seq in &non_hits {
-            let mut t = Terminal::new(80, 24).unwrap();
-            t.vt_write(b"\x1b[?1002h");
+            let mut t = Terminal::new(80, 24);
+            let mut stream = Stream::new();
+            stream.process(b"\x1b[?1002h", &mut t);
             let mut sc = MouseResetScanner::new();
             sc.feed(b"\x1b[?1002h");
-            t.vt_write(seq);
-            assert!(t.is_mouse_tracking().unwrap(), "ghostty unexpectedly turned off tracking on {seq:?}");
+            stream.process(seq, &mut t);
+            assert!(t.is_mouse_tracking(), "terminal unexpectedly turned off tracking on {seq:?}");
             assert!(!sc.feed(seq), "unexpected false positive for {seq:?}");
         }
 
         // Exact parameter-cap boundary: 23 semicolons (24 params == MAX_PARAMS) IS dispatched by
-        // Ghostty and MUST hit in the scanner.
+        // g3d-vt and MUST hit in the scanner.
         let at_cap = format!("\x1b[?{}1002l", "0;".repeat(23)).into_bytes();
-        let mut t = Terminal::new(80, 24).unwrap();
-        t.vt_write(b"\x1b[?1002h");
+        let mut t = Terminal::new(80, 24);
+        let mut stream = Stream::new();
+        stream.process(b"\x1b[?1002h", &mut t);
         let mut sc = MouseResetScanner::new();
         sc.feed(b"\x1b[?1002h");
-        t.vt_write(&at_cap);
-        assert!(!t.is_mouse_tracking().unwrap(), "ghostty must dispatch 24-param DECRST");
+        stream.process(&at_cap, &mut t);
+        assert!(!t.is_mouse_tracking(), "terminal must dispatch 24-param DECRST");
         assert!(sc.feed(&at_cap), "scanner must hit at exact 24-param cap");
     }
 
@@ -915,7 +1044,7 @@ mod tests {
     }
 
     /// Deterministic differential fuzz (fixed seed, 50,000 cases) comparing `MouseResetScanner`
-    /// against `libghostty_vt::Terminal::is_mouse_tracking()`: whenever Ghostty turns mouse
+    /// against `g3d_vt::Terminal::is_mouse_tracking()`: whenever the terminal turns mouse
     /// tracking from on to off at any byte inside a chunk (even if turned right back on later in
     /// the same chunk, and starting from arbitrary active modes and carry parser states), the
     /// scanner MUST report a hit (both unsplit and split at an arbitrary byte boundary).
@@ -1019,13 +1148,14 @@ mod tests {
         ];
 
         let mut rng = Rng(0x5eed_c0de_1925_7777);
-        let mut t = Terminal::new(16, 4).unwrap();
+        let mut t = Terminal::new(16, 4);
+        let mut stream = Stream::new();
         let mut chunk = Vec::with_capacity(96);
         let mut off_cases = 0usize;
 
         for case in 0..CASES {
-            // Reset Ghostty parser (CAN -> ground) + full terminal state (RIS).
-            t.vt_write(b"\x18\x1bc");
+            // Reset parser (CAN -> ground) + full terminal state (RIS).
+            stream.process(b"\x18\x1bc", &mut t);
             let mut sc = MouseResetScanner::new();
 
             // Optionally save some modes while OFF so XTRESTORE can turn them off mid-chunk.
@@ -1033,7 +1163,7 @@ mod tests {
                 let save_mask = (rng.usize(15) + 1) as u8;
                 for (bit, &(_, _, save_seq)) in MODES.iter().enumerate() {
                     if (save_mask & (1 << bit)) != 0 {
-                        t.vt_write(save_seq);
+                        stream.process(save_seq, &mut t);
                     }
                 }
             }
@@ -1042,22 +1172,22 @@ mod tests {
             let init_mask = (rng.usize(15) + 1) as u8;
             for (bit, &(_, set_seq, _)) in MODES.iter().enumerate() {
                 if (init_mask & (1 << bit)) != 0 {
-                    t.vt_write(set_seq);
+                    stream.process(set_seq, &mut t);
                 }
             }
             sc.sync_modes((init_mask & 1) != 0, (init_mask & 2) != 0, (init_mask & 4) != 0, (init_mask & 8) != 0);
-            assert!(t.is_mouse_tracking().unwrap());
+            assert!(t.is_mouse_tracking());
 
-            // Optionally start both Ghostty and the scanner in a non-ground carry state.
+            // Optionally start both terminal and the scanner in a non-ground carry state.
             let prefix = if rng.usize(10) < 4 { PREFIXES[rng.usize(PREFIXES.len())] } else { b"" };
             if !prefix.is_empty() {
-                t.vt_write(prefix);
+                stream.process(prefix, &mut t);
                 let _ = sc.feed(prefix);
                 sc.sync_modes(
-                    t.mode(VtMode::X10_MOUSE).unwrap_or(false),
-                    t.mode(VtMode::NORMAL_MOUSE).unwrap_or(false),
-                    t.mode(VtMode::BUTTON_MOUSE).unwrap_or(false),
-                    t.mode(VtMode::ANY_MOUSE).unwrap_or(false),
+                    t.modes.get(VtMode::MouseEventX10),
+                    t.modes.get(VtMode::MouseEventNormal),
+                    t.modes.get(VtMode::MouseEventButton),
+                    t.modes.get(VtMode::MouseEventAny),
                 );
             }
 
@@ -1151,11 +1281,11 @@ mod tests {
             }
 
             let mut sc_split = sc;
-            let mut prev_on = t.is_mouse_tracking().unwrap();
+            let mut prev_on = t.is_mouse_tracking();
             let mut saw_off = false;
             for &b in &chunk {
-                t.vt_write(&[b]);
-                let now_on = t.is_mouse_tracking().unwrap();
+                stream.process(&[b], &mut t);
+                let now_on = t.is_mouse_tracking();
                 if prev_on && !now_on {
                     saw_off = true;
                 }

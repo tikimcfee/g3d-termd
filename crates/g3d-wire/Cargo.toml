@@ -1,5 +1,5 @@
 # The termd protocol: frame codec, op and event types, the terminal-query filter.
-# No I/O and no libghostty, so any client (and wasm) can use it. TCEL types join at S3.
+# No I/O and no g3d-vt, so any client (and wasm) can use it. TCEL types join at S3.
 [package]
 name = "g3d-wire"
 version.workspace = true

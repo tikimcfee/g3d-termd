@@ -1,0 +1,109 @@
+# Frozen goldens verified 0-mismatch against libghostty-vt 1.0.1 (Wave 4 Stage 3)
+# Format: CASE <name> <cols> <rows> <sb> <source> [RESIZE:c,r;...]
+#         DIGEST <128-bit-hex> cursor=x,y,vis alt=0|1 kitty=u8 sb=N pty=<hex> wrap=<bits>
+CASE tests__fixtures__vt-conf__alt-47.vt 40 12 5000 FILE:tests/fixtures/vt-conf/alt-47.vt
+DIGEST 11ddabe8bc76c25b663932714f8b16da cursor=11,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__alt-screen-1049.vt 40 12 5000 FILE:tests/fixtures/vt-conf/alt-screen-1049.vt
+DIGEST 5402b702257ebfdec8842e3af6b17cea cursor=15,1,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__alt-screen-active.vt 40 12 5000 FILE:tests/fixtures/vt-conf/alt-screen-active.vt
+DIGEST 563d11200774166b108f97fcf47f02f6 cursor=8,4,1 alt=1 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__autowrap.vt 40 12 5000 FILE:tests/fixtures/vt-conf/autowrap.vt
+DIGEST 4d471ad11749865580d2ef2a015fae35 cursor=39,2,1 alt=0 kitty=0 sb=0 pty= wrap=100000000000
+CASE tests__fixtures__vt-conf__backspace-cr.vt 40 12 5000 FILE:tests/fixtures/vt-conf/backspace-cr.vt
+DIGEST 7bb37dae3c2c09f50bd8336190050862 cursor=1,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__combining.vt 40 12 5000 FILE:tests/fixtures/vt-conf/combining.vt
+DIGEST 667069c87652ed5523928ea578bd3288 cursor=9,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__cursor-hidden.vt 40 12 5000 FILE:tests/fixtures/vt-conf/cursor-hidden.vt
+DIGEST 74e2513ddea4f55d4fa1c2c8ec2df4cc cursor=13,0,0 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__cursor-moves.vt 40 12 5000 FILE:tests/fixtures/vt-conf/cursor-moves.vt
+DIGEST e9849df6c9afef283bc608e526f28001 cursor=23,7,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__dec-graphics.vt 40 12 5000 FILE:tests/fixtures/vt-conf/dec-graphics.vt
+DIGEST 79ab6d2e36bcefc3e6e4566c73e4189d cursor=0,3,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__decaln.vt 40 12 5000 FILE:tests/fixtures/vt-conf/decaln.vt
+DIGEST e003574d0896af80fa4031575f5bdde8 cursor=8,4,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__emoji.vt 40 12 5000 FILE:tests/fixtures/vt-conf/emoji.vt
+DIGEST 67002368aaa68ec7e2be4cc7e3a7651b cursor=3,4,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__erase-bce.vt 40 12 5000 FILE:tests/fixtures/vt-conf/erase-bce.vt
+DIGEST 3f7ab414291a9cb78c63ed927857e7b3 cursor=9,3,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__index-reverse.vt 40 12 5000 FILE:tests/fixtures/vt-conf/index-reverse.vt
+DIGEST 710d90038aada60cd45b8a8aa4ec271e cursor=3,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__insert-delete.vt 40 12 5000 FILE:tests/fixtures/vt-conf/insert-delete.vt
+DIGEST 6f140ddfad771616d41d51a5f35b4e94 cursor=7,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__invalid-utf8.vt 40 12 5000 FILE:tests/fixtures/vt-conf/invalid-utf8.vt
+DIGEST 4695983b80897bc614d9849e1ae60676 cursor=7,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__lf-at-bottom-scroll.vt 40 12 5000 FILE:tests/fixtures/vt-conf/lf-at-bottom-scroll.vt
+DIGEST 26dd09872ea20db6f37b7b2c648ee27f cursor=8,11,1 alt=0 kitty=0 sb=2 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__nel-ind.vt 40 12 5000 FILE:tests/fixtures/vt-conf/nel-ind.vt
+DIGEST 3c75d8a9e6852d7a382ab1047cb25dfb cursor=11,2,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__origin-mode.vt 40 12 5000 FILE:tests/fixtures/vt-conf/origin-mode.vt
+DIGEST 1ca9ddd5737a1b8eefe4011ec5f70607 cursor=20,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__osc-title.vt 40 12 5000 FILE:tests/fixtures/vt-conf/osc-title.vt
+DIGEST 3a8c0f472aa9f67d2f84d6702071c7ad cursor=9,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__rep.vt 40 12 5000 FILE:tests/fixtures/vt-conf/rep.vt
+DIGEST bbec59dbfc8ddf9466fe98602df1e4da cursor=11,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__scroll-region.vt 40 12 5000 FILE:tests/fixtures/vt-conf/scroll-region.vt
+DIGEST f5b2cbd16119890857e18712a1da8271 cursor=0,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__sgr-16.vt 40 12 5000 FILE:tests/fixtures/vt-conf/sgr-16.vt
+DIGEST 99cc3cc39322b8920d32b386f37f34e8 cursor=15,5,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__sgr-256.vt 40 12 5000 FILE:tests/fixtures/vt-conf/sgr-256.vt
+DIGEST 04b8a3ee36af86818511790674bd6f0e cursor=24,1,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__sgr-colon.vt 40 12 5000 FILE:tests/fixtures/vt-conf/sgr-colon.vt
+DIGEST e2ad9a1024d3d4fce835ffa8a7c53e40 cursor=25,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__sgr-partial-reset.vt 40 12 5000 FILE:tests/fixtures/vt-conf/sgr-partial-reset.vt
+DIGEST c48cca7dea61340c14b376682cbae5f4 cursor=15,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__sgr-truecolor.vt 40 12 5000 FILE:tests/fixtures/vt-conf/sgr-truecolor.vt
+DIGEST 27922558710c3acb63c15f361dc23706 cursor=39,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__tabs.vt 40 12 5000 FILE:tests/fixtures/vt-conf/tabs.vt
+DIGEST fa8ea161e9cf7d8a024e6ddbda58e454 cursor=15,2,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__tmux-style-redraw.vt 40 12 5000 FILE:tests/fixtures/vt-conf/tmux-style-redraw.vt
+DIGEST 96a2a4278966cac579086facc6bb43c4 cursor=8,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000
+CASE tests__fixtures__vt-conf__wide-cjk.vt 40 12 5000 FILE:tests/fixtures/vt-conf/wide-cjk.vt
+DIGEST bb235aadd39acbe2a3db6ae41709a965 cursor=4,2,1 alt=0 kitty=0 sb=0 pty= wrap=010000000000
+CASE tests__fixtures__wall-replay__claude-tui.vt 80 24 5000 FILE:tests/fixtures/wall-replay/claude-tui.vt
+DIGEST 0e32735732d1f969ab7d59c838575c94 cursor=1,7,0 alt=0 kitty=5 sb=0 pty= wrap=000000000000000000000000
+CASE tests__fixtures__wall-replay__git-diff.vt 80 24 5000 FILE:tests/fixtures/wall-replay/git-diff.vt
+DIGEST 936163523e90527591252b090abc1acc cursor=0,23,1 alt=0 kitty=0 sb=17 pty= wrap=001000000000000001010000
+CASE tests__fixtures__wall-replay__git-log-graph.vt 80 24 5000 FILE:tests/fixtures/wall-replay/git-log-graph.vt
+DIGEST 9fa4aba830506d84a23e872215d1f26e cursor=0,23,1 alt=0 kitty=0 sb=27 pty= wrap=100010101001010100001000
+CASE tests__fixtures__wall-replay__ls-color.vt 80 24 5000 FILE:tests/fixtures/wall-replay/ls-color.vt
+DIGEST 94ad1c9471ebbe0e67128dca08359475 cursor=0,8,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000000000000000
+CASE tests__fixtures__wall-replay__man-page.vt 80 24 5000 FILE:tests/fixtures/wall-replay/man-page.vt
+DIGEST 763b273b9e249b0813fa73b8be4b78cd cursor=0,23,1 alt=0 kitty=0 sb=13 pty= wrap=000000000000000000000000
+CASE tests__fixtures__wall-replay__term-test-pattern.vt 80 24 5000 FILE:tests/fixtures/wall-replay/term-test-pattern.vt
+DIGEST 174c255aafead201a1f6353c51e8c01a cursor=0,23,1 alt=0 kitty=0 sb=0 pty= wrap=000000000000000000000000
+CASE tests__fixtures__wall-replay__top-live.vt 80 24 5000 FILE:tests/fixtures/wall-replay/top-live.vt
+DIGEST 2eada436a43aeaddb10798ac898de8d4 cursor=3,23,1 alt=1 kitty=0 sb=0 pty= wrap=101111111111111111111110
+CASE tests__fixtures__wall-replay__vim-rust.vt 80 24 5000 FILE:tests/fixtures/wall-replay/vim-rust.vt
+DIGEST 60ea1538b24768f43f279725dc11601d cursor=4,11,1 alt=1 kitty=0 sb=0 pty= wrap=000101100000000000000010
+CASE tests__fixtures__wall-replay__vim-screen.vt 80 24 5000 FILE:tests/fixtures/wall-replay/vim-screen.vt
+DIGEST f3209b2134cbb8b79287c87444aa0f64 cursor=4,0,1 alt=1 kitty=0 sb=0 pty= wrap=100101010000000000000000
+CASE tests__fixtures__wall-replay__zsh-prompt.vt 80 24 5000 FILE:tests/fixtures/wall-replay/zsh-prompt.vt
+DIGEST 47330744cf7fc7033835bb7e19edd0fb cursor=52,18,1 alt=0 kitty=0 sb=6 pty= wrap=010000000010000001000000
+CASE op_su_sd_pending_wrap 10 4 50 HEX:303132333435363738391b5b31531b5b315441
+DIGEST 48f70538ff42be7f463ce0f280aedc10 cursor=1,1,1 alt=0 kitty=0 sb=1 pty= wrap=1000
+CASE op_tabs_and_cursor_motion 20 6 50 HEX:6109621b5b315a1b5b3130471b5b33641b5b32611b5b31655a
+DIGEST c1f558125b93da5340ae4edd75f296e4 cursor=12,3,1 alt=0 kitty=0 sb=0 pty= wrap=000000
+CASE op_alt_screen_xtrestore_decaln 16 6 50 HEX:6d61696e1b5b3f31303439681b23381b5b3f376c1b5b3f37731b5b3f37681b5b3f37721b5b3f313034396c
+DIGEST dc6f385be5f90ec6357067c29cdcf919 cursor=4,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000
+CASE op_decstr_irm_decslrm 12 5 50 HEX:1b5b3f3639681b5b333b39731b5b3468313233343536373839301b5b21704142
+DIGEST 8afccecbad4b3e65837080260e91ff02 cursor=5,1,1 alt=0 kitty=0 sb=0 pty= wrap=00000
+CASE op_ech_dch_el_wide_spacer 12 4 50 HEX:6162636465666768696ae4b8ad1b5b313b3130481b5b32581b5b323b3148e4b8ade6968778791b5b323b32481b5b31501b5b304b
+DIGEST 77f6a7d99311f7ece66e8b04884969a5 cursor=1,1,1 alt=0 kitty=0 sb=0 pty= wrap=0000
+CASE pty_queries_standard 80 24 50 HEX:1b5b631b5b3e631b5b356e1b5b366e1b5b3f366e1b5b3f3724701b5b3f323524701b5b3424701b5b3e35751b5b3f75
+DIGEST 57a32de602545bdeefdc9e5ca2bd8d0d cursor=0,0,1 alt=0 kitty=5 sb=0 pty=1b5b3f36323b3232631b5b3e313b303b30631b5b306e1b5b313b31521b5b3f313b313b31521b5b3f373b3124791b5b3f32353b3124791b5b343b3224791b5b3f3575 wrap=000000000000000000000000
+CASE pty_decrqss_valid_and_security 40 10 50 HEX:1b5b313b33383b323b31303b32303b33306d1b5b323b38721b5b3f3639681b5b333b3330731b5b3420711b5024716d1b5c1b502471721b5c1b502471731b5c1b50247120711b5c1b502471686f7374696c655f6c6f6e675f7061796c6f61645f31323334351b5c
+DIGEST 9a61a8b232830c3b7e5e72c93b28f343 cursor=0,0,1 alt=0 kitty=0 sb=0 pty=1b50312472303b313b33383a323a3a31303a32303a33306d1b5c1b50312472323b38721b5c1b50312472333b3330731b5c1b503124723420711b5c wrap=0000000000
+CASE sgr_all_attrs_and_osc8 40 6 50 HEX:1b5b313b323b333b343a333b353b373b383b393b35333b33383b353b3139363b34383b323b31303b32303b33303b35383b323b3235353b3230303b306d7374796c65641b5b306d201b5d383b69643d6b313b68747470733a2f2f6578616d706c652e746573742f61076c696e6b1b5d383b3b0720706c61696e
+DIGEST fad27e6142fe2865b009a734f1e8e76a cursor=17,0,1 alt=0 kitty=0 sb=0 pty= wrap=000000
+CASE unicode_clusters_2027_on_off 40 8 50 HEX:61cc812031efb88fe283a320f09f918df09f8fbd200d0a1b5b3f323032376861cc812031efb88fe283a320f09f918df09f8fbd20f09f91a8e2808df09f91a9e2808df09f91a7e2808df09f91a620f09f87aff09f87b520e18480e185a1e186a8
+DIGEST f649945cb2781acd975d0c924c0a620d cursor=16,1,1 alt=0 kitty=0 sb=0 pty= wrap=00000000
+CASE dl_il_su_sd_decstbm_scrollback 20 6 200 HEX:4c30300d0a4c30310d0a4c30320d0a4c30330d0a4c30340d0a4c30350d0a4c30360d0a4c30370d0a4c30380d0a4c30390d0a1b5b323b35721b5b323b31481b5b324d1b5b314c1b5b31531b5b31541b5b721b5b323b31481b5b324d
+DIGEST b918f5dbbe1b6b372ce67a8a82cead2d cursor=0,1,1 alt=0 kitty=0 sb=5 pty= wrap=000000
+CASE reflow_r1_sb0 20 4 0 HEX:3031323334353637383941424344454647480d0a494a4b4c4d4e4f505152535455565758595a RESIZE:10,4;25,4;12,6
+DIGEST 990f07428204edcf11da939b6e03dfb7 cursor=6,3,1 alt=0 kitty=0 sb=0 pty= wrap=101000
+CASE reflow_r2_offtop_pending_wrap 10 4 50 HEX:6c696e65300d0a6c696e65310d0a30313233343536373839 RESIZE:10,2;10,5
+DIGEST ac3358a964ff91805c82cfd3dc8096c4 cursor=9,2,1 alt=0 kitty=0 sb=0 pty= wrap=00000
+CASE reflow_scrollback_decsc_roundtrip 15 4 200 HEX:416c70686130313233343536373839426574610d0a47616d6d613031323334353637383944656c74610d0a4570731b370d0a5a657461303132333435363738394574610d0a5468657461 RESIZE:8,3;22,6;12,4
+DIGEST 0db2b1ec616283ffad34dcf0b4478614 cursor=5,3,1 alt=0 kitty=0 sb=4 pty= wrap=0100
+CASE reflow_post_dl_scrollback_shrink_1x1 20 6 200 HEX:4c300d0a4c310d0a4c320d0a4c330d0a4c340d0a4c350d0a4c360d0a4c370d0a4c380d0a4c390d0a4c31300d0a4c31311b5b313b31481b5b324d RESIZE:20,10;1,1;12,5
+DIGEST e9106b220351498132b1460191bd33c7 cursor=2,4,1 alt=0 kitty=0 sb=5 pty= wrap=00000

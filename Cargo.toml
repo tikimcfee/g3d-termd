@@ -7,7 +7,6 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# libghostty-rs needs 1.96.
 rust-version = "1.96"
 license = "AGPL-3.0-or-later"
 publish = false
@@ -18,12 +17,6 @@ g3d = { path = "crates/g3d", default-features = false }
 g3d-hold = { path = "crates/g3d-hold" }
 glyph-unicode = { path = "crates/glyph-unicode" }
 g3d-vt = { path = "crates/g3d-vt" }
-
-# Pinned to the libghostty-rs commit that tracks libghostty-vt 1.0.1 (Ghostty tag
-# vt-1.0.1). The Ghostty source itself comes from the verified release tarballs via
-# GHOSTTY_SOURCE_DIR / GHOSTTY_ZIG_SYSTEM_DIR, never a build-time git fetch
-# (DESIGN.md, "Build and vendoring").
-libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "cd4d497e8c698b27054a677ce19d1bd1a1a4d8bf" }
 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -38,8 +31,12 @@ crc32fast = "1.5.0"
 # The daemon holds every shell; keep panics catchable per owner thread.
 panic = "unwind"
 
-# libghostty-vt's build maps a debug profile to Zig's Debug mode, which parses a flood
-# slowly enough to stall the daemon's own tests. Build it optimized everywhere.
-[profile.dev.package.libghostty-vt-sys]
+# Optimize the VT core and snapshot codec in dev test builds so 300k-line flood tests run at full speed.
+[profile.dev.package.g3d-vt]
 opt-level = 3
-debug = false
+
+[profile.dev.package.glyph-unicode]
+opt-level = 3
+
+[profile.dev.package.lz4_flex]
+opt-level = 3

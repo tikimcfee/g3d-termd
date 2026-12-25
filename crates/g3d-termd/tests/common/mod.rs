@@ -401,28 +401,23 @@ pub fn tail_contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// The plain text of a terminal's active area, rows trimmed.
-pub fn plain(t: &libghostty_vt::Terminal) -> String {
-    format(t, libghostty_vt::fmt::Format::Plain)
+pub fn plain(t: &g3d_vt::Terminal) -> String {
+    format(t, g3d_vt::FormatKind::Plain)
 }
 
-pub fn format(t: &libghostty_vt::Terminal, fmt: libghostty_vt::fmt::Format) -> String {
-    use libghostty_vt::fmt::{Extras, Formatter};
-    use libghostty_vt::point::{Coordinate, Point};
-    use libghostty_vt::selection::Selection;
-    let mut f = Formatter::new(t).unwrap();
-    f.set_format(fmt).unwrap().set_extras(Extras::NONE).unwrap().set_trim(true).unwrap();
-    let (c, r) = (t.cols().unwrap(), t.rows().unwrap() as u32);
-    let a = t.grid_ref(Point::Active(Coordinate { x: 0, y: 0 })).unwrap();
-    let b = t.grid_ref(Point::Active(Coordinate { x: c - 1, y: r - 1 })).unwrap();
-    let sel = Selection::new(a, b, false);
-    unsafe { f.set_selection(Some(&sel)).unwrap() };
-    String::from_utf8_lossy(&f.format_alloc(None).unwrap()).into_owned()
+pub fn format(t: &g3d_vt::Terminal, kind: g3d_vt::FormatKind) -> String {
+    let s = t.screen();
+    let total = s.total_rows();
+    let active_start = total.saturating_sub(s.rows);
+    let opts = g3d_vt::FormatOptions { kind, trim: true, unwrap: false, extras: g3d_vt::FormatExtras::NONE };
+    String::from_utf8_lossy(&g3d_vt::format_rows(t, active_start, total.saturating_sub(1), opts)).into_owned()
 }
 
-pub fn viewer(cols: u16, rows: u16, bytes: &[u8]) -> libghostty_vt::Terminal<'static, 'static> {
-    let mut t = libghostty_vt::Terminal::new(cols, rows).unwrap();
-    t.set_scrollback_max_bytes(Some(1 << 20)).unwrap();
-    t.vt_write(bytes);
+pub fn viewer(cols: u16, rows: u16, bytes: &[u8]) -> g3d_vt::Terminal {
+    let mut t = g3d_vt::Terminal::new(usize::from(cols), usize::from(rows));
+    t.set_scrollback_max_bytes(1 << 20);
+    let mut s = g3d_vt::Stream::new();
+    s.process(bytes, &mut t);
     t
 }
 

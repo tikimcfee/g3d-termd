@@ -2,6 +2,9 @@
 //! as Ghostty frames one, and streamed, so a paste of any size goes through the PTY under the
 //! input buffer's flow control, as a real terminal writes its clipboard.
 //!
+//! Paste byte encoding is ported from Ghostty (`src/input/paste.zig`, MIT License, Copyright (c)
+//! 2024 Mitchell Hashimoto, Ghostty contributors).
+//!
 //! One paste is one or more chunks (`paste` with `more: true` on all but the last). The rules are
 //! the whole paste's, never a chunk's:
 //!
@@ -9,16 +12,14 @@
 //!   `ESC [ 200 ~` before the first byte written and `ESC [ 201 ~` after the last (a paste that
 //!   ends early, refused or abandoned, is still closed, so the program never stays inside a
 //!   bracket swallowing keys);
-//! - every chunk is encoded by libghostty's paste encoder (Ghostty's `paste.zig`: the control
-//!   bytes xterm strips become spaces, and outside a bracket each `\n` becomes `\r`), which works
-//!   byte by byte, so a chunk boundary can't change what a byte becomes;
+//! - every chunk is encoded per Ghostty's `paste.zig` (the control bytes xterm strips become
+//!   spaces, and outside a bracket each `\n` becomes `\r`), which works byte by byte, so a chunk
+//!   boundary can't change what a byte becomes;
 //! - outside a bracket a `\r\n` is one Enter (WezTerm's `canonicalize_pasted_newlines`), also when
 //!   the `\r` ends one chunk and the `\n` starts the next;
 //! - Ghostty's `clipboard-paste-protection` rule (`isSafeWith`) is checked over the raw text as it
 //!   streams, with the last bytes of the chunk before carried along, so a bracket end
 //!   (`ESC [ 201 ~`) split across two chunks is caught as surely as one inside a chunk.
-
-use libghostty_vt::paste;
 
 /// Ghostty's bracketed-paste frame (src/input/paste.zig).
 pub const BRACKET_START: &[u8] = b"\x1b[200~";
@@ -87,12 +88,12 @@ impl Stream {
 
         let mut out = Vec::with_capacity(raw.len() + 2 * BRACKET_END.len());
         if !raw.is_empty() {
-            let body = encode(&mut raw, self.bracketed);
+            encode(&mut raw, self.bracketed);
             if self.bracketed && !self.opened {
                 out.extend_from_slice(BRACKET_START);
                 self.opened = true;
             }
-            out.extend_from_slice(&body);
+            out.extend_from_slice(&raw);
             self.written += text.len() as u64;
         }
         if last {
@@ -123,19 +124,37 @@ impl Stream {
     }
 }
 
-/// libghostty's encoder over one chunk's bytes: the strip list made spaces, and outside a bracket
-/// `\n` made `\r`. Bracketed, the encoder frames the bytes itself; the frame is the stream's
-/// (once per paste), so it is taken back off here.
-fn encode(raw: &mut [u8], bracketed: bool) -> Vec<u8> {
-    // The encoder writes the bytes one for one, plus the frame when bracketed: this is its size.
-    let mut buf = vec![0u8; raw.len() + 2 * BRACKET_END.len()];
-    let n = paste::encode(raw, bracketed, &mut buf).unwrap_or_else(|e| panic!("libghostty's paste encoder: {e}"));
-    buf.truncate(n);
-    if bracketed {
-        debug_assert!(buf.starts_with(BRACKET_START) && buf.ends_with(BRACKET_END));
-        buf[BRACKET_START.len()..n - BRACKET_END.len()].to_vec()
-    } else {
-        buf
+/// Ghostty's paste byte transform (`src/input/paste.zig`): xterm's control-byte strip list becomes
+/// spaces regardless of bracketed mode, and outside a bracket `\n` becomes `\r`.
+const fn is_stripped_control(b: u8) -> bool {
+    matches!(
+        b,
+        0x00 // NUL
+        | 0x08 // BS
+        | 0x05 // ENQ
+        | 0x04 // EOT
+        | 0x1B // ESC
+        | 0x7F // DEL
+        | 0x03 // VINTR (Ctrl+C)
+        | 0x1C // VQUIT (Ctrl+\)
+        | 0x15 // VKILL (Ctrl+U)
+        | 0x1A // VSUSP (Ctrl+Z)
+        | 0x11 // VSTART (Ctrl+Q)
+        | 0x13 // VSTOP (Ctrl+S)
+        | 0x17 // VWERASE (Ctrl+W)
+        | 0x16 // VLNEXT (Ctrl+V)
+        | 0x12 // VREPRINT (Ctrl+R)
+        | 0x0F // VDISCARD (Ctrl+O)
+    )
+}
+
+fn encode(raw: &mut [u8], bracketed: bool) {
+    for b in raw.iter_mut() {
+        if is_stripped_control(*b) {
+            *b = b' ';
+        } else if !bracketed && *b == b'\n' {
+            *b = b'\r';
+        }
     }
 }
 
@@ -163,6 +182,14 @@ mod tests {
         assert_eq!(run(false, true, &["a\nb\x1bc"]).unwrap(), b"a\rb c");
         assert_eq!(run(false, false, &["plain"]).unwrap(), b"plain");
         assert_eq!(run(true, false, &[""]).unwrap(), b"", "an empty paste writes nothing");
+    }
+
+    #[test]
+    fn strips_all_ghostty_control_bytes() {
+        let stripped = "\x00\x03\x04\x05\x08\x0f\x11\x12\x13\x15\x16\x17\x1a\x1b\x1c\x7f";
+        let expected = format!("\x1b[200~{}\x1b[201~", " ".repeat(stripped.len()));
+        assert_eq!(run(true, false, &[stripped]).unwrap(), expected.as_bytes());
+        assert_eq!(run(false, false, &["a\tb"]).unwrap(), b"a\tb", "tab is preserved");
     }
 
     #[test]

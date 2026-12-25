@@ -26,5 +26,4 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# libghostty-vt's Rust binding, pinned by rev in Cargo.toml.
-allow-git = ["https://github.com/Uzaaft/libghostty-rs"]
+allow-git = []

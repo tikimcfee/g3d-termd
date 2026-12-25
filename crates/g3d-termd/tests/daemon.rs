@@ -48,7 +48,7 @@ fn handshake_refuses_another_major() {
     let holder = c.welcome.holder.clone().unwrap();
     assert_eq!(holder.pid, d.pid());
     assert_ne!(c.welcome.pid, Some(d.pid()), "WELCOME.pid is the brain's");
-    assert_eq!(c.welcome.engine, "libghostty-vt/1.0.1");
+    assert_eq!(c.welcome.engine, "g3d-vt/0.1.0");
     // Started on an explicit --socket: there is no namespace to name.
     assert_eq!(c.welcome.ns, None);
 }
@@ -219,32 +219,24 @@ fn repaint_matches(script: &str, check_alt: bool) {
     let a = viewer(60, 12, &truth.bytes);
     let b = viewer(60, 12, &seen.bytes);
     assert_eq!(plain(&a), plain(&b), "plain text differs");
-    assert_eq!(
-        format(&a, libghostty_vt::fmt::Format::Vt),
-        format(&b, libghostty_vt::fmt::Format::Vt),
-        "styled text differs"
-    );
-    assert_eq!(
-        (a.cursor_x().unwrap(), a.cursor_y().unwrap()),
-        (b.cursor_x().unwrap(), b.cursor_y().unwrap()),
-        "cursor"
-    );
-    assert_eq!(a.active_screen().unwrap(), b.active_screen().unwrap(), "screen");
+    assert_eq!(format(&a, g3d_vt::FormatKind::Vt), format(&b, g3d_vt::FormatKind::Vt), "styled text differs");
+    assert_eq!((a.screen().cursor.x, a.screen().cursor.y), (b.screen().cursor.x, b.screen().cursor.y), "cursor");
+    assert_eq!(a.active, b.active, "screen");
     if check_alt {
-        assert_eq!(a.active_screen().unwrap(), libghostty_vt::screen::Screen::Alternate);
+        assert_eq!(a.active, g3d_vt::ActiveScreen::Alternate);
     }
     for m in [
-        libghostty_vt::mode::Mode::BRACKETED_PASTE,
-        libghostty_vt::mode::Mode::CURSOR_VISIBLE,
-        libghostty_vt::mode::Mode::DECCKM,
-        libghostty_vt::mode::Mode::NORMAL_MOUSE,
-        libghostty_vt::mode::Mode::SGR_MOUSE,
-        libghostty_vt::mode::Mode::WRAPAROUND,
-        libghostty_vt::mode::Mode::ORIGIN,
+        g3d_vt::Mode::BracketedPaste,
+        g3d_vt::Mode::CursorVisible,
+        g3d_vt::Mode::CursorKeys,
+        g3d_vt::Mode::MouseEventNormal,
+        g3d_vt::Mode::MouseFormatSgr,
+        g3d_vt::Mode::Wraparound,
+        g3d_vt::Mode::Origin,
     ] {
-        assert_eq!(a.mode(m).unwrap(), b.mode(m).unwrap(), "mode {m:?}");
+        assert_eq!(a.modes.get(m), b.modes.get(m), "mode {m:?}");
     }
-    assert_eq!(a.title().unwrap(), b.title().unwrap(), "title");
+    assert_eq!(a.title, b.title, "title");
 }
 
 #[test]
@@ -313,38 +305,34 @@ fn repaint_preamble_recovers_from_mid_csi_osc_dcs_and_sync_2026() {
         let recovered = viewer(60, 12, &combined);
         assert_eq!(plain(&recovered), plain(&truth), "{label}: plain text differs");
         assert_eq!(
-            format(&recovered, libghostty_vt::fmt::Format::Vt),
-            format(&truth, libghostty_vt::fmt::Format::Vt),
+            format(&recovered, g3d_vt::FormatKind::Vt),
+            format(&truth, g3d_vt::FormatKind::Vt),
             "{label}: styled text differs"
         );
         assert_eq!(
-            (recovered.cursor_x().unwrap(), recovered.cursor_y().unwrap()),
-            (truth.cursor_x().unwrap(), truth.cursor_y().unwrap()),
+            (recovered.screen().cursor.x, recovered.screen().cursor.y),
+            (truth.screen().cursor.x, truth.screen().cursor.y),
             "{label}: cursor differs"
         );
-        assert_eq!(
-            recovered.active_screen().unwrap(),
-            truth.active_screen().unwrap(),
-            "{label}: active screen differs"
-        );
+        assert_eq!(recovered.active, truth.active, "{label}: active screen differs");
         assert!(
-            !recovered.mode(libghostty_vt::mode::Mode::SYNC_OUTPUT).unwrap(),
+            !recovered.modes.get(g3d_vt::Mode::SynchronizedOutput),
             "{label}: DEC 2026 synchronized output stayed on after REPAINT"
         );
         for m in [
-            libghostty_vt::mode::Mode::BRACKETED_PASTE,
-            libghostty_vt::mode::Mode::CURSOR_VISIBLE,
-            libghostty_vt::mode::Mode::DECCKM,
-            libghostty_vt::mode::Mode::NORMAL_MOUSE,
-            libghostty_vt::mode::Mode::SGR_MOUSE,
-            libghostty_vt::mode::Mode::WRAPAROUND,
-            libghostty_vt::mode::Mode::ORIGIN,
+            g3d_vt::Mode::BracketedPaste,
+            g3d_vt::Mode::CursorVisible,
+            g3d_vt::Mode::CursorKeys,
+            g3d_vt::Mode::MouseEventNormal,
+            g3d_vt::Mode::MouseFormatSgr,
+            g3d_vt::Mode::Wraparound,
+            g3d_vt::Mode::Origin,
         ] {
-            assert_eq!(recovered.mode(m).unwrap(), truth.mode(m).unwrap(), "{label}: mode {m:?} differs");
+            assert_eq!(recovered.modes.get(m), truth.modes.get(m), "{label}: mode {m:?} differs");
         }
-        assert_eq!(recovered.title().unwrap(), truth.title().unwrap(), "{label}: title differs");
-        assert_eq!(recovered.fg_color().unwrap(), truth.fg_color().unwrap(), "{label}: fg_color differs");
-        assert_eq!(recovered.pwd().unwrap(), truth.pwd().unwrap(), "{label}: pwd differs");
+        assert_eq!(recovered.title, truth.title, "{label}: title differs");
+        assert_eq!(recovered.default_fg, truth.default_fg, "{label}: fg_color differs");
+        assert_eq!(recovered.pwd, truth.pwd, "{label}: pwd differs");
     }
 }
 
@@ -621,7 +609,7 @@ fn history_rows_land_in_the_viewers_scrollback() {
     let mut seen = Seen::default();
     read_until(&mut c, &mut seen, 5, |s| !s.repaints.is_empty());
     let v = viewer(20, 5, &seen.bytes);
-    assert_eq!(v.scrollback_rows().unwrap(), 10, "exactly the history rows, no blank padding");
+    assert_eq!(v.screen().scrollback_len(), 10, "exactly the history rows, no blank padding");
     let all = format_screen(&v);
     let lines: Vec<&str> = all.lines().map(str::trim_end).collect();
     assert_eq!(&lines[..3], ["H36", "H37", "H38"], "{lines:?}");
@@ -633,11 +621,10 @@ fn history_rows_land_in_the_viewers_scrollback() {
     let _ = s;
 }
 
-fn format_screen(t: &libghostty_vt::Terminal) -> String {
-    use libghostty_vt::fmt::{Format, Formatter};
-    let mut f = Formatter::new(t).unwrap();
-    f.set_format(Format::Plain).unwrap();
-    String::from_utf8_lossy(&f.format_alloc(None).unwrap()).into_owned()
+fn format_screen(t: &g3d_vt::Terminal) -> String {
+    let total = t.screen().total_rows();
+    let opts = g3d_vt::FormatOptions::plain(false, false);
+    String::from_utf8_lossy(&g3d_vt::format_rows(t, 0, total.saturating_sub(1), opts)).into_owned()
 }
 
 #[test]
@@ -1182,19 +1169,12 @@ fn a_daemonized_log_rotates_and_the_brain_follows() {
     }
 }
 
-fn plain_unwrapped(t: &libghostty_vt::Terminal) -> String {
-    use libghostty_vt::fmt::{Extras, Format, Formatter};
-    use libghostty_vt::point::{Coordinate, Point};
-    use libghostty_vt::selection::Selection;
-    let mut f = Formatter::new(t).unwrap();
-    f.set_format(Format::Plain).unwrap().set_extras(Extras::NONE).unwrap().set_trim(true).unwrap();
-    f.set_unwrap(true).unwrap();
-    let (c, r) = (t.cols().unwrap(), t.rows().unwrap() as u32);
-    let a = t.grid_ref(Point::Active(Coordinate { x: 0, y: 0 })).unwrap();
-    let b = t.grid_ref(Point::Active(Coordinate { x: c - 1, y: r - 1 })).unwrap();
-    let sel = Selection::new(a, b, false);
-    unsafe { f.set_selection(Some(&sel)).unwrap() };
-    String::from_utf8_lossy(&f.format_alloc(None).unwrap()).into_owned()
+fn plain_unwrapped(t: &g3d_vt::Terminal) -> String {
+    let s = t.screen();
+    let total = s.total_rows();
+    let active_start = total.saturating_sub(s.rows);
+    let opts = g3d_vt::FormatOptions::plain(true, true);
+    String::from_utf8_lossy(&g3d_vt::format_rows(t, active_start, total.saturating_sub(1), opts)).into_owned()
 }
 
 /// T1: A mid-session `REPAINT` must preserve soft-wrap metadata (`row.wrap`), not turn wrapped
@@ -1229,8 +1209,8 @@ fn repaint_preserves_soft_wraps_and_reflows_identically() {
     assert_eq!(plain_unwrapped(&a), plain_unwrapped(&b), "REPAINT turned soft-wrapped rows into hard line breaks");
 
     // Reflow both viewers to 110x12 without server assistance: both must unwrap onto single rows.
-    a.resize(110, 12, 0, 0).unwrap();
-    b.resize(110, 12, 0, 0).unwrap();
+    a.resize(110, 12);
+    b.resize(110, 12);
     assert_eq!(plain(&a), plain(&b), "reflow after REPAINT diverged from live viewer");
 }
 
@@ -1256,8 +1236,8 @@ fn resize_pulling_scrollback_onto_screen_repaints_zero_scrollback_viewer() {
     let s = c.request::<SubscribeReply>(sub_req("t", Mode::Raw, Role::Own, None, None)).unwrap();
 
     // Drive a zero-scrollback viewer (matching the wall's viewer contract) in exact wire order.
-    let mut v = libghostty_vt::Terminal::new(40, 6).unwrap();
-    v.set_scrollback_max_bytes(Some(0)).unwrap();
+    let mut v = g3d_vt::Terminal::with_scrollback(40, 6, 0);
+    let mut vs = g3d_vt::Stream::new();
 
     let mut seen = Seen::default();
     let until = Instant::now() + Duration::from_secs(10);
@@ -1267,11 +1247,11 @@ fn resize_pulling_scrollback_onto_screen_repaints_zero_scrollback_viewer() {
         match f.ty {
             ty::OUTPUT => {
                 let (_, bytes) = frame::parse_output(&f.payload).unwrap();
-                v.vt_write(bytes);
+                vs.process(bytes, &mut v);
             }
             ty::REPAINT => {
                 let (_, vt) = frame::parse_repaint(&f.payload).unwrap();
-                v.vt_write(vt);
+                vs.process(vt, &mut v);
             }
             _ => {}
         }
@@ -1289,16 +1269,16 @@ fn resize_pulling_scrollback_onto_screen_repaints_zero_scrollback_viewer() {
         match f.ty {
             ty::OUTPUT => {
                 let (_, bytes) = frame::parse_output(&f.payload).unwrap();
-                v.vt_write(bytes);
+                vs.process(bytes, &mut v);
             }
             ty::REPAINT => {
                 let (head, vt) = frame::parse_repaint(&f.payload).unwrap();
-                v.resize(head.cols, head.rows, 0, 0).unwrap();
-                v.vt_write(vt);
+                v.resize(usize::from(head.cols), usize::from(head.rows));
+                vs.process(vt, &mut v);
             }
             ty::EVENT => {
                 if let Ok(Event::Size { cols, rows, .. }) = serde_json::from_slice::<Event>(&f.payload) {
-                    v.resize(cols, rows, 0, 0).unwrap();
+                    v.resize(usize::from(cols), usize::from(rows));
                 }
             }
             _ => {}

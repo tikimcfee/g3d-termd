@@ -3,8 +3,8 @@
 //! - `g3d-termd [--ns NAME | --socket PATH] [--daemon] …` is the namespace's **holder**
 //!   (crates/g3d-hold): the shells' parent, keeper of their PTY fds and the snapshot store. It
 //!   starts the brain itself and restarts it after a crash.
-//! - `g3d-termd --brain --hold-fd N …` is the **brain**: one libghostty-vt emulator per terminal
-//!   on its owner thread, and the socket protocol. Never started by hand.
+//! - `g3d-termd --brain --hold-fd N …` is the **brain**: one pure-Rust `g3d-vt` emulator per
+//!   terminal on its owner thread, and the socket protocol. Never started by hand.
 //!
 //! Every holder flag is passed on to the brain it starts, so both read one set of settings.
 

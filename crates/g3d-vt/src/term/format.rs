@@ -1,0 +1,487 @@
+//! Pure-Rust VT and Plain text formatter over [`crate::RowView`] (`S6`).
+//!
+//! Renders any contiguous range of screen rows (`0..total_rows`) as plain text or
+//! VT escape sequences, optionally appending terminal state restoration (`Extras`:
+//! alternate screen, modes, margins, tabstops, charsets, Kitty keyboard stack,
+//! `modifyOtherKeys`, cursor position/shape, SGR pen, active OSC 8 hyperlink,
+//! and OSC 7 working directory).
+
+use std::fmt::Write as _;
+
+use crate::term::charsets::{Charset, Slot};
+use crate::term::modes::{ALL_MODES, Mode, mode_entry};
+use crate::term::page::{RowView, WideTag};
+use crate::term::screen::CursorStyle;
+use crate::term::style::{Style, StyleColor, StyleFlags, Underline};
+use crate::term::tabstops::TABSTOP_INTERVAL;
+use crate::term::terminal::{ActiveScreen, Terminal};
+
+/// Output format for [`format_rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatKind {
+    Plain,
+    Vt,
+}
+
+/// Optional terminal-state suffix emitted after the grid rows in [`FormatKind::Vt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FormatExtras {
+    pub screen_alt: bool,
+    pub modes: bool,
+    pub margins: bool,
+    pub tabstops: bool,
+    pub charsets: bool,
+    pub keyboard: bool,
+    pub cursor: bool,
+    pub pen: bool,
+    pub hyperlink: bool,
+    pub pwd: bool,
+}
+
+impl FormatExtras {
+    pub const NONE: Self = Self {
+        screen_alt: false,
+        modes: false,
+        margins: false,
+        tabstops: false,
+        charsets: false,
+        keyboard: false,
+        cursor: false,
+        pen: false,
+        hyperlink: false,
+        pwd: false,
+    };
+
+    pub const ALL: Self = Self {
+        screen_alt: true,
+        modes: true,
+        margins: true,
+        tabstops: true,
+        charsets: true,
+        keyboard: true,
+        cursor: true,
+        pen: true,
+        hyperlink: true,
+        pwd: true,
+    };
+}
+
+/// Options controlling [`format_rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub kind: FormatKind,
+    pub trim: bool,
+    pub unwrap: bool,
+    pub extras: FormatExtras,
+}
+
+impl FormatOptions {
+    pub const fn plain(trim: bool, unwrap: bool) -> Self {
+        Self { kind: FormatKind::Plain, trim, unwrap, extras: FormatExtras::NONE }
+    }
+
+    pub const fn vt(trim: bool, unwrap: bool, extras: FormatExtras) -> Self {
+        Self { kind: FormatKind::Vt, trim, unwrap, extras }
+    }
+}
+
+/// Format screen rows `start_y..=end_y` (clamped to `0..screen.total_rows()`) of `term`'s active
+/// screen into plain text or VT bytes.
+pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOptions) -> Vec<u8> {
+    let screen = term.screen();
+    let total = screen.total_rows();
+    if total == 0 || start_y >= total || start_y > end_y {
+        return Vec::new();
+    }
+    let end_y = end_y.min(total - 1);
+    let mut out = String::with_capacity((end_y - start_y + 1) * screen.cols);
+
+    // When formatting VT with `screen_alt`, enter alternate screen before printing its rows so
+    // the rows land on the viewer's alternate screen.
+    if opts.kind == FormatKind::Vt && opts.extras.screen_alt && term.active == ActiveScreen::Alternate {
+        out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+    }
+
+    let mut cur_style = Style::default();
+    let mut cur_link: u32 = 0;
+
+    screen.for_each_screen_row(start_y, end_y, |sy, row| {
+        let is_last = sy == end_y;
+        let soft_wrap = row.wrapped();
+
+        match opts.kind {
+            FormatKind::Plain => {
+                format_row_plain(&row, opts.trim && !soft_wrap, &mut out);
+                if !is_last && !(opts.unwrap && soft_wrap) {
+                    out.push('\n');
+                }
+            }
+            FormatKind::Vt => {
+                // Soft-wrapped rows under `unwrap: true` rely on autowrap (enabled by caller's
+                // preamble) to wrap cleanly at `cols` without emitting a hard CRLF.
+                let trim_row = opts.trim && !soft_wrap;
+                format_row_vt(term, &row, trim_row, opts.unwrap && soft_wrap, &mut cur_style, &mut cur_link, &mut out);
+                if !is_last && !(opts.unwrap && soft_wrap) {
+                    // Reset SGR/hyperlink before CRLF so BCE/links never bleed across newlines.
+                    if cur_link != 0 {
+                        out.push_str("\x1b]8;;\x1b\\");
+                        cur_link = 0;
+                    }
+                    if !cur_style.is_default() {
+                        out.push_str("\x1b[0m");
+                        cur_style = Style::default();
+                    }
+                    out.push_str("\r\n");
+                }
+            }
+        }
+    });
+
+    if opts.kind == FormatKind::Vt {
+        if cur_link != 0 {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
+        if !cur_style.is_default() {
+            out.push_str("\x1b[0m");
+        }
+        write_extras(term, opts.extras, &mut out);
+    }
+
+    out.into_bytes()
+}
+
+fn format_row_plain(row: &RowView<'_>, trim: bool, out: &mut String) {
+    let cells = row.cells();
+    let end = if trim {
+        let mut e = cells.len();
+        while e > 0 {
+            let c = cells[e - 1];
+            let blank = match c.wide_tag() {
+                WideTag::WideTail => false,
+                WideTag::WideSpacerHead => true,
+                WideTag::Narrow | WideTag::Wide => c.content == 0 || c.content == u32::from(b' '),
+            };
+            if blank {
+                e -= 1;
+            } else {
+                break;
+            }
+        }
+        e
+    } else {
+        cells.len()
+    };
+
+    for &cell in &cells[..end] {
+        match cell.wide_tag() {
+            WideTag::WideTail => continue,
+            WideTag::WideSpacerHead => {
+                if !trim {
+                    out.push(' ');
+                }
+            }
+            WideTag::Narrow | WideTag::Wide => {
+                if let Some(cluster) = row.cluster(cell.content) {
+                    out.push_str(cluster);
+                } else if cell.content == 0 {
+                    out.push(' ');
+                } else if let Some(ch) = char::from_u32(cell.content) {
+                    out.push(if ch.is_control() { ' ' } else { ch });
+                } else {
+                    out.push(' ');
+                }
+            }
+        }
+    }
+}
+
+fn format_row_vt(
+    term: &Terminal,
+    row: &RowView<'_>,
+    trim: bool,
+    soft_unwrap: bool,
+    cur_style: &mut Style,
+    cur_link: &mut u32,
+    out: &mut String,
+) {
+    let cells = row.cells();
+    // Under `soft_unwrap` (`unwrap: true` on a soft-wrapped row): if the final cell is a
+    // `WideSpacerHead` placed because a wide character wrapped onto the next row, omit that
+    // trailing spacer so the next row's wide character naturally triggers autowrap at the margin.
+    let mut end = cells.len();
+    if soft_unwrap && end > 0 && cells[end - 1].wide_tag() == WideTag::WideSpacerHead && cells[end - 1].style_id == 0 {
+        end -= 1;
+    } else if trim {
+        while end > 0 {
+            let x = end - 1;
+            let c = cells[x];
+            let blank = match c.wide_tag() {
+                WideTag::WideTail => false,
+                WideTag::WideSpacerHead => true,
+                WideTag::Narrow | WideTag::Wide => c.content == 0 || c.content == u32::from(b' '),
+            };
+            if blank && c.style_id == 0 && !c.has_hyperlink() {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    for (x, &cell) in cells[..end].iter().enumerate() {
+        if cell.wide_tag() == WideTag::WideTail {
+            continue;
+        }
+        let st = row.style(cell.style_id);
+        if st != *cur_style {
+            write_sgr(st, out);
+            *cur_style = st;
+        }
+        let lid = if cell.has_hyperlink() { row.hyperlink_id(x) } else { 0 };
+        if lid != *cur_link {
+            if lid == 0 {
+                out.push_str("\x1b]8;;\x1b\\");
+            } else if let Some(uri) = term.hyperlink_uri(lid) {
+                let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
+            }
+            *cur_link = lid;
+        }
+        if cell.wide_tag() == WideTag::WideSpacerHead {
+            out.push(' ');
+        } else if let Some(cluster) = row.cluster(cell.content) {
+            out.push_str(cluster);
+        } else if cell.content == 0 {
+            out.push(' ');
+        } else if let Some(ch) = char::from_u32(cell.content) {
+            out.push(if ch.is_control() { ' ' } else { ch });
+        } else {
+            out.push(' ');
+        }
+    }
+}
+
+/// Emit a complete SGR sequence setting `style` from a clean reset (`ESC [ 0 ... m`).
+pub fn write_sgr(style: Style, out: &mut String) {
+    if style.is_default() {
+        out.push_str("\x1b[0m");
+        return;
+    }
+    out.push_str("\x1b[0");
+    let f = style.flags;
+    if f.has(StyleFlags::BOLD) {
+        out.push_str(";1");
+    }
+    if f.has(StyleFlags::FAINT) {
+        out.push_str(";2");
+    }
+    if f.has(StyleFlags::ITALIC) {
+        out.push_str(";3");
+    }
+    match f.underline() {
+        Underline::None => {}
+        Underline::Single => out.push_str(";4"),
+        u => {
+            let _ = write!(out, ";4:{}", u as u8);
+        }
+    }
+    if f.has(StyleFlags::BLINK) {
+        out.push_str(";5");
+    }
+    if f.has(StyleFlags::INVERSE) {
+        out.push_str(";7");
+    }
+    if f.has(StyleFlags::INVISIBLE) {
+        out.push_str(";8");
+    }
+    if f.has(StyleFlags::STRIKETHROUGH) {
+        out.push_str(";9");
+    }
+    if f.has(StyleFlags::OVERLINE) {
+        out.push_str(";53");
+    }
+    match style.fg_color {
+        StyleColor::None => {}
+        StyleColor::Palette(i) if i < 8 => {
+            let _ = write!(out, ";{}", 30 + u16::from(i));
+        }
+        StyleColor::Palette(i) if i < 16 => {
+            let _ = write!(out, ";{}", 90 + u16::from(i - 8));
+        }
+        StyleColor::Palette(i) => {
+            let _ = write!(out, ";38;5;{i}");
+        }
+        StyleColor::Rgb(c) => {
+            let _ = write!(out, ";38;2;{};{};{}", c.r, c.g, c.b);
+        }
+    }
+    match style.bg_color {
+        StyleColor::None => {}
+        StyleColor::Palette(i) if i < 8 => {
+            let _ = write!(out, ";{}", 40 + u16::from(i));
+        }
+        StyleColor::Palette(i) if i < 16 => {
+            let _ = write!(out, ";{}", 100 + u16::from(i - 8));
+        }
+        StyleColor::Palette(i) => {
+            let _ = write!(out, ";48;5;{i}");
+        }
+        StyleColor::Rgb(c) => {
+            let _ = write!(out, ";48;2;{};{};{}", c.r, c.g, c.b);
+        }
+    }
+    match style.underline_color {
+        StyleColor::None => {}
+        StyleColor::Palette(i) => {
+            let _ = write!(out, ";58:5:{i}");
+        }
+        StyleColor::Rgb(c) => {
+            let _ = write!(out, ";58:2::{}:{}:{}", c.r, c.g, c.b);
+        }
+    }
+    out.push('m');
+}
+
+fn write_extras(term: &Terminal, extras: FormatExtras, out: &mut String) {
+    let screen = term.screen();
+
+    // 1. Tabstops (only when they differ from default 8-column interval).
+    if extras.tabstops {
+        let mut custom = false;
+        for c in 0..screen.cols {
+            if term.tabstops.get(c) != (c % TABSTOP_INTERVAL == 0) {
+                custom = true;
+                break;
+            }
+        }
+        if custom {
+            out.push_str("\x1b[3g");
+            for c in 0..screen.cols {
+                if term.tabstops.get(c) {
+                    let _ = write!(out, "\x1b[{}G\x1bH", c + 1);
+                }
+            }
+        }
+    }
+
+    // 2. Charsets (G0..G3 and active GL shift).
+    if extras.charsets {
+        let cs = &screen.charsets;
+        let desig = ['(', ')', '*', '+'];
+        for (i, &cset) in cs.charsets.iter().enumerate() {
+            let code = match cset {
+                Charset::Utf8 | Charset::Ascii => continue,
+                Charset::British => 'A',
+                Charset::DecSpecial => '0',
+            };
+            let _ = write!(out, "\x1b{}{code}", desig[i]);
+        }
+        match cs.gl {
+            Slot::G0 => {}
+            Slot::G1 => out.push('\x0e'),
+            Slot::G2 => out.push_str("\x1bn"),
+            Slot::G3 => out.push_str("\x1bo"),
+        }
+    }
+
+    // 3. Margins (must precede cursor positioning since DECSTBM/DECLRMM home the cursor).
+    if extras.margins {
+        if screen.scroll_top != 0 || screen.scroll_bottom + 1 != screen.rows {
+            let _ = write!(out, "\x1b[{};{}r", screen.scroll_top + 1, screen.scroll_bottom + 1);
+        }
+        if term.modes.get(Mode::EnableLeftAndRightMargin) {
+            out.push_str("\x1b[?69h");
+            if screen.left_margin != 0 || screen.right_margin + 1 != screen.cols {
+                let _ = write!(out, "\x1b[{};{}s", screen.left_margin + 1, screen.right_margin + 1);
+            }
+        }
+    }
+
+    // 4. Modes differing from their defaults (Origin last among positioning modes, before CUP).
+    if extras.modes {
+        for &mode in &ALL_MODES {
+            if matches!(
+                mode,
+                Mode::AltScreenLegacy
+                    | Mode::AltScreen
+                    | Mode::SaveCursor
+                    | Mode::AltScreenSaveCursorClearEnter
+                    | Mode::Column132
+                    | Mode::EnableLeftAndRightMargin
+                    | Mode::Origin
+            ) {
+                continue;
+            }
+            let (num, is_ansi, default) = mode_entry(mode);
+            let cur = term.modes.get(mode);
+            if cur != default {
+                let prefix = if is_ansi { "" } else { "?" };
+                let suffix = if cur { 'h' } else { 'l' };
+                let _ = write!(out, "\x1b[{prefix}{num}{suffix}");
+            }
+        }
+        // Keypad application mode (`ESC =` / `ESC >`) is covered via `?66` above, and DECOM
+        // (`?6`) is set right before CUP so CUP coordinates interpret origin consistently.
+        if term.modes.get(Mode::Origin) {
+            out.push_str("\x1b[?6h");
+        }
+    }
+
+    // 5. Keyboard protocol state (Kitty stack + modifyOtherKeys).
+    if extras.keyboard {
+        let stack = match term.active {
+            ActiveScreen::Primary => &term.kitty_flags_primary,
+            ActiveScreen::Alternate => &term.kitty_flags_alternate,
+        };
+        for &flags in stack {
+            let _ = write!(out, "\x1b[>{flags}u");
+        }
+        if term.modify_other_keys != 0 {
+            let _ = write!(out, "\x1b[>4;{}m", term.modify_other_keys);
+        }
+    }
+
+    // 6. Working directory (OSC 7).
+    if extras.pwd && !term.pwd.is_empty() {
+        let clean_pwd: String =
+            term.pwd.chars().filter(|&c| !(c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c))).collect();
+        let _ = write!(out, "\x1b]7;{clean_pwd}\x1b\\");
+    }
+
+    // 7. Cursor position and shape (after margins & DECOM!).
+    if extras.cursor {
+        let (row_1, col_1) = if term.modes.get(Mode::Origin) {
+            (
+                screen.cursor.y.saturating_sub(screen.scroll_top) + 1,
+                screen.cursor.x.saturating_sub(screen.left_margin) + 1,
+            )
+        } else {
+            (screen.cursor.y + 1, screen.cursor.x + 1)
+        };
+        let _ = write!(out, "\x1b[{row_1};{col_1}H");
+        let decscusr = match term.cursor_style {
+            CursorStyle::Default => None,
+            CursorStyle::BlinkingBlock => Some(1),
+            CursorStyle::SteadyBlock => Some(2),
+            CursorStyle::BlinkingUnderline => Some(3),
+            CursorStyle::SteadyUnderline => Some(4),
+            CursorStyle::BlinkingBar => Some(5),
+            CursorStyle::SteadyBar => Some(6),
+        };
+        if let Some(code) = decscusr {
+            let _ = write!(out, "\x1b[{code} q");
+        }
+    }
+
+    // 8. Active SGR pen and active OSC 8 hyperlink.
+    if extras.pen && !screen.cursor.style.is_default() {
+        write_sgr(screen.cursor.style, out);
+    }
+    if extras.hyperlink {
+        let lid = term.current_hyperlink_id();
+        if lid != 0
+            && let Some(uri) = term.hyperlink_uri(lid)
+        {
+            let _ = write!(out, "\x1b]8;;{uri}\x1b\\");
+        }
+    }
+}

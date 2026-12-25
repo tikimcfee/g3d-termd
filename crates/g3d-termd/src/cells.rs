@@ -1,29 +1,41 @@
 //! Protocol 1.11/1.14/1.15 `CELLS` (`0x86`) snapshot and delta encoder for `Owner`.
 //!
-//! Reads visible cells from `libghostty-vt`'s `RenderState` (for live screens) and
-//! `GridRef` (for scrollback `Op::View`), maintaining a single per-terminal change record
-//! (monotonic screen `epoch`, `rev`, and per-row `row_gen` updated once per `RenderState::update`
-//! and `Snapshot::clean`) so multiple `Mode::Cells` subscribers at different ack/frame rates
-//! each compute exact deltas against their own small [`CellsBaseline`] without clearing each
-//! other's dirty rows.
+//! Reads visible cells directly from `g3d-vt`'s unified [`g3d_vt::RowView`] (`S6`) and
+//! engine-owned monotonic `(row_id, row_gen)` (`S3`), using direct `S1`/`S2` wire-aligned
+//! cell & style encoding with per-page O(1) style-remap arrays and zero FFI.
 
+use g3d_vt::{
+    ActiveScreen, CLUSTER_BASE, CursorStyle, Mode as VtMode, RowView, Style, StyleColor, StyleFlags, Terminal,
+    Underline, WideTag,
+};
 use g3d_wire::cells::{
     CELLS_CLUSTER_BASE, CELLS_FORMAT_VER, CELLS_MAX_CLUSTER_BYTES, CELLS_MAX_URI_BYTES, CellsFrame, CellsHeader,
     ColorOverrides, ColorSpec, PaletteOverride, ScrollShift, WireCell, WireCursorShape, WireHyperlinks, WireLinkSpan,
     WireRow, WireStyle, cell_attrs, cells_flags, encode_cells_body, row_flags,
 };
-use libghostty_vt::Terminal;
-use libghostty_vt::grid_ref::GridRef;
-use libghostty_vt::mode::Mode as VtMode;
-use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowId, RowIterator};
-use libghostty_vt::screen::cell::{Codepoint, ContentTag, HasHyperlink, HasStyling, HasText, Wide};
-use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
-use libghostty_vt::style::{Style, StyleColor, Underline};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type Term = Terminal<'static, 'static>;
+// Compile-time pins verifying Stage 2 `S1`/`S2` wire alignment against `g3d_wire::cells`.
+const _: () = {
+    assert!(CLUSTER_BASE == CELLS_CLUSTER_BASE);
+    assert!(StyleFlags::BOLD == cell_attrs::BOLD);
+    assert!(StyleFlags::FAINT == cell_attrs::DIM);
+    assert!(StyleFlags::ITALIC == cell_attrs::ITALIC);
+    assert!(StyleFlags::BLINK == cell_attrs::BLINK);
+    assert!(StyleFlags::INVERSE == cell_attrs::INVERSE);
+    assert!(StyleFlags::INVISIBLE == cell_attrs::CONCEAL);
+    assert!(StyleFlags::STRIKETHROUGH == cell_attrs::STRIKE);
+    assert!(StyleFlags::OVERLINE == cell_attrs::OVERLINE);
+    assert!(StyleFlags::UNDERLINE_SHIFT == cell_attrs::UNDERLINE_SHIFT);
+    assert!(StyleFlags::UNDERLINE_MASK == cell_attrs::UNDERLINE_MASK);
+    assert!(Underline::None as u16 == cell_attrs::UNDERLINE_NONE);
+    assert!(Underline::Single as u16 == cell_attrs::UNDERLINE_SINGLE);
+    assert!(Underline::Double as u16 == cell_attrs::UNDERLINE_DOUBLE);
+    assert!(Underline::Curly as u16 == cell_attrs::UNDERLINE_CURLY);
+    assert!(Underline::Dotted as u16 == cell_attrs::UNDERLINE_DOTTED);
+    assert!(Underline::Dashed as u16 == cell_attrs::UNDERLINE_DASHED);
+};
 
 /// One subscriber-independent encoded `CELLS` body (payload bytes `16..end`) ready to be
 /// prefixed with [`g3d_wire::cells_head`] per live subscriber.
@@ -42,8 +54,8 @@ struct CursorSnap {
 /// Per-subscriber `Mode::Cells` baseline (a few hundred bytes for a normal terminal).
 ///
 /// Captures the terminal screen state as of the last live `CELLS` frame queued for one
-/// subscriber, so [`CellsTracker`] can diff against each subscriber independently from a
-/// single `RenderState` and per-row generation table on `Owner`.
+/// subscriber, so [`CellsTracker`] can diff against each subscriber independently using
+/// `g3d-vt`'s terminal-wide monotonic `(row_id, row_gen)` counters.
 #[derive(Clone, Debug, Default)]
 pub struct CellsBaseline {
     /// `0` when unsynced / invalidated / lagging / suspended / viewing scrollback (next live
@@ -51,7 +63,9 @@ pub struct CellsBaseline {
     epoch: u64,
     /// `CellsTracker` revision at which this baseline was captured.
     last_gen: u64,
-    row_ids: Vec<RowId>,
+    /// Max engine `row_gen` observed across viewport rows when this baseline was captured.
+    engine_gen: u64,
+    row_ids: Vec<u64>,
     cursor: CursorSnap,
     colors: ColorOverrides,
     sync_active: bool,
@@ -63,6 +77,7 @@ impl CellsBaseline {
     pub fn reset(&mut self) {
         self.epoch = 0;
         self.last_gen = 0;
+        self.engine_gen = 0;
         self.row_ids.clear();
         self.cursor = CursorSnap::default();
         self.colors = ColorOverrides::default();
@@ -86,70 +101,44 @@ impl CellsBaseline {
 }
 
 struct TrackerState {
-    row_iter: RowIterator<'static>,
-    cell_iter: CellIterator<'static>,
     synced: bool,
     /// Increments on initial sync, dimension change, alt-screen switch, or after `invalidate()`.
     epoch: u64,
-    /// Monotonic revision of the terminal's visible screen state; advances only when a `sync()`
-    /// observes a row mutation, row shift, cursor move/style change, color override change, or
-    /// `SYNC_OUTPUT`/`REVERSE_COLORS` toggle.
+    /// Monotonic revision of visible screen state; advances whenever a `sync()` sees any row id,
+    /// row generation, cursor, color override, `SYNC_OUTPUT`, `sync_epoch`, or `REVERSE_COLORS`
+    /// change.
     rev: u64,
     cur_dims: (u16, u16),
     cur_alt_screen: bool,
-    cur_row_ids: Vec<RowId>,
-    /// Generation at which each visible row's content (cells, soft-wrap, hyperlinks) last changed.
-    /// Carried across clean vertical scroll shifts so a slow subscriber still detects rows edited
-    /// in place before scrolling.
+    cur_row_ids: Vec<u64>,
     cur_row_gen: Vec<u64>,
-    cur_wrapped: Vec<bool>,
-    cur_has_hyperlink: Vec<bool>,
+    cur_max_engine_gen: u64,
     cur_cursor: CursorSnap,
     cur_colors: ColorOverrides,
     cur_sync_active: bool,
     cur_sync_epoch: u64,
     cur_reverse_video: bool,
-    // Reusable scratch buffers to keep steady-state syncs and deltas low-allocation.
-    pre_dirty: Vec<bool>,
-    next_row_ids: Vec<RowId>,
-    next_row_gen: Vec<u64>,
-    next_wrapped: Vec<bool>,
-    next_has_hyperlink: Vec<bool>,
-    next_row_dirty: Vec<bool>,
-    prev_pos: HashMap<RowId, Option<usize>>,
     row_selected: Vec<bool>,
-    grapheme_buf: String,
-    uri_buf: Vec<u8>,
 }
 
-/// Reusable per-terminal `RenderState` and single per-row generation change record for
-/// `Mode::Cells` subscribers. Allocated lazily on `Owner` only when a `Mode::Cells` subscription
-/// exists.
+/// Lightweight per-terminal `CELLS` change tracker over `g3d-vt`'s monotonic `(row_id, row_gen)`.
 pub struct CellsTracker {
-    render_state: RenderState<'static>,
     state: TrackerState,
 }
 
-/// A live `RenderState` snapshot synchronized once with `term` and cleaned.
+/// A live screen snapshot synchronized once with `term`.
 ///
 /// Multiple subscribers with different [`CellsBaseline`]s can encode their respective `FULL` or
-/// delta `CELLS` frames from this single snapshot without re-running `RenderState::update`.
+/// delta `CELLS` frames from this single view.
 pub struct SyncedCells<'a, 't> {
-    snapshot: libghostty_vt::render::Snapshot<'static, 'a>,
     state: &'a mut TrackerState,
-    term: &'t Term,
+    term: &'t Terminal,
 }
 
 impl CellsTracker {
     pub fn new() -> Result<Self, String> {
-        let render_state = RenderState::new().map_err(|e| format!("RenderState::new: {e}"))?;
-        let row_iter = RowIterator::new().map_err(|e| format!("RowIterator::new: {e}"))?;
-        let cell_iter = CellIterator::new().map_err(|e| format!("CellIterator::new: {e}"))?;
         Ok(Self {
-            render_state,
             state: TrackerState {
-                row_iter,
-                cell_iter,
                 synced: false,
                 epoch: 0,
                 rev: 0,
@@ -157,28 +146,18 @@ impl CellsTracker {
                 cur_alt_screen: false,
                 cur_row_ids: Vec::new(),
                 cur_row_gen: Vec::new(),
-                cur_wrapped: Vec::new(),
-                cur_has_hyperlink: Vec::new(),
+                cur_max_engine_gen: 0,
                 cur_cursor: CursorSnap::default(),
                 cur_colors: ColorOverrides::default(),
                 cur_sync_active: false,
                 cur_sync_epoch: 0,
                 cur_reverse_video: false,
-                pre_dirty: Vec::new(),
-                next_row_ids: Vec::new(),
-                next_row_gen: Vec::new(),
-                next_wrapped: Vec::new(),
-                next_has_hyperlink: Vec::new(),
-                next_row_dirty: Vec::new(),
-                prev_pos: HashMap::new(),
                 row_selected: Vec::new(),
-                grapheme_buf: String::new(),
-                uri_buf: Vec::with_capacity(256),
             },
         })
     }
 
-    /// Marks the cached `RenderState` stale (e.g. after a resize, encode error, or when no live
+    /// Marks the cached state stale (e.g. after a resize, encode error, or when no live
     /// `Mode::Cells` subscribers remain). The next [`sync`](Self::sync) starts a new `epoch`,
     /// forcing `FULL` for every subscriber whose baseline came from an earlier epoch.
     pub fn invalidate(&mut self) {
@@ -191,235 +170,90 @@ impl CellsTracker {
         !self.state.synced || baseline.epoch != self.state.epoch || baseline.last_gen < self.state.rev
     }
 
-    /// Drains `term`'s dirty state into the single per-row generation table once
-    /// (`RenderState::update` and `Snapshot::clean`), returning a [`SyncedCells`] view that can
-    /// encode any number of per-subscriber `FULL` or delta frames without touching libghostty's
-    /// dirty bits again.
-    ///
-    /// When `suppress_sync_active` is `true` (a frame the daemon has decided to release past its
-    /// `DECSET 2026` hold bound, or a terminal's final exit screen), the encoded wire frames carry
-    /// `SYNC_ACTIVE = 0` so downstream clients do not hold them a second time.
-    ///
-    /// `sync_epoch` is the terminal's monotonic count of observed `DECSET 2026` openings; advancing
-    /// it bumps `rev` even when no cells changed so an empty synchronized update still surfaces
-    /// [`cells_flags::USES_SYNC`] to subscribers whose last-sent epoch is behind.
+    /// Samples `term`'s viewport `(row_id, row_gen)`, cursor, colors, and modes once, returning a
+    /// [`SyncedCells`] view that can encode any number of per-subscriber `FULL` or delta frames.
     pub fn sync<'a, 't>(
         &'a mut self,
-        term: &'t Term,
+        term: &'t Terminal,
         suppress_sync_active: bool,
         sync_epoch: u64,
     ) -> Result<SyncedCells<'a, 't>, String> {
-        let cols = term.cols().map_err(|e| format!("cols: {e}"))?;
-        let rows = term.rows().map_err(|e| format!("rows: {e}"))?;
-        let alt_screen = matches!(term.active_screen(), Ok(Screen::Alternate));
+        let screen = term.screen();
+        let cols = u16::try_from(screen.cols).map_err(|_| format!("cols overflow: {}", screen.cols))?;
+        let rows = u16::try_from(screen.rows).map_err(|_| format!("rows overflow: {}", screen.rows))?;
+        let row_count = screen.rows;
+        let alt_screen = term.active == ActiveScreen::Alternate;
+        let cursor = read_cursor_snap(term);
         let colors = read_color_overrides(term);
-        let sync_active = !suppress_sync_active && term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false);
-        let reverse_video = term.mode(VtMode::REVERSE_COLORS).unwrap_or(false);
+        let sync_active = !suppress_sync_active && term.modes.get(VtMode::SynchronizedOutput);
+        let reverse_video = term.modes.get(VtMode::ReverseColors);
 
         let st = &mut self.state;
         let need_new_epoch = !st.synced
             || st.cur_dims != (cols, rows)
             || st.cur_alt_screen != alt_screen
-            || st.cur_row_ids.len() != usize::from(rows);
-
-        if !need_new_epoch {
-            // Sample Ghostty's per-row dirty bits BEFORE RenderState::update clears them.
-            // Ghostty 1.0.1 sets RenderState::dirty = Full and marks every render row dirty on
-            // viewport_pin scrolls, so pre_dirty distinguishes edited rows from cleanly shifted rows.
-            st.pre_dirty.clear();
-            st.pre_dirty.reserve(usize::from(rows));
-            for y in 0..rows {
-                let dirty = term
-                    .grid_ref(Point::Viewport(Coordinate { x: 0, y: u32::from(y) }))
-                    .and_then(|g| g.row()?.is_dirty())
-                    .unwrap_or(true);
-                st.pre_dirty.push(dirty);
-            }
-        }
-
-        let snapshot = self.render_state.update(term).map_err(|e| format!("RenderState::update: {e}"))?;
-        let cursor = read_cursor_snap(&snapshot)?;
+            || st.cur_row_ids.len() != row_count;
 
         if need_new_epoch {
-            st.reset_epoch_from_snapshot(
-                &snapshot,
-                cols,
-                rows,
-                alt_screen,
-                cursor,
-                colors,
-                sync_active,
-                sync_epoch,
-                reverse_video,
-            )?;
-            let _ = snapshot.clean();
-            return Ok(SyncedCells { snapshot, state: st, term });
-        }
-
-        let dirty_kind = snapshot.dirty().map_err(|e| format!("snapshot.dirty: {e}"))?;
-        let meta_changed = cursor != st.cur_cursor
-            || colors != st.cur_colors
-            || sync_active != st.cur_sync_active
-            || sync_epoch != st.cur_sync_epoch
-            || reverse_video != st.cur_reverse_video;
-
-        if dirty_kind == Dirty::Clean {
-            if meta_changed {
-                st.rev += 1;
-                st.cur_cursor = cursor;
-                st.cur_colors = colors;
-                st.cur_sync_active = sync_active;
-                st.cur_sync_epoch = sync_epoch;
-                st.cur_reverse_video = reverse_video;
-            }
-            return Ok(SyncedCells { snapshot, state: st, term });
-        }
-
-        // Gather current row metadata once.
-        st.next_row_ids.clear();
-        st.next_wrapped.clear();
-        st.next_has_hyperlink.clear();
-        st.next_row_dirty.clear();
-        {
-            let mut rit = st.row_iter.update(&snapshot).map_err(|e| format!("RowIterator::update: {e}"))?;
-            let mut y: u16 = 0;
-            while let Some(row) = rit.next() {
-                if y >= rows {
-                    break;
-                }
-                let id = row.id().map_err(|e| format!("row.id({y}): {e}"))?;
-                let raw_row = row.raw_row().map_err(|e| format!("raw_row({y}): {e}"))?;
-                let wrapped = raw_row.is_wrapped().unwrap_or(false);
-                let has_link = raw_row.has_hyperlink().unwrap_or(false);
-                let rdirty = row.dirty().unwrap_or(true);
-                st.next_row_ids.push(id);
-                st.next_wrapped.push(wrapped);
-                st.next_has_hyperlink.push(has_link);
-                st.next_row_dirty.push(rdirty);
-                y += 1;
-            }
-        }
-        if st.next_row_ids.len() != usize::from(rows) {
-            st.reset_epoch_from_snapshot(
-                &snapshot,
-                cols,
-                rows,
-                alt_screen,
-                cursor,
-                colors,
-                sync_active,
-                sync_epoch,
-                reverse_video,
-            )?;
-            let _ = snapshot.clean();
-            return Ok(SyncedCells { snapshot, state: st, term });
-        }
-
-        // Map previous RowId -> unique row index so clean scrolled rows preserve their content gen.
-        // Ghostty invariant (verified in vendored Screen.zig / PageList.zig): every structural
-        // operation that sets `page.dirty = true` without marking every individual
-        // `page_row.dirty` (such as `cursorScrollAbove`, `cursorScrollAboveRotate`,
-        // `cursorScrollRegionUp`, `eraseRows`, `insertLines`/`deleteLines`) also calls
-        // `invalidateNodeLayout(node)`, bumping `node.serial` and therefore changing `RowId`
-        // (`(node.serial, pin.y + 1)`). Thus matching `RowId` + `!pre_dirty` (+ `!row.dirty` on
-        // `Dirty::Partial`) + `wrapped` + `has_hyperlink` preserves per-row generations accurately
-        // across arbitrary scroll chains while catching every in-place edit.
-        st.prev_pos.clear();
-        for (p, &id) in st.cur_row_ids.iter().enumerate() {
-            st.prev_pos.entry(id).and_modify(|slot| *slot = None).or_insert(Some(p));
-        }
-
-        let next_gen = st.rev + 1;
-        st.next_row_gen.clear();
-        st.next_row_gen.reserve(usize::from(rows));
-        let mut any_row_mutated = false;
-        for y in 0..usize::from(rows) {
-            let id = st.next_row_ids[y];
-            let row_dirty =
-                if dirty_kind == Dirty::Partial { st.next_row_dirty[y] || st.pre_dirty[y] } else { st.pre_dirty[y] };
-            let preserved = if !row_dirty
-                && let Some(&Some(p)) = st.prev_pos.get(&id)
-                && st.next_wrapped[y] == st.cur_wrapped[p]
-                && st.next_has_hyperlink[y] == st.cur_has_hyperlink[p]
-            {
-                Some(st.cur_row_gen[p])
-            } else {
-                None
-            };
-            match preserved {
-                Some(g) => st.next_row_gen.push(g),
-                None => {
-                    st.next_row_gen.push(next_gen);
-                    any_row_mutated = true;
-                }
-            }
-        }
-
-        let ids_shifted = st.next_row_ids != st.cur_row_ids;
-        if any_row_mutated || ids_shifted || meta_changed {
-            st.rev = next_gen;
-            std::mem::swap(&mut st.cur_row_ids, &mut st.next_row_ids);
-            std::mem::swap(&mut st.cur_row_gen, &mut st.next_row_gen);
-            std::mem::swap(&mut st.cur_wrapped, &mut st.next_wrapped);
-            std::mem::swap(&mut st.cur_has_hyperlink, &mut st.next_has_hyperlink);
+            st.epoch = st.epoch.wrapping_add(1).max(1);
+            st.rev = st.rev.wrapping_add(1).max(1);
+            st.synced = true;
+            st.cur_dims = (cols, rows);
+            st.cur_alt_screen = alt_screen;
             st.cur_cursor = cursor;
             st.cur_colors = colors;
             st.cur_sync_active = sync_active;
             st.cur_sync_epoch = sync_epoch;
             st.cur_reverse_video = reverse_video;
-        }
-        let _ = snapshot.clean();
-        Ok(SyncedCells { snapshot, state: st, term })
-    }
-}
-
-impl TrackerState {
-    #[allow(clippy::too_many_arguments)]
-    fn reset_epoch_from_snapshot(
-        &mut self,
-        snapshot: &libghostty_vt::render::Snapshot<'static, '_>,
-        cols: u16,
-        rows: u16,
-        alt_screen: bool,
-        cursor: CursorSnap,
-        colors: ColorOverrides,
-        sync_active: bool,
-        sync_epoch: u64,
-        reverse_video: bool,
-    ) -> Result<(), String> {
-        self.synced = false;
-        self.epoch += 1;
-        self.rev += 1;
-        let rev = self.rev;
-        self.cur_row_ids.clear();
-        self.cur_row_gen.clear();
-        self.cur_wrapped.clear();
-        self.cur_has_hyperlink.clear();
-        let mut rit = self.row_iter.update(snapshot).map_err(|e| format!("RowIterator::update: {e}"))?;
-        let mut y: u16 = 0;
-        while let Some(row) = rit.next() {
-            if y >= rows {
-                break;
+            st.cur_row_ids.clear();
+            st.cur_row_gen.clear();
+            st.cur_row_ids.reserve(row_count);
+            st.cur_row_gen.reserve(row_count);
+            let mut max_g = st.cur_max_engine_gen;
+            for y in 0..row_count {
+                let rid = screen.row_id(y);
+                let rg = screen.row_gen(y);
+                st.cur_row_ids.push(rid);
+                st.cur_row_gen.push(rg);
+                if rg > max_g {
+                    max_g = rg;
+                }
             }
-            let id = row.id().map_err(|e| format!("row.id({y}): {e}"))?;
-            let raw_row = row.raw_row().map_err(|e| format!("raw_row({y}): {e}"))?;
-            let wrapped = raw_row.is_wrapped().unwrap_or(false);
-            let has_link = raw_row.has_hyperlink().unwrap_or(false);
-            self.cur_row_ids.push(id);
-            self.cur_row_gen.push(rev);
-            self.cur_wrapped.push(wrapped);
-            self.cur_has_hyperlink.push(has_link);
-            y += 1;
+            st.cur_max_engine_gen = max_g;
+            return Ok(SyncedCells { state: st, term });
         }
-        self.cur_dims = (cols, rows);
-        self.cur_alt_screen = alt_screen;
-        self.cur_cursor = cursor;
-        self.cur_colors = colors;
-        self.cur_sync_active = sync_active;
-        self.cur_sync_epoch = sync_epoch;
-        self.cur_reverse_video = reverse_video;
-        self.synced = true;
-        Ok(())
+
+        let mut changed = cursor != st.cur_cursor
+            || colors != st.cur_colors
+            || sync_active != st.cur_sync_active
+            || sync_epoch != st.cur_sync_epoch
+            || reverse_video != st.cur_reverse_video;
+
+        let mut max_g = st.cur_max_engine_gen;
+        for y in 0..row_count {
+            let rid = screen.row_id(y);
+            let rg = screen.row_gen(y);
+            if st.cur_row_ids[y] != rid || st.cur_row_gen[y] != rg {
+                st.cur_row_ids[y] = rid;
+                st.cur_row_gen[y] = rg;
+                changed = true;
+            }
+            if rg > max_g {
+                max_g = rg;
+            }
+        }
+        st.cur_max_engine_gen = max_g;
+        st.cur_cursor = cursor;
+        st.cur_colors = colors;
+        st.cur_sync_active = sync_active;
+        st.cur_sync_epoch = sync_epoch;
+        st.cur_reverse_video = reverse_video;
+
+        if changed {
+            st.rev = st.rev.wrapping_add(1).max(1);
+        }
+
+        Ok(SyncedCells { state: st, term })
     }
 }
 
@@ -432,12 +266,13 @@ impl SyncedCells<'_, '_> {
         self.state.rev
     }
 
-    /// Captures the synced screen state as a [`CellsBaseline`] that can be cloned onto every
-    /// subscriber updated in this pass.
+    /// Captures a [`CellsBaseline`] describing this synced snapshot (for storing on a subscriber
+    /// once its frame has been queued).
     pub fn to_baseline(&self) -> CellsBaseline {
         CellsBaseline {
             epoch: self.state.epoch,
             last_gen: self.state.rev,
+            engine_gen: self.state.cur_max_engine_gen,
             row_ids: self.state.cur_row_ids.clone(),
             cursor: self.state.cur_cursor,
             colors: self.state.cur_colors.clone(),
@@ -446,68 +281,16 @@ impl SyncedCells<'_, '_> {
         }
     }
 
-    /// Encodes a `FULL` live `CELLS` body (`frame_id = 1`) from this already-synced snapshot.
+    /// Encodes a `FULL` `CELLS` frame (`frame_id = 1`, all viewport rows) from this synced state.
     pub fn encode_full(&mut self, seq: u64, uses_sync: bool) -> Result<EncodedCells, String> {
         let (cols, rows) = self.state.cur_dims;
-        let mut styles: Vec<WireStyle> = Vec::new();
-        let mut style_map: HashMap<WireStyle, u16> = HashMap::new();
-        let mut style_overflow = false;
-        let mut clusters: Vec<String> = Vec::new();
-        let mut cluster_map: HashMap<String, u32> = HashMap::new();
-        let mut uris: Vec<String> = Vec::new();
-        let mut uri_map: HashMap<String, u16> = HashMap::new();
-        let mut spans: Vec<WireLinkSpan> = Vec::new();
-        let mut wire_rows: Vec<WireRow> = Vec::new();
+        let screen = self.term.screen();
+        let mut enc = FrameEncoder::new();
+        let mut wire_rows: Vec<WireRow> = Vec::with_capacity(usize::from(rows));
 
-        {
-            let st = &mut *self.state;
-            let mut rit = st.row_iter.update(&self.snapshot).map_err(|e| format!("RowIterator::update(full): {e}"))?;
-            let mut y: u16 = 0;
-            while let Some(row) = rit.next() {
-                if y >= rows {
-                    break;
-                }
-                let yu = usize::from(y);
-                let wrapped = st.cur_wrapped.get(yu).copied().unwrap_or(false);
-                let has_link = st.cur_has_hyperlink.get(yu).copied().unwrap_or(false);
-                let row_spans_start = spans.len();
-                let styles_before = styles.len();
-                let mut cells = encode_render_row(
-                    self.term,
-                    y,
-                    cols,
-                    row,
-                    &mut st.cell_iter,
-                    has_link,
-                    &mut st.grapheme_buf,
-                    &mut st.uri_buf,
-                    &mut styles,
-                    &mut style_map,
-                    &mut style_overflow,
-                    &mut clusters,
-                    &mut cluster_map,
-                    &mut uris,
-                    &mut uri_map,
-                    &mut spans,
-                )?;
-                sanitize_wide_pairing(&mut cells);
-                let max_link_end = spans[row_spans_start..].iter().map(|s| usize::from(s.end_col)).max().unwrap_or(0);
-                trim_trailing_blanks(&mut cells, &styles, wrapped, max_link_end);
-                // On FULL, omit rows that are completely blank, unwrapped, and have no hyperlinks.
-                if !cells.is_empty() || wrapped || spans.len() > row_spans_start {
-                    wire_rows.push(WireRow {
-                        row_y: y,
-                        flags: if wrapped { row_flags::SOFT_WRAPPED } else { 0 },
-                        cells,
-                    });
-                } else {
-                    rollback_styles(&mut styles, &mut style_map, styles_before);
-                }
-                y += 1;
-            }
-        }
-        if style_overflow {
-            crate::log("cells: style table reached 65535-entry wire cap on live FULL; excess styles clamped");
+        for y in 0..rows {
+            let rv = screen.viewport_row(usize::from(y));
+            wire_rows.push(enc.encode_row_view(self.term, &rv, y));
         }
 
         let include_colors = !colors_are_default(&self.state.cur_colors);
@@ -524,7 +307,7 @@ impl SyncedCells<'_, '_> {
         if include_colors {
             flags |= cells_flags::HAS_COLORS;
         }
-        if !spans.is_empty() {
+        if !enc.spans.is_empty() {
             flags |= cells_flags::HAS_HYPERLINKS;
         }
 
@@ -543,10 +326,10 @@ impl SyncedCells<'_, '_> {
             },
             scroll: None,
             colors: include_colors.then(|| self.state.cur_colors.clone()),
-            styles,
+            styles: enc.styles,
             rows: wire_rows,
-            clusters,
-            hyperlinks: (!spans.is_empty()).then_some(WireHyperlinks { uris, spans }),
+            clusters: enc.clusters,
+            hyperlinks: (!enc.spans.is_empty()).then_some(WireHyperlinks { uris: enc.uris, spans: enc.spans }),
         };
         let body = encode_cells_body(&frame).map_err(|e| format!("encode_cells_body(FULL): {e}"))?;
         Ok(EncodedCells { is_full: true, body: body.into() })
@@ -588,9 +371,9 @@ impl SyncedCells<'_, '_> {
         let mut emit_full = false;
 
         if self.state.cur_row_ids == baseline.row_ids {
-            // Fast path: no vertical row shifts since `baseline.last_gen`.
+            // Fast path: no vertical row shifts since `baseline`.
             for y in 0..row_count {
-                if self.state.cur_row_gen[y] > baseline.last_gen {
+                if self.state.cur_row_gen[y] > baseline.engine_gen {
                     self.state.row_selected[y] = true;
                 }
             }
@@ -603,19 +386,19 @@ impl SyncedCells<'_, '_> {
                     if src >= i32::from(scroll.top) && src < i32::from(scroll.bottom) {
                         let s = src as usize;
                         let unchanged = self.state.cur_row_ids[y] == baseline.row_ids[s]
-                            && self.state.cur_row_gen[y] <= baseline.last_gen;
+                            && self.state.cur_row_gen[y] <= baseline.engine_gen;
                         if unchanged {
                             clean_shifted += 1;
                         } else {
                             self.state.row_selected[y] = true;
                         }
                     } else {
-                        // Newly vacated slot inside [top, bottom): inspect (blank omitted in pass 2).
+                        // Newly vacated slot inside [top, bottom): emit unless cleanly blank.
                         self.state.row_selected[y] = true;
                     }
                 } else {
                     let unchanged = self.state.cur_row_ids[y] == baseline.row_ids[y]
-                        && self.state.cur_row_gen[y] <= baseline.last_gen;
+                        && self.state.cur_row_gen[y] <= baseline.engine_gen;
                     if !unchanged {
                         self.state.row_selected[y] = true;
                     }
@@ -630,8 +413,8 @@ impl SyncedCells<'_, '_> {
         } else {
             let mut selected_count = 0usize;
             for y in 0..row_count {
-                let unchanged =
-                    self.state.cur_row_ids[y] == baseline.row_ids[y] && self.state.cur_row_gen[y] <= baseline.last_gen;
+                let unchanged = self.state.cur_row_ids[y] == baseline.row_ids[y]
+                    && self.state.cur_row_gen[y] <= baseline.engine_gen;
                 if !unchanged {
                     self.state.row_selected[y] = true;
                     selected_count += 1;
@@ -677,7 +460,7 @@ impl SyncedCells<'_, '_> {
             let frame = CellsFrame {
                 header: CellsHeader {
                     seq,
-                    frame_id: 2, // placeholder for validation; overwritten by cells_head per sub
+                    frame_id: 2, // placeholder; overwritten per sub by cells_head
                     cols,
                     rows,
                     flags,
@@ -698,76 +481,28 @@ impl SyncedCells<'_, '_> {
             return Ok(Some(EncodedCells { is_full: false, body: body.into() }));
         }
 
-        // Encode selected rows.
-        let mut styles: Vec<WireStyle> = Vec::new();
-        let mut style_map: HashMap<WireStyle, u16> = HashMap::new();
-        let mut style_overflow = false;
-        let mut clusters: Vec<String> = Vec::new();
-        let mut cluster_map: HashMap<String, u32> = HashMap::new();
-        let mut uris: Vec<String> = Vec::new();
-        let mut uri_map: HashMap<String, u16> = HashMap::new();
-        let mut spans: Vec<WireLinkSpan> = Vec::new();
+        // Encode selected rows via the unified `RowView` walker (`S6`).
+        let screen = self.term.screen();
+        let mut enc = FrameEncoder::new();
         let mut wire_rows: Vec<WireRow> = Vec::new();
 
-        {
-            let st = &mut *self.state;
-            let mut rit = st.row_iter.update(&self.snapshot).map_err(|e| format!("RowIterator::update(delta): {e}"))?;
-            let mut y: u16 = 0;
-            while let Some(row) = rit.next() {
-                if y >= rows {
-                    break;
-                }
-                let yu = usize::from(y);
-                if st.row_selected[yu] {
-                    let wrapped = st.cur_wrapped[yu];
-                    let has_link = st.cur_has_hyperlink[yu];
-                    let row_spans_start = spans.len();
-                    let styles_before = styles.len();
-                    let mut cells = encode_render_row(
-                        self.term,
-                        y,
-                        cols,
-                        row,
-                        &mut st.cell_iter,
-                        has_link,
-                        &mut st.grapheme_buf,
-                        &mut st.uri_buf,
-                        &mut styles,
-                        &mut style_map,
-                        &mut style_overflow,
-                        &mut clusters,
-                        &mut cluster_map,
-                        &mut uris,
-                        &mut uri_map,
-                        &mut spans,
-                    )?;
-                    sanitize_wide_pairing(&mut cells);
-                    let max_link_end =
-                        spans[row_spans_start..].iter().map(|s| usize::from(s.end_col)).max().unwrap_or(0);
-                    trim_trailing_blanks(&mut cells, &styles, wrapped, max_link_end);
-                    let row_is_blank = cells.is_empty() && !wrapped && spans.len() == row_spans_start;
-                    // On a row freshly vacated to blank by HAS_SCROLL, omit the blank row.
-                    let vacated_by_scroll = scroll_shift.is_some_and(|sc| {
-                        y >= sc.top && y < sc.bottom && {
-                            let src = i32::from(y) - i32::from(sc.delta);
-                            src < i32::from(sc.top) || src >= i32::from(sc.bottom)
-                        }
-                    });
-                    if !(vacated_by_scroll && row_is_blank) {
-                        wire_rows.push(WireRow {
-                            row_y: y,
-                            flags: if wrapped { row_flags::SOFT_WRAPPED } else { 0 },
-                            cells,
-                        });
-                    } else {
-                        rollback_styles(&mut styles, &mut style_map, styles_before);
-                    }
-                }
-                y += 1;
+        for y in 0..rows {
+            if !self.state.row_selected[usize::from(y)] {
+                continue;
             }
-        }
-        if style_overflow {
-            crate::log("cells: style table reached 65535-entry wire cap on live delta; excess styles clamped");
+            let rv = screen.viewport_row(usize::from(y));
+            // On a row freshly vacated to default-blank by HAS_SCROLL, skip encoding completely
+            // (zero wire bytes and no unused default style interned into the frame style table).
+            let vacated_by_scroll = scroll_shift.is_some_and(|sc| {
+                y >= sc.top && y < sc.bottom && {
+                    let src = i32::from(y) - i32::from(sc.delta);
+                    src < i32::from(sc.top) || src >= i32::from(sc.bottom)
+                }
+            });
+            if vacated_by_scroll && row_is_default_blank(&rv) {
+                continue;
+            }
+            wire_rows.push(enc.encode_row_view(self.term, &rv, y));
         }
 
         let mut flags = 0u32;
@@ -783,7 +518,7 @@ impl SyncedCells<'_, '_> {
         if colors_changed {
             flags |= cells_flags::HAS_COLORS;
         }
-        if !spans.is_empty() {
+        if !enc.spans.is_empty() {
             flags |= cells_flags::HAS_HYPERLINKS;
         }
         if scroll_shift.is_some() {
@@ -805,10 +540,10 @@ impl SyncedCells<'_, '_> {
             },
             scroll: scroll_shift,
             colors: colors_changed.then(|| self.state.cur_colors.clone()),
-            styles,
+            styles: enc.styles,
             rows: wire_rows,
-            clusters,
-            hyperlinks: (!spans.is_empty()).then_some(WireHyperlinks { uris, spans }),
+            clusters: enc.clusters,
+            hyperlinks: (!enc.spans.is_empty()).then_some(WireHyperlinks { uris: enc.uris, spans: enc.spans }),
         };
         let body = encode_cells_body(&frame).map_err(|e| format!("encode_cells_body(delta): {e}"))?;
         Ok(Some(EncodedCells { is_full: false, body: body.into() }))
@@ -816,122 +551,25 @@ impl SyncedCells<'_, '_> {
 }
 
 /// Encodes a scrollback `Op::View` slice (`FULL | VIEW`, cursor hidden, `frame_id = 1`)
-/// covering screen rows `top..top + rows` without disturbing `CellsTracker`'s live `RenderState`.
-pub fn encode_view_cells(term: &Term, seq: u64, top: u32) -> Result<EncodedCells, String> {
-    let cols = term.cols().map_err(|e| format!("cols: {e}"))?;
-    let rows = term.rows().map_err(|e| format!("rows: {e}"))?;
-    let total = term.total_rows().map_err(|e| format!("total_rows: {e}"))? as u32;
-    let active_start = total.saturating_sub(u32::from(rows));
+/// covering screen rows `top..top + rows` over the SAME unified [`RowView`] walker (`S6`).
+pub fn encode_view_cells(term: &Terminal, seq: u64, top: u32) -> Result<EncodedCells, String> {
+    let screen = term.screen();
+    let cols = u16::try_from(screen.cols).map_err(|_| format!("cols overflow: {}", screen.cols))?;
+    let rows = u16::try_from(screen.rows).map_err(|_| format!("rows overflow: {}", screen.rows))?;
+    let total = screen.total_rows() as u32;
     let colors = read_color_overrides(term);
-    let reverse_video = term.mode(VtMode::REVERSE_COLORS).unwrap_or(false);
+    let reverse_video = term.modes.get(VtMode::ReverseColors);
 
-    let mut styles: Vec<WireStyle> = Vec::new();
-    let mut style_map: HashMap<WireStyle, u16> = HashMap::new();
-    let mut style_overflow = false;
-    let mut clusters: Vec<String> = Vec::new();
-    let mut cluster_map: HashMap<String, u32> = HashMap::new();
-    let mut uris: Vec<String> = Vec::new();
-    let mut uri_map: HashMap<String, u16> = HashMap::new();
-    let mut spans: Vec<WireLinkSpan> = Vec::new();
-    let mut wire_rows: Vec<WireRow> = Vec::new();
-    let mut chars_buf = vec!['\0'; 16];
-    let mut uri_buf = Vec::with_capacity(256);
+    let mut enc = FrameEncoder::new();
+    let mut wire_rows: Vec<WireRow> = Vec::with_capacity(usize::from(rows));
 
     for rel_y in 0..rows {
         let screen_y = top.saturating_add(u32::from(rel_y));
         if screen_y >= total {
             break;
         }
-        let mut wrapped = false;
-        let mut row_has_link = false;
-        let mut row_cells: Vec<WireCell> = Vec::with_capacity(usize::from(cols));
-        let row_spans_start = spans.len();
-        let styles_before = styles.len();
-        let mut open_span: Option<(u16, u16, u16)> = None; // (start_col, end_col, uri_idx)
-
-        for x in 0..cols {
-            let pt = if screen_y >= active_start {
-                Point::Active(Coordinate { x, y: screen_y - active_start })
-            } else {
-                Point::History(Coordinate { x, y: screen_y })
-            };
-            let g = term.grid_ref(pt).map_err(|e| format!("view grid_ref({x},{screen_y}): {e}"))?;
-            if x == 0 {
-                let r = g.row().map_err(|e| format!("view row({screen_y}): {e}"))?;
-                wrapped = r.is_wrapped().unwrap_or(false);
-                row_has_link = r.has_hyperlink().unwrap_or(false);
-            }
-            let cell = g.cell().map_err(|e| format!("view cell({x},{screen_y}): {e}"))?;
-            let (wide, styled, tag, has_text, cp, cell_has_link) = cell
-                .get_multi((Wide, HasStyling, ContentTag, HasText, Codepoint, HasHyperlink))
-                .map_err(|e| format!("view cell.get_multi({x},{screen_y}): {e}"))?;
-
-            let wire_cell = if wide == CellWide::SpacerTail {
-                let prev_style = row_cells.last().filter(|c| c.width == 2).map_or_else(
-                    || intern_style(WireStyle::DEFAULT, &mut styles, &mut style_map, &mut style_overflow),
-                    |c| c.style_idx,
-                );
-                WireCell { content: 0, style_idx: prev_style, width: 0 }
-            } else {
-                let style = if styled { g.style().unwrap_or_default() } else { Style::default() };
-                let ws = convert_style(style, tag, &cell);
-                let style_idx = intern_style(ws, &mut styles, &mut style_map, &mut style_overflow);
-                let width = match wide {
-                    CellWide::Wide => 2,
-                    CellWide::Narrow | CellWide::SpacerHead => 1,
-                    CellWide::SpacerTail => 0,
-                };
-                let content = if wide == CellWide::SpacerHead
-                    || matches!(tag, CellContentTag::BgColorPalette | CellContentTag::BgColorRgb)
-                    || !has_text
-                {
-                    0
-                } else if tag == CellContentTag::CodepointGrapheme {
-                    let len = match g.graphemes(&mut chars_buf) {
-                        Err(libghostty_vt::Error::OutOfSpace { required }) => {
-                            chars_buf.resize(required, '\0');
-                            g.graphemes(&mut chars_buf)
-                        }
-                        r => r,
-                    }
-                    .unwrap_or(0);
-                    intern_grapheme_chars(&chars_buf[..len], &mut clusters, &mut cluster_map)
-                } else {
-                    sanitize_scalar(cp)
-                };
-                WireCell { content, style_idx, width }
-            };
-
-            if row_has_link {
-                let cell_uri_idx = if cell_has_link {
-                    read_grid_ref_hyperlink(&g, &mut uri_buf, &mut uris, &mut uri_map)
-                } else if wide == CellWide::SpacerTail {
-                    open_span.and_then(|(_, end, uid)| (end == x).then_some(uid))
-                } else {
-                    None
-                };
-                advance_link_span(rel_y, x, cell_uri_idx, &mut open_span, &mut spans);
-            }
-
-            row_cells.push(wire_cell);
-        }
-        flush_link_span(rel_y, &mut open_span, &mut spans);
-
-        sanitize_wide_pairing(&mut row_cells);
-        let max_link_end = spans[row_spans_start..].iter().map(|s| usize::from(s.end_col)).max().unwrap_or(0);
-        trim_trailing_blanks(&mut row_cells, &styles, wrapped, max_link_end);
-        if !row_cells.is_empty() || wrapped || spans.len() > row_spans_start {
-            wire_rows.push(WireRow {
-                row_y: rel_y,
-                flags: if wrapped { row_flags::SOFT_WRAPPED } else { 0 },
-                cells: row_cells,
-            });
-        } else {
-            rollback_styles(&mut styles, &mut style_map, styles_before);
-        }
-    }
-    if style_overflow {
-        crate::log("cells: style table reached 65535-entry wire cap on VIEW; excess styles clamped");
+        let rv = screen.screen_row(screen_y as usize);
+        wire_rows.push(enc.encode_row_view(term, &rv, rel_y));
     }
 
     let include_colors = !colors_are_default(&colors);
@@ -942,10 +580,11 @@ pub fn encode_view_cells(term: &Term, seq: u64, top: u32) -> Result<EncodedCells
     if include_colors {
         flags |= cells_flags::HAS_COLORS;
     }
-    if !spans.is_empty() {
+    if !enc.spans.is_empty() {
         flags |= cells_flags::HAS_HYPERLINKS;
     }
 
+    let cursor_flags = CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
     let frame = CellsFrame {
         header: CellsHeader {
             seq,
@@ -955,148 +594,265 @@ pub fn encode_view_cells(term: &Term, seq: u64, top: u32) -> Result<EncodedCells
             flags,
             cursor_col: 0,
             cursor_row: 0,
-            cursor_flags: CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false),
+            cursor_flags,
             format_ver: CELLS_FORMAT_VER,
             dirty_row_count: wire_rows.len() as u16,
         },
         scroll: None,
         colors: include_colors.then_some(colors),
-        styles,
+        styles: enc.styles,
         rows: wire_rows,
-        clusters,
-        hyperlinks: (!spans.is_empty()).then_some(WireHyperlinks { uris, spans }),
+        clusters: enc.clusters,
+        hyperlinks: (!enc.spans.is_empty()).then_some(WireHyperlinks { uris: enc.uris, spans: enc.spans }),
     };
     let body = encode_cells_body(&frame).map_err(|e| format!("encode_cells_body(VIEW): {e}"))?;
     Ok(EncodedCells { is_full: true, body: body.into() })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_render_row(
-    term: &Term,
-    y: u16,
-    cols: u16,
-    row: &libghostty_vt::render::RowIteration<'static, '_>,
-    cell_iter: &mut CellIterator<'static>,
-    row_has_link: bool,
-    grapheme_buf: &mut String,
-    uri_buf: &mut Vec<u8>,
-    styles: &mut Vec<WireStyle>,
-    style_map: &mut HashMap<WireStyle, u16>,
-    style_overflow: &mut bool,
-    clusters: &mut Vec<String>,
-    cluster_map: &mut HashMap<String, u32>,
-    uris: &mut Vec<String>,
-    uri_map: &mut HashMap<String, u16>,
-    spans: &mut Vec<WireLinkSpan>,
-) -> Result<Vec<WireCell>, String> {
-    let raw_cells = row.cells_raw().map_err(|e| format!("cells_raw({y}): {e}"))?;
-    let mut cell_it = cell_iter.update(row).map_err(|e| format!("CellIterator::update({y}): {e}"))?;
-    let mut out = Vec::with_capacity(usize::from(cols));
-    let mut open_span: Option<(u16, u16, u16)> = None;
+// ---------------------------------------------------------------------------
+// Unified RowView wire encoder (`S1`, `S2`, `S4`, `S5`, `S6`)
+// ---------------------------------------------------------------------------
 
-    for (col_idx, cell) in raw_cells.enumerate() {
-        if col_idx >= usize::from(cols) {
-            break;
+const UNMAPPED_STYLE: u16 = u16::MAX;
+
+struct FrameEncoder {
+    styles: Vec<WireStyle>,
+    style_map: HashMap<WireStyle, u16>,
+    /// Fast O(1) per-page cache mapping `page_style_id -> frame_style_idx` (`UNMAPPED_STYLE` = unseen).
+    cached_page_ptr: usize,
+    page_remap: Vec<u16>,
+    clusters: Vec<String>,
+    cluster_map: HashMap<String, u32>,
+    uris: Vec<String>,
+    uri_map: HashMap<String, u16>,
+    spans: Vec<WireLinkSpan>,
+}
+
+impl FrameEncoder {
+    fn new() -> Self {
+        Self {
+            styles: Vec::new(),
+            style_map: HashMap::new(),
+            cached_page_ptr: 0,
+            page_remap: Vec::new(),
+            clusters: Vec::new(),
+            cluster_map: HashMap::new(),
+            uris: Vec::new(),
+            uri_map: HashMap::new(),
+            spans: Vec::new(),
         }
-        let x = col_idx as u16;
-        let (wide, styled, tag, has_text, cp, cell_has_link) = cell
-            .get_multi((Wide, HasStyling, ContentTag, HasText, Codepoint, HasHyperlink))
-            .map_err(|e| format!("cell.get_multi({x},{y}): {e}"))?;
-
-        let wire_cell = if wide == CellWide::SpacerTail {
-            // Ghostty leaves SpacerTail style_id = 0; inherit preceding WideHead's style_idx
-            // so cell renderers fill the right half of colored/inverse/underlined wide chars.
-            let prev_style = out
-                .last()
-                .filter(|c: &&WireCell| c.width == 2)
-                .map_or_else(|| intern_style(WireStyle::DEFAULT, styles, style_map, style_overflow), |c| c.style_idx);
-            WireCell { content: 0, style_idx: prev_style, width: 0 }
-        } else {
-            let need_select = styled || tag == CellContentTag::CodepointGrapheme;
-            if need_select {
-                cell_it.select(x).map_err(|e| format!("cell_it.select({x},{y}): {e}"))?;
-            }
-            let style = if styled { cell_it.style().unwrap_or_default() } else { Style::default() };
-            let ws = convert_style(style, tag, &cell);
-            let style_idx = intern_style(ws, styles, style_map, style_overflow);
-            let width = match wide {
-                CellWide::Wide => 2,
-                CellWide::Narrow | CellWide::SpacerHead => 1,
-                CellWide::SpacerTail => 0,
-            };
-            let content = if wide == CellWide::SpacerHead
-                || matches!(tag, CellContentTag::BgColorPalette | CellContentTag::BgColorRgb)
-                || !has_text
-            {
-                0
-            } else if tag == CellContentTag::CodepointGrapheme {
-                grapheme_buf.clear();
-                match cell_it.graphemes_utf8(grapheme_buf) {
-                    Ok(()) => intern_grapheme_str(grapheme_buf, clusters, cluster_map),
-                    Err(_) => sanitize_scalar(cp),
-                }
-            } else {
-                sanitize_scalar(cp)
-            };
-            WireCell { content, style_idx, width }
-        };
-
-        if row_has_link {
-            let cell_uri_idx = if cell_has_link {
-                term.grid_ref(Point::Viewport(Coordinate { x, y: u32::from(y) }))
-                    .ok()
-                    .and_then(|g| read_grid_ref_hyperlink(&g, uri_buf, uris, uri_map))
-            } else if wide == CellWide::SpacerTail {
-                open_span.and_then(|(_, end, uid)| (end == x).then_some(uid))
-            } else {
-                None
-            };
-            advance_link_span(y, x, cell_uri_idx, &mut open_span, spans);
-        }
-
-        out.push(wire_cell);
     }
-    flush_link_span(y, &mut open_span, spans);
-    Ok(out)
+
+    #[inline]
+    fn intern_wire_style(&mut self, style: WireStyle) -> u16 {
+        if let Some(&idx) = self.style_map.get(&style) {
+            return idx;
+        }
+        if self.styles.len() >= usize::from(u16::MAX - 1) {
+            return self.style_map.get(&WireStyle::DEFAULT).copied().unwrap_or(0);
+        }
+        let idx = self.styles.len() as u16;
+        self.styles.push(style);
+        self.style_map.insert(style, idx);
+        idx
+    }
+
+    #[inline]
+    fn prepare_page_remap(&mut self, row: &RowView<'_>) {
+        let ptr = row.page_styles() as *const _ as usize;
+        if ptr != self.cached_page_ptr {
+            self.cached_page_ptr = ptr;
+            let len = row.page_styles().len();
+            self.page_remap.clear();
+            self.page_remap.resize(len, UNMAPPED_STYLE);
+        }
+    }
+
+    #[inline]
+    fn remap_style(&mut self, row: &RowView<'_>, page_style_id: u16) -> u16 {
+        let idx = usize::from(page_style_id);
+        if let Some(&mapped) = self.page_remap.get(idx)
+            && mapped != UNMAPPED_STYLE
+        {
+            return mapped;
+        }
+        let ws = style_to_wire(row.style(page_style_id));
+        let frame_idx = self.intern_wire_style(ws);
+        if idx < self.page_remap.len() {
+            self.page_remap[idx] = frame_idx;
+        }
+        frame_idx
+    }
+
+    fn intern_cluster(&mut self, s: &str) -> u32 {
+        if s.is_empty() || s.len() > CELLS_MAX_CLUSTER_BYTES {
+            return 0;
+        }
+        if let Some(&id) = self.cluster_map.get(s) {
+            return CELLS_CLUSTER_BASE + id;
+        }
+        let Ok(id) = u32::try_from(self.clusters.len()) else {
+            return 0;
+        };
+        if id >= u32::MAX - CELLS_CLUSTER_BASE {
+            return 0;
+        }
+        let owned = s.to_owned();
+        self.clusters.push(owned.clone());
+        self.cluster_map.insert(owned, id);
+        CELLS_CLUSTER_BASE + id
+    }
+
+    fn intern_uri(&mut self, uri: &str) -> Option<u16> {
+        if uri.is_empty() || uri.len() > CELLS_MAX_URI_BYTES {
+            return None;
+        }
+        if let Some(&idx) = self.uri_map.get(uri) {
+            return Some(idx);
+        }
+        let idx = u16::try_from(self.uris.len()).ok()?;
+        let owned = uri.to_owned();
+        self.uris.push(owned.clone());
+        self.uri_map.insert(owned, idx);
+        Some(idx)
+    }
+
+    /// Unified single-pass `RowView` -> `WireRow` walker used by `FULL`, delta, and `Op::View` (`S6`).
+    fn encode_row_view(&mut self, term: &Terminal, row: &RowView<'_>, row_y: u16) -> WireRow {
+        let wrapped = row.wrapped();
+        let has_links = row.has_hyperlinks();
+        let cells = row.cells();
+        let cols = cells.len();
+
+        // Trim trailing default-styled empty cells before interning styles so blank rows never
+        // intern unnecessary styles. Keep up through any hyperlink span when `has_links` is set.
+        let mut live = cols;
+        if !wrapped {
+            while live > 0 {
+                let c = cells[live - 1];
+                if c.content == 0
+                    && c.style_id == 0
+                    && c.wide_tag() == WideTag::Narrow
+                    && !(has_links && c.has_hyperlink())
+                {
+                    live -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if live == 0 {
+            return WireRow { row_y, flags: if wrapped { row_flags::SOFT_WRAPPED } else { 0 }, cells: Vec::new() };
+        }
+
+        self.prepare_page_remap(row);
+        let has_clusters = row.has_clusters();
+        let mut out = Vec::with_capacity(live);
+        let mut open_span: Option<(u16, u16, u16)> = None;
+
+        for (x, &cell) in cells[..live].iter().enumerate() {
+            let style_idx = self.remap_style(row, cell.style_id);
+            let wide = cell.wide_tag();
+            let width = wide.display_width();
+            let content = if wide == WideTag::WideTail || wide == WideTag::WideSpacerHead {
+                0
+            } else if has_clusters && cell.content >= CLUSTER_BASE {
+                row.cluster(cell.content).map_or(0, |cl| self.intern_cluster(cl))
+            } else {
+                cell.content
+            };
+            out.push(WireCell { content, style_idx, width });
+
+            if has_links {
+                let uri_idx = if cell.has_hyperlink() {
+                    let lid = row.hyperlink_id(x);
+                    term.hyperlink_uri(lid).and_then(|u| self.intern_uri(u))
+                } else {
+                    None
+                };
+                push_link_cell(row_y, x as u16, uri_idx, &mut open_span, &mut self.spans);
+            }
+        }
+
+        if has_links {
+            flush_link_span(row_y, &mut open_span, &mut self.spans);
+        }
+
+        WireRow { row_y, flags: if wrapped { row_flags::SOFT_WRAPPED } else { 0 }, cells: out }
+    }
 }
 
-fn read_cursor_snap(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> Result<CursorSnap, String> {
-    let cur = snapshot.cursor().map_err(|e| format!("snapshot.cursor: {e}"))?;
-    let shape = match cur.visual_style {
-        CursorVisualStyle::Block => WireCursorShape::Block,
-        CursorVisualStyle::Bar => WireCursorShape::Bar,
-        CursorVisualStyle::Underline => WireCursorShape::Underline,
-        CursorVisualStyle::BlockHollow => WireCursorShape::BlockHollow,
-        _ => WireCursorShape::Block,
-    };
-    let (visible, col, row, wide_tail) = match cur.viewport {
-        Some(vp) => (cur.visible, vp.x, vp.y, vp.at_wide_tail),
-        None => (false, 0, 0, false),
-    };
-    let flags = CellsHeader::pack_cursor_flags(visible, cur.blinking, wide_tail, shape, cur.password_input);
-    Ok(CursorSnap { col, row, flags })
+#[inline]
+fn row_is_default_blank(row: &RowView<'_>) -> bool {
+    if row.wrapped() || row.has_hyperlinks() {
+        return false;
+    }
+    row.cells().iter().all(|c| c.content == 0 && c.style_id == 0 && c.wide_tag() == WideTag::Narrow)
 }
 
-fn read_color_overrides(term: &Term) -> ColorOverrides {
-    let fg = match (term.fg_color(), term.default_fg_color()) {
-        (Ok(Some(c)), Ok(def)) if Some(c) != def => ColorSpec::Rgb(c.r, c.g, c.b),
-        _ => ColorSpec::Default,
+#[inline]
+fn convert_color(c: StyleColor) -> ColorSpec {
+    match c {
+        StyleColor::None => ColorSpec::Default,
+        StyleColor::Palette(i) => ColorSpec::Palette(i),
+        StyleColor::Rgb(rgb) => ColorSpec::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+/// Direct `S2` wire style conversion: `Style::wire_attrs()` bit positions match
+/// `g3d_wire::cells::cell_attrs::*` bit-for-bit (pinned by compile-time `const` assertions above).
+#[inline]
+fn style_to_wire(s: Style) -> WireStyle {
+    if s.is_default() {
+        return WireStyle::DEFAULT;
+    }
+    let attrs = s.wire_attrs();
+    let ul =
+        if (attrs & cell_attrs::UNDERLINE_COLOR) != 0 { convert_color(s.underline_color) } else { ColorSpec::Default };
+    WireStyle { fg: convert_color(s.fg_color), bg: convert_color(s.bg_color), ul, attrs }
+}
+
+fn read_cursor_snap(term: &Terminal) -> CursorSnap {
+    let screen = term.screen();
+    let col = screen.cursor.x.min(screen.cols.saturating_sub(1)) as u16;
+    let row = screen.cursor.y.min(screen.rows.saturating_sub(1)) as u16;
+    let visible = term.modes.get(VtMode::CursorVisible);
+    let blinking = term.modes.get(VtMode::CursorBlinking);
+    let wide_tail = screen
+        .viewport_row(usize::from(row))
+        .cells()
+        .get(usize::from(col))
+        .is_some_and(|c| c.wide_tag() == WideTag::WideTail);
+    let shape = match term.cursor_style {
+        CursorStyle::Default | CursorStyle::BlinkingBlock | CursorStyle::SteadyBlock => WireCursorShape::Block,
+        CursorStyle::BlinkingUnderline | CursorStyle::SteadyUnderline => WireCursorShape::Underline,
+        CursorStyle::BlinkingBar | CursorStyle::SteadyBar => WireCursorShape::Bar,
     };
-    let bg = match (term.bg_color(), term.default_bg_color()) {
-        (Ok(Some(c)), Ok(def)) if Some(c) != def => ColorSpec::Rgb(c.r, c.g, c.b),
-        _ => ColorSpec::Default,
+    let flags = CellsHeader::pack_cursor_flags(visible, blinking, wide_tail, shape, false);
+    CursorSnap { col, row, flags }
+}
+
+fn read_color_overrides(term: &Terminal) -> ColorOverrides {
+    let fg = if term.default_fg != term.base_fg {
+        ColorSpec::Rgb(term.default_fg.r, term.default_fg.g, term.default_fg.b)
+    } else {
+        ColorSpec::Default
     };
-    let cursor = match (term.cursor_color(), term.default_cursor_color()) {
-        (Ok(Some(c)), Ok(def)) if Some(c) != def => ColorSpec::Rgb(c.r, c.g, c.b),
+    let bg = if term.default_bg != term.base_bg {
+        ColorSpec::Rgb(term.default_bg.r, term.default_bg.g, term.default_bg.b)
+    } else {
+        ColorSpec::Default
+    };
+    let cursor = match term.cursor_color {
+        Some(c) if Some(c) != term.base_cursor => ColorSpec::Rgb(c.r, c.g, c.b),
         _ => ColorSpec::Default,
     };
     let mut palette = Vec::new();
-    if let (Ok(cur), Ok(def)) = (term.color_palette(), term.default_color_palette()) {
-        for i in 0..256usize {
-            if cur.0[i] != def.0[i] {
-                let c = cur.0[i];
-                palette.push(PaletteOverride { idx: i as u8, r: c.r, g: c.g, b: c.b });
-            }
+    for i in 0..256usize {
+        if term.palette[i] != term.base_palette[i] {
+            let c = term.palette[i];
+            palette.push(PaletteOverride { idx: i as u8, r: c.r, g: c.g, b: c.b });
         }
     }
     ColorOverrides { fg, bg, cursor, palette }
@@ -1106,235 +862,7 @@ fn colors_are_default(c: &ColorOverrides) -> bool {
     c.fg == ColorSpec::Default && c.bg == ColorSpec::Default && c.cursor == ColorSpec::Default && c.palette.is_empty()
 }
 
-fn convert_color(c: StyleColor) -> ColorSpec {
-    match c {
-        StyleColor::None => ColorSpec::Default,
-        StyleColor::Palette(i) => ColorSpec::Palette(i.0),
-        StyleColor::Rgb(rgb) => ColorSpec::Rgb(rgb.r, rgb.g, rgb.b),
-    }
-}
-
-fn convert_style(s: Style, tag: CellContentTag, cell: &libghostty_vt::screen::Cell) -> WireStyle {
-    let fg = convert_color(s.fg_color);
-    let bg = match tag {
-        CellContentTag::BgColorPalette => {
-            cell.bg_color_palette().map_or_else(|_| convert_color(s.bg_color), |i| ColorSpec::Palette(i.0))
-        }
-        CellContentTag::BgColorRgb => {
-            cell.bg_color_rgb().map_or_else(|_| convert_color(s.bg_color), |c| ColorSpec::Rgb(c.r, c.g, c.b))
-        }
-        _ => convert_color(s.bg_color),
-    };
-    let mut attrs: u16 = 0;
-    if s.bold {
-        attrs |= cell_attrs::BOLD;
-    }
-    if s.faint {
-        attrs |= cell_attrs::DIM;
-    }
-    if s.italic {
-        attrs |= cell_attrs::ITALIC;
-    }
-    if s.blink {
-        attrs |= cell_attrs::BLINK;
-    }
-    if s.inverse {
-        attrs |= cell_attrs::INVERSE;
-    }
-    if s.invisible {
-        attrs |= cell_attrs::CONCEAL;
-    }
-    if s.strikethrough {
-        attrs |= cell_attrs::STRIKE;
-    }
-    if s.overline {
-        attrs |= cell_attrs::OVERLINE;
-    }
-    let ul_kind = match s.underline {
-        Underline::None => cell_attrs::UNDERLINE_NONE,
-        Underline::Single => cell_attrs::UNDERLINE_SINGLE,
-        Underline::Double => cell_attrs::UNDERLINE_DOUBLE,
-        Underline::Curly => cell_attrs::UNDERLINE_CURLY,
-        Underline::Dotted => cell_attrs::UNDERLINE_DOTTED,
-        Underline::Dashed => cell_attrs::UNDERLINE_DASHED,
-        _ => cell_attrs::UNDERLINE_SINGLE,
-    };
-    attrs |= ul_kind << cell_attrs::UNDERLINE_SHIFT;
-    let ul = if ul_kind != cell_attrs::UNDERLINE_NONE {
-        let u = convert_color(s.underline_color);
-        if u != ColorSpec::Default {
-            attrs |= cell_attrs::UNDERLINE_COLOR;
-        }
-        u
-    } else {
-        ColorSpec::Default
-    };
-    WireStyle { fg, bg, ul, attrs }
-}
-
-fn intern_style(
-    style: WireStyle,
-    styles: &mut Vec<WireStyle>,
-    map: &mut HashMap<WireStyle, u16>,
-    overflow: &mut bool,
-) -> u16 {
-    if let Some(&idx) = map.get(&style) {
-        return idx;
-    }
-    if styles.len() >= usize::from(u16::MAX) {
-        *overflow = true;
-        return map.get(&WireStyle::DEFAULT).copied().unwrap_or(0);
-    }
-    let idx = styles.len() as u16;
-    styles.push(style);
-    map.insert(style, idx);
-    idx
-}
-
-fn rollback_styles(styles: &mut Vec<WireStyle>, map: &mut HashMap<WireStyle, u16>, before: usize) {
-    while styles.len() > before {
-        if let Some(s) = styles.pop() {
-            map.remove(&s);
-        }
-    }
-}
-
-fn sanitize_wide_pairing(cells: &mut [WireCell]) {
-    let mut i = 0;
-    while i < cells.len() {
-        match cells[i].width {
-            2 => {
-                if i + 1 < cells.len() && cells[i + 1].width == 0 {
-                    i += 2;
-                } else {
-                    cells[i].width = 1;
-                    i += 1;
-                }
-            }
-            0 => {
-                cells[i].width = 1;
-                cells[i].content = 0;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-}
-
-fn sanitize_scalar(cp: u32) -> u32 {
-    if cp == 0 {
-        0
-    } else if let Some(ch) = char::from_u32(cp)
-        && !ch.is_control()
-    {
-        cp
-    } else {
-        char::REPLACEMENT_CHARACTER as u32
-    }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn intern_grapheme_str(s: &str, clusters: &mut Vec<String>, map: &mut HashMap<String, u32>) -> u32 {
-    let cleaned: std::borrow::Cow<'_, str> = if s.chars().any(char::is_control) {
-        std::borrow::Cow::Owned(
-            s.chars().map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c }).collect(),
-        )
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    };
-    let s = cleaned.as_ref();
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return 0;
-    };
-    if chars.next().is_none() {
-        return first as u32;
-    }
-    let capped = truncate_utf8(s, CELLS_MAX_CLUSTER_BYTES);
-    if capped.is_empty() {
-        return first as u32;
-    }
-    if let Some(&idx) = map.get(capped) {
-        return CELLS_CLUSTER_BASE + idx;
-    }
-    let Ok(idx) = u32::try_from(clusters.len()) else {
-        return first as u32;
-    };
-    if CELLS_CLUSTER_BASE.checked_add(idx).is_none() {
-        return first as u32;
-    }
-    let owned = capped.to_owned();
-    clusters.push(owned.clone());
-    map.insert(owned, idx);
-    CELLS_CLUSTER_BASE + idx
-}
-
-fn intern_grapheme_chars(chars: &[char], clusters: &mut Vec<String>, map: &mut HashMap<String, u32>) -> u32 {
-    match chars {
-        [] => 0,
-        [c] => *c as u32,
-        many => {
-            let mut s = String::new();
-            for &c in many {
-                if s.len() + c.len_utf8() > CELLS_MAX_CLUSTER_BYTES {
-                    break;
-                }
-                s.push(c);
-            }
-            intern_grapheme_str(&s, clusters, map)
-        }
-    }
-}
-
-fn read_grid_ref_hyperlink(
-    g: &GridRef<'_>,
-    uri_buf: &mut Vec<u8>,
-    uris: &mut Vec<String>,
-    uri_map: &mut HashMap<String, u16>,
-) -> Option<u16> {
-    if uri_buf.len() < 256 {
-        uri_buf.resize(256, 0);
-    }
-    let len = match g.hyperlink_uri(uri_buf) {
-        Ok(0) => return None,
-        Ok(n) => n,
-        Err(libghostty_vt::Error::OutOfSpace { required }) => {
-            if required > CELLS_MAX_URI_BYTES {
-                return None;
-            }
-            uri_buf.resize(required, 0);
-            g.hyperlink_uri(uri_buf).ok()?
-        }
-        Err(_) => return None,
-    };
-    if len == 0 || len > CELLS_MAX_URI_BYTES {
-        return None;
-    }
-    let uri = std::str::from_utf8(&uri_buf[..len]).ok()?;
-    if let Some(&idx) = uri_map.get(uri) {
-        return Some(idx);
-    }
-    if uris.len() >= usize::from(u16::MAX) {
-        return None;
-    }
-    let idx = uris.len() as u16;
-    let owned = uri.to_owned();
-    uris.push(owned.clone());
-    uri_map.insert(owned, idx);
-    Some(idx)
-}
-
-fn advance_link_span(
+fn push_link_cell(
     row: u16,
     col: u16,
     uri_idx: Option<u16>,
@@ -1366,27 +894,10 @@ fn flush_link_span(row: u16, open: &mut Option<(u16, u16, u16)>, spans: &mut Vec
     }
 }
 
-/// Drops trailing default-styled empty cells (`content == 0`, `WireStyle::DEFAULT`, `width == 1`)
-/// when the row is not soft-wrapped, never trimming past `min_keep` (e.g. an OSC 8 link span).
-fn trim_trailing_blanks(cells: &mut Vec<WireCell>, styles: &[WireStyle], wrapped: bool, min_keep: usize) {
-    if wrapped {
-        return;
-    }
-    while cells.len() > min_keep {
-        let last = cells[cells.len() - 1];
-        if last.content == 0 && last.width == 1 && styles.get(usize::from(last.style_idx)) == Some(&WireStyle::DEFAULT)
-        {
-            cells.pop();
-        } else {
-            break;
-        }
-    }
-}
-
-/// Detects the largest contiguous vertical shift of `RowId`s between `prev` and `cur`.
+/// Detects the largest contiguous vertical shift of monotonic `row_id`s between `prev` and `cur`.
 /// Returns `Some(ScrollShift { top, bottom, delta })` with `delta != 0` and
 /// `|delta| < bottom - top` when at least one row shifts cleanly.
-pub(crate) fn detect_scroll_shift(prev: &[RowId], cur: &[RowId]) -> Option<ScrollShift> {
+pub(crate) fn detect_scroll_shift(prev: &[u64], cur: &[u64]) -> Option<ScrollShift> {
     let rows = prev.len();
     if rows < 2 || cur.len() != rows {
         return None;
@@ -1399,13 +910,11 @@ pub(crate) fn detect_scroll_shift(prev: &[RowId], cur: &[RowId]) -> Option<Scrol
         return Some(shift.scroll);
     }
 
-    // Map prev RowId -> row index for O(rows) displacement discovery.
-    let mut prev_pos: HashMap<RowId, u16> = HashMap::with_capacity(rows);
+    let mut prev_pos: HashMap<u64, u16> = HashMap::with_capacity(rows);
     for (py, &id) in prev.iter().enumerate() {
         prev_pos.insert(id, py as u16);
     }
 
-    // Count non-zero displacements (cur_y - prev_y) and pick the best candidate(s).
     let mut counts: HashMap<i16, usize> = HashMap::new();
     for (cy, id) in cur.iter().enumerate() {
         if let Some(&py) = prev_pos.get(id) {
@@ -1434,7 +943,7 @@ struct ShiftCandidate {
     matches: usize,
 }
 
-fn eval_displacement(prev: &[RowId], cur: &[RowId], delta: i16) -> Option<ShiftCandidate> {
+fn eval_displacement(prev: &[u64], cur: &[u64], delta: i16) -> Option<ShiftCandidate> {
     let rows = prev.len();
     if delta == 0 {
         return None;
@@ -1444,7 +953,6 @@ fn eval_displacement(prev: &[RowId], cur: &[RowId], delta: i16) -> Option<ShiftC
         return None;
     }
 
-    // Find the longest contiguous run of destination rows where cur[y] == prev[y - delta].
     let (scan_start, scan_end) = if delta < 0 { (0, rows - k) } else { (k, rows) };
     let mut best_start = 0usize;
     let mut best_len = 0usize;
@@ -1485,123 +993,41 @@ fn eval_displacement(prev: &[RowId], cur: &[RowId], delta: i16) -> Option<ShiftC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g3d_vt::Stream;
     use g3d_wire::cells::{decode_cells, encode_cells_payload};
 
-    fn sync_full(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> EncodedCells {
-        let mut synced = tracker.sync(term, false, 0).unwrap();
+    struct TestTerm {
+        term: Terminal,
+        stream: Stream,
+    }
+
+    impl TestTerm {
+        fn new(cols: u16, rows: u16) -> Self {
+            Self { term: Terminal::new(usize::from(cols), usize::from(rows)), stream: Stream::new() }
+        }
+
+        fn vt_write(&mut self, bytes: &[u8]) {
+            self.stream.process(bytes, &mut self.term);
+        }
+    }
+
+    fn sync_full(tracker: &mut CellsTracker, term: &TestTerm, seq: u64, base: &mut CellsBaseline) -> EncodedCells {
+        let mut synced = tracker.sync(&term.term, false, 0).unwrap();
         let enc = synced.encode_full(seq, false).unwrap();
         *base = synced.to_baseline();
         enc
     }
 
-    fn sync_delta(tracker: &mut CellsTracker, term: &Term, seq: u64, base: &mut CellsBaseline) -> Option<EncodedCells> {
-        let mut synced = tracker.sync(term, false, 0).unwrap();
+    fn sync_delta(
+        tracker: &mut CellsTracker,
+        term: &TestTerm,
+        seq: u64,
+        base: &mut CellsBaseline,
+    ) -> Option<EncodedCells> {
+        let mut synced = tracker.sync(&term.term, false, 0).unwrap();
         let enc = synced.encode_delta(base, seq, false).unwrap();
         *base = synced.to_baseline();
         enc
-    }
-
-    #[test]
-    fn tracker_emits_full_then_scroll_delta_and_meta_delta() {
-        let mut term = Terminal::new(20, 6).unwrap();
-        let mut tracker = CellsTracker::new().unwrap();
-        let mut base = CellsBaseline::default();
-
-        // Initial lines 0..5.
-        term.vt_write(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
-        let full = sync_full(&mut tracker, &term, 100, &mut base);
-        assert!(full.is_full);
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&100u64.to_le_bytes());
-        payload.extend_from_slice(&1u64.to_le_bytes());
-        payload.extend_from_slice(&full.body);
-        let decoded = decode_cells(&payload).unwrap();
-        assert!(decoded.header.is_full());
-        assert_eq!(decoded.rows.len(), 6);
-
-        // No output -> None (zero wire bytes).
-        assert!(sync_delta(&mut tracker, &term, 100, &mut base).is_none());
-
-        // Write to bottom row then scroll up by 1: MUST emit HAS_SCROLL AND include row 4
-        // (modified in place before scrolling) AND row 5 (new bottom line).
-        term.vt_write(b"!\r\nline6");
-        let delta = sync_delta(&mut tracker, &term, 110, &mut base).expect("delta frame");
-        assert!(!delta.is_full);
-        let mut dpayload = Vec::new();
-        dpayload.extend_from_slice(&110u64.to_le_bytes());
-        dpayload.extend_from_slice(&2u64.to_le_bytes());
-        dpayload.extend_from_slice(&delta.body);
-        let d = decode_cells(&dpayload).unwrap();
-        assert_eq!(d.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
-        let dirty_ys: Vec<u16> = d.rows.iter().map(|r| r.row_y).collect();
-        assert_eq!(dirty_ys, vec![4, 5], "row 4 edited in-place before scroll + new row 5");
-        // Row 4 must contain "line5!".
-        let row4: String = d.rows[0].cells.iter().filter_map(|c| char::from_u32(c.content)).collect();
-        assert_eq!(row4, "line5!");
-
-        // Pure scroll without modifying previous bottom row: only row 5 dirty!
-        term.vt_write(b"\r\nline7");
-        let delta2 = sync_delta(&mut tracker, &term, 120, &mut base).expect("delta2");
-        let mut d2payload = Vec::new();
-        d2payload.extend_from_slice(&120u64.to_le_bytes());
-        d2payload.extend_from_slice(&3u64.to_le_bytes());
-        d2payload.extend_from_slice(&delta2.body);
-        let d2 = decode_cells(&d2payload).unwrap();
-        assert_eq!(d2.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
-        let dirty_ys2: Vec<u16> = d2.rows.iter().map(|r| r.row_y).collect();
-        assert!(dirty_ys2.contains(&5), "new bottom row must be dirty: {dirty_ys2:?}");
-        for skipped in 0..4u16 {
-            assert!(!dirty_ys2.contains(&skipped), "scrolled row {skipped} must be skipped: {dirty_ys2:?}");
-        }
-
-        // DECSET 2026 toggle (no RenderState dirty!) -> 0-row delta with SYNC_ACTIVE.
-        term.vt_write(b"\x1b[?2026h");
-        let sync_delta_f = sync_delta(&mut tracker, &term, 128, &mut base).expect("sync delta");
-        assert!(!sync_delta_f.is_full);
-        let mut spayload = Vec::new();
-        spayload.extend_from_slice(&128u64.to_le_bytes());
-        spayload.extend_from_slice(&4u64.to_le_bytes());
-        spayload.extend_from_slice(&sync_delta_f.body);
-        let sd = decode_cells(&spayload).unwrap();
-        assert!(sd.header.is_sync_active());
-        assert!(sd.rows.is_empty());
-
-        // OSC 10 fg color override (no RenderState dirty!) -> 0-row delta with HAS_COLORS.
-        term.vt_write(b"\x1b]10;#112233\x07");
-        let col_delta = sync_delta(&mut tracker, &term, 140, &mut base).expect("color delta");
-        let mut cpayload = Vec::new();
-        cpayload.extend_from_slice(&140u64.to_le_bytes());
-        cpayload.extend_from_slice(&5u64.to_le_bytes());
-        cpayload.extend_from_slice(&col_delta.body);
-        let cd = decode_cells(&cpayload).unwrap();
-        assert_eq!(cd.colors.as_ref().unwrap().fg, ColorSpec::Rgb(0x11, 0x22, 0x33));
-        assert!(cd.rows.is_empty());
-
-        // Hidden cursor (DECTCEM ?25l) preserves its real viewport position on live frames.
-        term.vt_write(b"\x1b[?25l");
-        let cur_delta = sync_delta(&mut tracker, &term, 146, &mut base).expect("hidden cursor delta");
-        let mut hpayload = Vec::new();
-        hpayload.extend_from_slice(&146u64.to_le_bytes());
-        hpayload.extend_from_slice(&6u64.to_le_bytes());
-        hpayload.extend_from_slice(&cur_delta.body);
-        let hd = decode_cells(&hpayload).unwrap();
-        assert!(!hd.header.cursor_visible());
-        assert_eq!((hd.header.cursor_col, hd.header.cursor_row), (5, 5));
-
-        // View scrollback slice at top = 0 (contains "line0").
-        let view = encode_view_cells(&term, 140, 0).unwrap();
-        assert!(view.is_full);
-        let mut vpayload = Vec::new();
-        vpayload.extend_from_slice(&140u64.to_le_bytes());
-        vpayload.extend_from_slice(&1u64.to_le_bytes());
-        vpayload.extend_from_slice(&view.body);
-        let vd = decode_cells(&vpayload).unwrap();
-        assert!(vd.header.is_full() && vd.header.is_view());
-        assert!(!vd.header.cursor_visible());
-        let vrow0: String = vd.rows[0].cells.iter().filter_map(|c| char::from_u32(c.content)).collect();
-        assert_eq!(vrow0, "line0");
-        // Verify canonical re-encode.
-        assert_eq!(encode_cells_payload(&vd).unwrap(), vpayload);
     }
 
     fn decode_body(seq: u64, frame_id: u64, body: &[u8]) -> CellsFrame {
@@ -1654,8 +1080,88 @@ mod tests {
     }
 
     #[test]
+    fn tracker_emits_full_then_scroll_delta_and_meta_delta() {
+        let mut term = TestTerm::new(20, 6);
+        let mut tracker = CellsTracker::new().unwrap();
+        let mut base = CellsBaseline::default();
+
+        term.vt_write(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+        let full = sync_full(&mut tracker, &term, 100, &mut base);
+        assert!(full.is_full);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&100u64.to_le_bytes());
+        payload.extend_from_slice(&1u64.to_le_bytes());
+        payload.extend_from_slice(&full.body);
+        let decoded = decode_cells(&payload).unwrap();
+        assert!(decoded.header.is_full());
+        assert_eq!(decoded.rows.len(), 6);
+
+        // No output -> None (zero wire bytes).
+        assert!(sync_delta(&mut tracker, &term, 100, &mut base).is_none());
+
+        // Write to bottom row then scroll up by 1: MUST emit HAS_SCROLL AND include row 4
+        // (modified in place before scrolling) AND row 5 (new bottom line).
+        term.vt_write(b"!\r\nline6");
+        let delta = sync_delta(&mut tracker, &term, 110, &mut base).expect("delta frame");
+        assert!(!delta.is_full);
+        let d = decode_body(110, 2, &delta.body);
+        assert_eq!(d.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
+        let dirty_ys: Vec<u16> = d.rows.iter().map(|r| r.row_y).collect();
+        assert_eq!(dirty_ys, vec![4, 5], "row 4 edited in-place before scroll + new row 5");
+        let row4: String = d.rows[0].cells.iter().filter_map(|c| char::from_u32(c.content)).collect();
+        assert_eq!(row4, "line5!");
+
+        // Pure scroll without modifying previous bottom row: only row 5 dirty.
+        term.vt_write(b"\r\nline7");
+        let delta2 = sync_delta(&mut tracker, &term, 120, &mut base).expect("delta2");
+        let d2 = decode_body(120, 3, &delta2.body);
+        assert_eq!(d2.scroll, Some(ScrollShift { top: 0, bottom: 6, delta: -1 }));
+        let dirty_ys2: Vec<u16> = d2.rows.iter().map(|r| r.row_y).collect();
+        assert!(dirty_ys2.contains(&5), "new bottom row must be dirty: {dirty_ys2:?}");
+        for skipped in 0..4u16 {
+            assert!(!dirty_ys2.contains(&skipped), "scrolled row {skipped} must be skipped: {dirty_ys2:?}");
+        }
+
+        // DECSET 2026 toggle -> 0-row delta with SYNC_ACTIVE.
+        term.vt_write(b"\x1b[?2026h");
+        let sync_delta_f = sync_delta(&mut tracker, &term, 128, &mut base).expect("sync delta");
+        assert!(!sync_delta_f.is_full);
+        let sd = decode_body(128, 4, &sync_delta_f.body);
+        assert!(sd.header.is_sync_active());
+        assert!(sd.rows.is_empty());
+
+        // OSC 10 fg color override -> 0-row delta with HAS_COLORS.
+        term.vt_write(b"\x1b]10;#112233\x07");
+        let col_delta = sync_delta(&mut tracker, &term, 140, &mut base).expect("color delta");
+        let cd = decode_body(140, 5, &col_delta.body);
+        assert_eq!(cd.colors.as_ref().unwrap().fg, ColorSpec::Rgb(0x11, 0x22, 0x33));
+        assert!(cd.rows.is_empty());
+
+        // Hidden cursor (DECTCEM ?25l) preserves its real viewport position on live frames.
+        term.vt_write(b"\x1b[?25l");
+        let cur_delta = sync_delta(&mut tracker, &term, 146, &mut base).expect("hidden cursor delta");
+        let hd = decode_body(146, 6, &cur_delta.body);
+        assert!(!hd.header.cursor_visible());
+        assert_eq!((hd.header.cursor_col, hd.header.cursor_row), (5, 5));
+
+        // View scrollback slice at top = 0 (contains "line0").
+        let view = encode_view_cells(&term.term, 140, 0).unwrap();
+        assert!(view.is_full);
+        let mut vpayload = Vec::new();
+        vpayload.extend_from_slice(&140u64.to_le_bytes());
+        vpayload.extend_from_slice(&1u64.to_le_bytes());
+        vpayload.extend_from_slice(&view.body);
+        let vd = decode_cells(&vpayload).unwrap();
+        assert!(vd.header.is_full() && vd.header.is_view());
+        assert!(!vd.header.cursor_visible());
+        let vrow0: String = vd.rows[0].cells.iter().filter_map(|c| char::from_u32(c.content)).collect();
+        assert_eq!(vrow0, "line0");
+        assert_eq!(encode_cells_payload(&vd).unwrap(), vpayload);
+    }
+
+    #[test]
     fn second_subscriber_mid_stream_preserves_existing_delta_baseline() {
-        let mut term = Terminal::new(20, 4).unwrap();
+        let mut term = TestTerm::new(20, 4);
         let mut tracker = CellsTracker::new().unwrap();
         let mut base1 = CellsBaseline::default();
         let mut base2 = CellsBaseline::default();
@@ -1663,8 +1169,6 @@ mod tests {
         let f1 = sync_full(&mut tracker, &term, 10, &mut base1);
         assert!(f1.is_full);
 
-        // Second subscriber joins while tracker is already synced (and even when new output
-        // arrived while base1 has not yet flushed): must get FULL without disturbing base1.
         term.vt_write(b"\x1b[2;1HEDIT");
         let f2 = sync_full(&mut tracker, &term, 20, &mut base2);
         assert!(f2.is_full);
@@ -1673,7 +1177,6 @@ mod tests {
         assert_eq!(row_ascii(&d2, 1).as_deref(), Some("EDIT"));
         assert_eq!(row_ascii(&d2, 2).as_deref(), Some("row2"));
 
-        // base1 was still at gen 1: its delta must still carry row 1 (NOT dropped by base2's FULL!).
         let delta1 = sync_delta(&mut tracker, &term, 20, &mut base1).expect("base1 delta");
         assert!(!delta1.is_full);
         let dd = decode_body(20, 2, &delta1.body);
@@ -1685,18 +1188,14 @@ mod tests {
 
     #[test]
     fn fast_and_slow_subscribers_share_one_tracker_across_edits_and_scrolls() {
-        // Fast viewer A flushes every step (cleaning Ghostty dirty bits each time); slow viewer B
-        // stays at the initial baseline across an in-place row edit, an edit-before-scroll, a
-        // second scroll, and a color/reverse-video change. When B catches up in one delta, it
-        // must match A bit-for-bit without missing rows whose Ghostty dirty bits A already cleared.
-        let mut term = Terminal::new(24, 6).unwrap();
+        let mut term = TestTerm::new(24, 6);
         let mut tracker = CellsTracker::new().unwrap();
         let mut scr_a = vec![String::new(); 6];
         let mut scr_b = vec![String::new(); 6];
 
         term.vt_write(b"R0\r\nR1\r\nR2\r\nR3\r\nR4\r\nR5");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false, 0).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 0).unwrap();
             let f = synced.encode_full(1, false).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1706,7 +1205,6 @@ mod tests {
             (ba, bb)
         };
 
-        // Step 1: edit row 2 in place; A flushes (clearing Ghostty dirty bits), B does not.
         term.vt_write(b"\x1b[3;1HR2_MOD");
         let fa1 = sync_delta(&mut tracker, &term, 2, &mut base_a).expect("A step 1");
         assert!(!fa1.is_full);
@@ -1714,23 +1212,15 @@ mod tests {
         assert_eq!(scr_a[2], "R2_MOD");
         assert!(tracker.has_pending_for(&base_b));
 
-        // Step 2: edit bottom row 5 in place AND scroll up 1; A flushes, B does not.
         term.vt_write(b"\x1b[6;3H_TAIL\r\nR6");
         let fa2 = sync_delta(&mut tracker, &term, 3, &mut base_a).expect("A step 2");
         apply_frame_text(&decode_body(3, 3, &fa2.body), &mut scr_a);
 
-        // Step 3: scroll up 1 more + set OSC 10 fg + DECSCNM reverse video; A flushes, B does not.
         term.vt_write(b"\r\nR7\x1b]10;#445566\x07\x1b[?5h");
         let fa3 = sync_delta(&mut tracker, &term, 4, &mut base_a).expect("A step 3");
         apply_frame_text(&decode_body(4, 4, &fa3.body), &mut scr_a);
         assert_eq!(scr_a, vec!["R2_MOD", "R3", "R4", "R5_TAIL", "R6", "R7"]);
 
-        // Now B finally gets window room via FRAME_ACK with NO new PTY output! B's single delta must carry:
-        // - scroll -2,
-        // - row 0 ("R2_MOD", modified at step 1 then scrolled twice!),
-        // - row 3 ("R5_TAIL", modified at step 2 before scrolling!),
-        // - rows 4 ("R6") and 5 ("R7"),
-        // - skipping clean shifted rows 1 ("R3") and 2 ("R4")!
         let fb = sync_delta(&mut tracker, &term, 4, &mut base_b).expect("B catch-up delta");
         assert!(!fb.is_full, "B should catch up with a scroll delta");
         let db = decode_body(4, 2, &fb.body);
@@ -1748,19 +1238,18 @@ mod tests {
 
     #[test]
     fn cancelling_meta_changes_between_slow_viewer_frames_emit_none() {
-        let mut term = Terminal::new(20, 4).unwrap();
+        let mut term = TestTerm::new(20, 4);
         let mut tracker = CellsTracker::new().unwrap();
 
         term.vt_write(b"hello");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false, 0).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 0).unwrap();
             let _ = synced.encode_full(1, false).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
             (ba, bb)
         };
 
-        // A sees reverse video ON then OFF; B stays paused through both.
         term.vt_write(b"\x1b[?5h");
         let fa1 = sync_delta(&mut tracker, &term, 2, &mut base_a).expect("A reverse on");
         assert!(decode_body(2, 2, &fa1.body).header.is_reverse_video());
@@ -1768,16 +1257,12 @@ mod tests {
         let fa2 = sync_delta(&mut tracker, &term, 3, &mut base_a).expect("A reverse off");
         assert!(!decode_body(3, 3, &fa2.body).header.is_reverse_video());
 
-        // B has net zero difference vs its baseline -> must return None (consume no window slot).
         assert!(sync_delta(&mut tracker, &term, 3, &mut base_b).is_none());
     }
 
     #[test]
     fn dirty_full_partial_selection_emits_only_changed_row_plus_colors() {
-        // OSC 4 palette override sets RenderState::Dirty::Full without scrolling.
-        // Combined with one row edit in the same burst, the tracker should take the
-        // partial-selection path (not a FULL frame) and emit only the edited row.
-        let mut term = Terminal::new(20, 5).unwrap();
+        let mut term = TestTerm::new(20, 5);
         let mut tracker = CellsTracker::new().unwrap();
         let mut base = CellsBaseline::default();
         term.vt_write(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
@@ -1800,9 +1285,7 @@ mod tests {
 
     #[test]
     fn top_anchored_scroll_region_with_status_line_updates_accurately() {
-        // DECSTBM rows 1..=4 (0..4) with a fixed status bar on row 4 (index 4).
-        // Tests Ghostty's cursorScrollAbove / invalidateNodeLayout path where page.dirty is set.
-        let mut term = Terminal::new(20, 5).unwrap();
+        let mut term = TestTerm::new(20, 5);
         let mut tracker = CellsTracker::new().unwrap();
         let mut base = CellsBaseline::default();
         term.vt_write(b"\x1b[5;1HSTATUS\x1b[1;4r\x1b[1;1HA\r\nB\r\nC\r\nD");
@@ -1811,7 +1294,6 @@ mod tests {
         apply_frame_text(&decode_body(1, 1, &full.body), &mut screen);
         assert_eq!(screen, vec!["A", "B", "C", "D", "STATUS"]);
 
-        // Scroll inside top-anchored region 1..=4 several times: status bar on row 4 stays intact.
         for (step, line) in [(2u64, "E"), (3, "F"), (4, "G")] {
             term.vt_write(format!("\r\n{line}").as_bytes());
             let enc = sync_delta(&mut tracker, &term, step, &mut base).expect("frame");
@@ -1823,14 +1305,12 @@ mod tests {
 
     #[test]
     fn invalidate_forces_full_recovery_and_blank_scroll_omits_unused_styles() {
-        let mut term = Terminal::new(20, 4).unwrap();
+        let mut term = TestTerm::new(20, 4);
         let mut tracker = CellsTracker::new().unwrap();
         let mut base = CellsBaseline::default();
         term.vt_write(b"a\r\nb\r\nc\r\nd");
         let _ = sync_full(&mut tracker, &term, 1, &mut base);
 
-        // Scroll up leaving a blank vacated bottom row: blank vacated row must not leave
-        // an unused WireStyle::DEFAULT in the style table.
         term.vt_write(b"\r\n");
         let delta = sync_delta(&mut tracker, &term, 2, &mut base).expect("scroll delta");
         let dd = decode_body(2, 2, &delta.body);
@@ -1838,7 +1318,6 @@ mod tests {
             assert!(dd.styles.is_empty(), "0-row scroll delta should not carry unused styles");
         }
 
-        // After invalidate() (e.g. encode failure), next update MUST emit FULL (epoch bumped).
         tracker.invalidate();
         term.vt_write(b"X");
         let recovered = sync_delta(&mut tracker, &term, 3, &mut base).expect("recovered FULL");
@@ -1849,12 +1328,12 @@ mod tests {
 
     #[test]
     fn alt_screen_round_trip_while_slow_viewer_is_paused_bumps_epoch_and_recovers_full() {
-        let mut term = Terminal::new(20, 4).unwrap();
+        let mut term = TestTerm::new(20, 4);
         let mut tracker = CellsTracker::new().unwrap();
 
         term.vt_write(b"PRIMARY");
         let (mut base_a, mut base_b) = {
-            let mut synced = tracker.sync(&term, false, 0).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 0).unwrap();
             let _ = synced.encode_full(1, false).unwrap();
             let ba = synced.to_baseline();
             let bb = ba.clone();
@@ -1862,19 +1341,16 @@ mod tests {
         };
         let ep1 = base_b.epoch();
 
-        // Enter alt screen: fast viewer A syncs (epoch bumps to ep1 + 1).
         term.vt_write(b"\x1b[?1049hALT_VIEW");
         let fa1 = sync_delta(&mut tracker, &term, 2, &mut base_a).expect("A alt FULL");
         assert!(fa1.is_full);
         assert_eq!(row_ascii(&decode_body(2, 1, &fa1.body), 0).as_deref(), Some("ALT_VIEW"));
 
-        // Leave alt screen back to primary: fast viewer A syncs (epoch bumps to ep1 + 2).
         term.vt_write(b"\x1b[?1049l_BACK");
         let fa2 = sync_delta(&mut tracker, &term, 3, &mut base_a).expect("A primary FULL");
         assert!(fa2.is_full);
         assert_eq!(base_a.epoch(), ep1 + 2);
 
-        // Slow viewer B still has epoch == ep1 -> MUST get FULL with PRIMARY_BACK.
         let fb = sync_delta(&mut tracker, &term, 3, &mut base_b).expect("B recovered FULL");
         assert!(fb.is_full, "epoch mismatch must force FULL for slow viewer B");
         assert_eq!(row_ascii(&decode_body(3, 1, &fb.body), 0).as_deref(), Some("PRIMARY_BACK"));
@@ -1883,20 +1359,19 @@ mod tests {
 
     #[test]
     fn uses_sync_is_per_episode_across_meta_delta_row_delta_full_and_view() {
-        let mut term = Terminal::new(20, 4).unwrap();
+        let mut term = TestTerm::new(20, 4);
         let mut tracker = CellsTracker::new().unwrap();
 
         term.vt_write(b"LINE0\r\nLINE1\r\nLINE2\r\nLINE3\r\nLINE4");
         let (f0, mut base) = {
-            let mut synced = tracker.sync(&term, false, 0).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 0).unwrap();
             let enc = synced.encode_full(1, false).unwrap();
             (decode_body(1, 1, &enc.body), synced.to_baseline())
         };
         assert!(!f0.header.uses_sync());
 
-        // 0-row metadata-only sync episode bump (0 -> 1) emits a delta carrying USES_SYNC = 1.
         let f1 = {
-            let mut synced = tracker.sync(&term, false, 1).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 1).unwrap();
             let enc = synced.encode_delta(&base, 2, true).unwrap().expect("uses_sync meta delta");
             base = synced.to_baseline();
             decode_body(2, 2, &enc.body)
@@ -1904,30 +1379,100 @@ mod tests {
         assert!(!f1.header.is_full() && f1.rows.is_empty());
         assert!(f1.header.uses_sync());
 
-        // Subsequent row delta and FULL at the SAME sync_epoch (1 == 1) carry USES_SYNC = 0.
         term.vt_write(b"X");
         let f2 = {
-            let mut synced = tracker.sync(&term, false, 1).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 1).unwrap();
             let enc = synced.encode_delta(&base, 3, false).unwrap().expect("row delta");
             decode_body(3, 3, &enc.body)
         };
         assert!(!f2.header.is_full() && !f2.rows.is_empty() && !f2.header.uses_sync());
 
         let f3 = {
-            let mut synced = tracker.sync(&term, false, 1).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 1).unwrap();
             decode_body(4, 1, &synced.encode_full(4, false).unwrap().body)
         };
         assert!(f3.header.is_full() && !f3.header.uses_sync());
 
-        // Next sync episode (1 -> 2) sets USES_SYNC = 1 again on FULL or delta; VIEW never sets it.
         let f4 = {
-            let mut synced = tracker.sync(&term, false, 2).unwrap();
+            let mut synced = tracker.sync(&term.term, false, 2).unwrap();
             decode_body(5, 1, &synced.encode_full(5, true).unwrap().body)
         };
         assert!(f4.header.is_full() && f4.header.uses_sync());
 
-        let v = encode_view_cells(&term, 6, 0).unwrap();
+        let v = encode_view_cells(&term.term, 6, 0).unwrap();
         let vd = decode_body(6, 1, &v.body);
         assert!(vd.header.is_full() && vd.header.is_view() && !vd.header.uses_sync());
+    }
+
+    /// Release extraction benchmark (run with `--release -- --ignored --nocapture`):
+    /// measures `CellsTracker::sync` + `encode_delta` on 120x40 unchanged / 1-row / 40-row screens.
+    #[test]
+    #[ignore]
+    fn bench_extract_cells() {
+        use std::fmt::Write as _;
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        const COLS: u16 = 120;
+        const ROWS: u16 = 40;
+        let styled_screen = |variant: u32| -> Vec<u8> {
+            let mut buf = String::new();
+            buf.push_str("\x1b[H");
+            for row in 1..=ROWS {
+                let fg = 16 + ((u32::from(row) * 7 + variant * 13) % 216);
+                let bg = 232 + ((u32::from(row) + variant) % 12);
+                let ch = char::from_u32(u32::from(b'a') + ((u32::from(row) + variant) % 26)).unwrap();
+                let _ = write!(buf, "\x1b[{row};1H\x1b[1;38;5;{fg};48;5;{bg}m[{row:02}:{variant:04}]\x1b[0m ");
+                for col in 0..108 {
+                    buf.push(if col % 12 == 0 { ch.to_ascii_uppercase() } else { ch });
+                }
+            }
+            buf.into_bytes()
+        };
+
+        let mut term = TestTerm::new(COLS, ROWS);
+        let mut tracker = CellsTracker::new().unwrap();
+        let mut base = CellsBaseline::default();
+        term.vt_write(&styled_screen(0));
+        black_box(sync_full(&mut tracker, &term, 1, &mut base));
+
+        let mut best = Duration::MAX;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            for i in 0..1000u64 {
+                black_box(sync_delta(&mut tracker, &term, 10 + i, &mut base));
+            }
+            best = best.min(t0.elapsed());
+        }
+        println!("extract unchanged: {:.2} us/call", best.as_nanos() as f64 / 1000.0 / 1000.0);
+
+        let row_a = b"\x1b[20;1H\x1b[1;38;2;240;180;80m[ROW-20-A]\x1b[0m updated single terminal line with fresh text AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let row_b = b"\x1b[20;1H\x1b[1;38;2;80;200;240m[ROW-20-B]\x1b[0m updated single terminal line with fresh text BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let mut best = Duration::MAX;
+        for tr in 0..25u32 {
+            let mut d = Duration::ZERO;
+            for i in 0..200u32 {
+                term.vt_write(if (tr + i) % 2 == 0 { row_a } else { row_b });
+                let t0 = Instant::now();
+                black_box(sync_delta(&mut tracker, &term, u64::from(tr * 200 + i), &mut base));
+                d += t0.elapsed();
+            }
+            best = best.min(d);
+        }
+        println!("extract one_row:   {:.2} us/call", best.as_nanos() as f64 / 200.0 / 1000.0);
+
+        let (s1, s2) = (styled_screen(1), styled_screen(2));
+        let mut best = Duration::MAX;
+        for tr in 0..25u32 {
+            let mut d = Duration::ZERO;
+            for i in 0..40u32 {
+                term.vt_write(if (tr + i) % 2 == 0 { &s1 } else { &s2 });
+                let t0 = Instant::now();
+                black_box(sync_delta(&mut tracker, &term, u64::from(tr * 40 + i), &mut base));
+                d += t0.elapsed();
+            }
+            best = best.min(d);
+        }
+        println!("extract full_40r:  {:.2} us/call", best.as_nanos() as f64 / 40.0 / 1000.0);
     }
 }

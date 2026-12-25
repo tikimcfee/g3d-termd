@@ -22,11 +22,10 @@ use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// The emulator: libghostty's version.
-pub const ENGINE: &str = "libghostty-vt/1.0.1";
-/// What a snapshot restores into: the engine plus its snapshot format (outside libghostty's ABI
-/// promise, so a snapshot restores only into exactly this).
-pub const SNAPSHOT_ENGINE: &str = "libghostty-vt/1.0.1 snapshot/1";
+/// The emulator: pure-Rust `g3d-vt`.
+pub const ENGINE: &str = "g3d-vt/0.1.0";
+/// What a snapshot restores into: the engine plus its snapshot format version.
+pub const SNAPSHOT_ENGINE: &str = "g3d-vt/0.1.0 snapshot/1";
 
 /// The engine this build's snapshots restore into (a test hook can name another: the cross-engine
 /// handoff test).

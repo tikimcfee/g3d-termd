@@ -1,5 +1,5 @@
 # The client: attach, watch, ls, new, kill, stop. Speaks only the protocol (g3d-wire);
-# it never links libghostty. Its library half (socket paths, a blocking client, starting
+# it never links g3d-vt. Its library half (socket paths, a blocking client, starting
 # the daemon) is shared with the daemon and its tests.
 [package]
 name = "g3d"

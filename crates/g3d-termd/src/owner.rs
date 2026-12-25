@@ -1,4 +1,4 @@
-//! One terminal: its PTY, its program and its libghostty `Terminal`, all on one owner
+//! One terminal: its PTY, its program and its `g3d-vt` `Terminal`, all on one owner
 //! thread (DESIGN.md, "Threading"). The socket side talks to it only through `Cmd`s.
 
 use crate::blob;
@@ -11,26 +11,16 @@ use crate::out::{ConnOut, Kind, SubShared, Wake, lossy_max};
 use crate::repaint;
 use crate::spawn;
 use crate::status::{self, Errors, SubStat, TermStats};
+use g3d_vt::{ActiveScreen, Mode as VtMode, Rgb, Stream as VtStream, TermEvent, Terminal};
 use g3d_wire::frame::{self, InflightWindow, REPAINT_FLAG_VIEW, RepaintHead, ty};
 use g3d_wire::msg::*;
-use libghostty_vt::Terminal;
-use libghostty_vt::color::Rgb;
-use libghostty_vt::effect::{ClipboardLocation, ClipboardWrite, ClipboardWriteError};
-use libghostty_vt::grid_ref::TrackedGridRef;
-use libghostty_vt::mode::Mode as VtMode;
-use libghostty_vt::point::{Coordinate, Point, Space};
-use libghostty_vt::screen::Screen;
-use libghostty_vt::terminal::CompressionMode;
-use libghostty_vt::terminal::CompressionResult;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
 use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::Rc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -52,13 +42,12 @@ const QUEUED: libc::c_ulong = libc::FIONREAD as libc::c_ulong;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const QUEUED: libc::c_ulong = libc::TIOCOUTQ as libc::c_ulong;
 const CONTINUATION_MAX: usize = 64 * 1024;
-const COMPRESS_IDLE: Duration = Duration::from_secs(30);
 /// Maximum number of `sync` requests one connection may have queued behind an open streaming paste
 /// on a single terminal (bounds memory when a client pipelines `sync`s while another writer pastes).
 const MAX_PENDING_SYNCS_PER_CONN: usize = 64;
 /// Maximum clipboard write events buffered during a single `vt_write` chunk (bounds burst floods).
 const MAX_CLIPBOARD_EVENTS_PER_READ: usize = 16;
-/// Maximum total UTF-8 bytes buffered across `Fx::clipboard` during a single `vt_write` chunk.
+/// Maximum total UTF-8 bytes buffered across clipboard events during a single `vt_write` chunk.
 const MAX_CLIPBOARD_QUEUE_BYTES: usize = 2 * MAX_CLIPBOARD_BYTES;
 /// An `INPUT` of exactly these bytes panics the owner thread, in a build with the `test-hooks`
 /// feature (only the tests turn it on) run with `G3D_TERMD_TEST_HOOKS=1`. It exists for the
@@ -851,23 +840,14 @@ fn hang_up(reg: &Registry, handle: u32) {
     reg.hold.send(&json!({"m": "release", "handle": handle}), &[]);
 }
 
-/// What libghostty's effect callbacks leave for the owner thread to act on after a write.
+/// Terminal-emitted side effects drained from `g3d-vt` after one `Stream::process` call.
 #[derive(Default)]
-struct Fx {
-    replies: RefCell<Vec<u8>>,
-    title: Cell<bool>,
-    bells: Cell<u32>,
-    pwd: Cell<bool>,
-    reset: Cell<bool>,
-    /// True only while at least one unsuspended `Mode::Cells` subscriber is attached.
-    emit_clipboard: Cell<bool>,
-    /// (1.12, feature `clipboard`) Bounded `(selection, text)` clipboard writes captured during
-    /// `vt_write` and emitted as `Event::Clipboard` to unsuspended `Mode::Cells` subscribers.
-    clipboard: RefCell<VecDeque<(String, String)>>,
-    /// Total UTF-8 bytes currently held in `clipboard`.
-    clipboard_bytes: Cell<usize>,
-    /// cols, rows, cell width px, cell height px.
-    size: Cell<(u16, u16, u32, u32)>,
+struct DrainedEvents {
+    title: bool,
+    bell: bool,
+    pwd: bool,
+    reset: bool,
+    clipboard: Vec<(String, String)>,
 }
 
 /// Legacy / one-shot emulator effects returned by `apply_effects` to emit after `OUTPUT`.
@@ -879,60 +859,50 @@ struct LegacyEffects {
     clipboard: Vec<(String, String)>,
 }
 
-fn clipboard_location_str(loc: ClipboardLocation) -> &'static str {
-    match loc {
-        ClipboardLocation::Standard => "c",
-        ClipboardLocation::Primary => "p",
-        ClipboardLocation::Selection => "s",
+fn clipboard_kind_str(kind: u8) -> Option<&'static str> {
+    match kind {
+        b'c' => Some("c"),
+        b'p' => Some("p"),
+        b's' => Some("s"),
+        _ => None,
     }
 }
 
-/// Validates a native `libghostty-vt` clipboard write callback (OSC 52 / OSC 1337 / OSC 5522)
-/// without allocating: empty `contents` is an explicit clear (`""`), otherwise the first
-/// `text/plain` representation must be valid UTF-8 of at most [`MAX_CLIPBOARD_BYTES`] bytes.
-fn extract_clipboard_write<'t>(write: &ClipboardWrite<'t>) -> Result<(&'static str, &'t str), ClipboardWriteError> {
-    let selection = clipboard_location_str(write.location());
-    let mut contents = write.contents();
-    if contents.len() == 0 {
-        return Ok((selection, ""));
-    }
-    let plain = contents.find(|c| {
-        c.mime == b"text/plain"
-            || c.mime.eq_ignore_ascii_case(b"text/plain;charset=utf-8")
-            || c.mime.eq_ignore_ascii_case(b"text/plain; charset=utf-8")
-    });
-    let Some(entry) = plain else {
-        return Err(ClipboardWriteError::Unsupported);
-    };
-    if entry.data.len() > MAX_CLIPBOARD_BYTES {
-        return Err(ClipboardWriteError::InvalidData);
-    }
-    let text = std::str::from_utf8(entry.data).map_err(|_| ClipboardWriteError::InvalidData)?;
-    Ok((selection, text))
-}
+/// Drains `term.take_events()` into bounded per-read effects, filtering OSC 52 clipboard writes
+/// when no unsuspended live `Mode::Cells` subscriber is listening.
+fn drain_term_events(term: &mut Terminal, emit_clipboard: bool) -> DrainedEvents {
+    let mut out = DrainedEvents::default();
+    let mut clip_q: VecDeque<(String, String)> = VecDeque::new();
+    let mut clip_bytes: usize = 0;
 
-fn handle_clipboard_write(fx: &Fx, write: ClipboardWrite<'_>) {
-    if !fx.emit_clipboard.get() {
-        write.reply(Err(ClipboardWriteError::Unsupported), false);
-        return;
-    }
-    let res = extract_clipboard_write(&write);
-    if let Ok((selection, text)) = &res
-        && let Ok(mut q) = fx.clipboard.try_borrow_mut()
-    {
-        let mut total = fx.clipboard_bytes.get();
-        while q.len() >= MAX_CLIPBOARD_EVENTS_PER_READ
-            || (!q.is_empty() && total.saturating_add(text.len()) > MAX_CLIPBOARD_QUEUE_BYTES)
-        {
-            if let Some((_, old)) = q.pop_front() {
-                total = total.saturating_sub(old.len());
+    for ev in term.take_events() {
+        match ev {
+            TermEvent::TitleChanged(_) => out.title = true,
+            TermEvent::Bell => out.bell = true,
+            TermEvent::PwdChanged(_) => out.pwd = true,
+            TermEvent::Reset => out.reset = true,
+            TermEvent::ClipboardSet { kind, text } => {
+                if !emit_clipboard || text.len() > MAX_CLIPBOARD_BYTES {
+                    continue;
+                }
+                let Some(sel) = clipboard_kind_str(kind) else {
+                    continue;
+                };
+                while clip_q.len() >= MAX_CLIPBOARD_EVENTS_PER_READ
+                    || (!clip_q.is_empty() && clip_bytes.saturating_add(text.len()) > MAX_CLIPBOARD_QUEUE_BYTES)
+                {
+                    if let Some((_, old)) = clip_q.pop_front() {
+                        clip_bytes = clip_bytes.saturating_sub(old.len());
+                    }
+                }
+                clip_bytes = clip_bytes.saturating_add(text.len());
+                clip_q.push_back((sel.to_owned(), text));
             }
+            TermEvent::ClipboardRead { .. } | TermEvent::Notification { .. } => {}
         }
-        total = total.saturating_add(text.len());
-        q.push_back(((*selection).to_owned(), (*text).to_owned()));
-        fx.clipboard_bytes.set(total);
     }
-    write.reply(res.map(|_| ()), false);
+    out.clipboard = clip_q.into_iter().collect();
+    out
 }
 
 /// A resize `set_size` made, for `announce_size` to tell the subscribers.
@@ -943,8 +913,10 @@ struct Resized {
     pulled_scrollback: bool,
 }
 
+/// A subscription scrolled back in history: anchored by `g3d-vt`'s monotonic `row_id` so the
+/// visible rows stay still as new output appends at the bottom (and pin to row `0` if evicted).
 struct ViewState {
-    anchor: TrackedGridRef,
+    anchor_row_id: u64,
 }
 
 /// How a lagging lossy subscriber's dropped-byte count is tracked until its queue drains.
@@ -1034,7 +1006,7 @@ fn effective_flow(mode: Mode, role: Role, want_flow: Option<Flow>, suspended: bo
 /// synthesize clean button releases at `last_pos`.
 struct MouseGrab {
     conn: ConnId,
-    held_buttons: Vec<libghostty_vt::mouse::Button>,
+    held_buttons: Vec<mouse::Button>,
     last_pos: (f64, f64),
 }
 
@@ -1044,7 +1016,7 @@ struct MouseGrab {
 /// buttons are released, `conn` leaves, or mouse tracking resets).
 struct CutReleased {
     conn: ConnId,
-    buttons: Vec<libghostty_vt::mouse::Button>,
+    buttons: Vec<mouse::Button>,
 }
 
 /// (1.9) Active timerless transient ownership lease on this terminal.
@@ -1072,10 +1044,12 @@ struct Owner {
     tref: Arc<TermRef>,
     wake: Arc<Wake>,
     rx: mpsc::Receiver<Cmd>,
-    term: Terminal<'static, 'static>,
-    /// Its key encoder (libghostty's, made on first use): `key` ops.
+    term: Terminal,
+    stream: VtStream,
+    /// cols, rows, cell width px, cell height px.
+    size: (u16, u16, u32, u32),
+    /// Its key encoder (made on first use): `key` ops.
     keyboard: Option<Keyboard>,
-    fx: Rc<Fx>,
     master: Option<OwnedFd>,
     slot: u32,
     /// The program's end, once the holder has reaped it.
@@ -1088,7 +1062,6 @@ struct Owner {
     pwd: String,
     eof: bool,
     last_output: Instant,
-    compress_pending: bool,
     /// The `seq` of the newest snapshot handed to the holder, and when.
     snap_seq: u64,
     last_snap: Instant,
@@ -1367,68 +1340,35 @@ fn fd_len(fd: &OwnedFd) -> u64 {
     rustix::fs::fstat(fd).map_or(0, |st| st.st_size as u64)
 }
 
-/// Builds a terminal's emulator settings and effect callbacks (new and restored alike).
-fn configure(
-    term: &mut Terminal<'static, 'static>,
-    fx: &Rc<Fx>,
-    meta: &Meta,
-    cols: u16,
-    rows: u16,
-    fresh: bool,
-) -> Result<(), String> {
-    let e = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
-    fx.size.set((cols, rows, meta.cell_px[0], meta.cell_px[1]));
+/// Configures a `g3d-vt` terminal and stream (new and restored alike).
+fn configure(term: &mut Terminal, stream: &mut VtStream, meta: &Meta, cols: u16, rows: u16) {
     let c = &meta.colors;
     let fg = c.fg.as_deref().and_then(parse_hex).unwrap_or(Rgb { r: 0xcc, g: 0xcc, b: 0xcc });
     let bg = c.bg.as_deref().and_then(parse_hex).unwrap_or(Rgb { r: 0x10, g: 0x12, b: 0x14 });
     let cursor = c.cursor.as_deref().and_then(parse_hex).unwrap_or(fg);
-    if fresh {
-        term.set_continuation_max_bytes(CONTINUATION_MAX).map_err(|x| e("continuation", &x))?;
-    }
-    term.set_scrollback_max_bytes(Some(meta.scrollback as usize))
-        .and_then(|t| t.set_default_fg_color(Some(fg)))
-        .and_then(|t| t.set_default_bg_color(Some(bg)))
-        .and_then(|t| t.set_default_cursor_color(Some(cursor)))
-        .and_then(|t| t.set_terminfo_name(&meta.term))
-        .and_then(|t| t.set_title_report_enabled(false))
-        .and_then(|t| t.set_kitty_image_storage_limit(0))
-        .and_then(|t| t.set_clipboard_write_max_bytes(Some(MAX_CLIPBOARD_BYTES)))
-        .map_err(|x| e("terminal options", &x))?;
-    term.resize(cols, rows, meta.cell_px[0], meta.cell_px[1]).map_err(|x| e("terminal size", &x))?;
-    let f = fx.clone();
-    term.on_pty_write(move |_, d| f.replies.borrow_mut().extend_from_slice(d)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_title_changed(move |_| f.title.set(true)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_bell(move |_| f.bells.set(f.bells.get() + 1)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_pwd_changed(move |_| f.pwd.set(true)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_reset(move |_| f.reset.set(true)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_clipboard_write(move |_, write| handle_clipboard_write(&f, write)).map_err(|x| e("callback", &x))?;
-    let f = fx.clone();
-    term.on_size(move |_| {
-        let (c, r, w, h) = f.size.get();
-        Some(libghostty_vt::report::SizeReportSize { rows: r, columns: c, cell_width: w, cell_height: h })
-    })
-    .map_err(|x| e("callback", &x))?;
-    term.on_xtversion(|_| Some(concat!("g3d-termd ", env!("CARGO_PKG_VERSION")))).map_err(|x| e("callback", &x))?;
-    Ok(())
+    stream.set_continuation_max_bytes(CONTINUATION_MAX);
+    stream.set_max_osc52_bytes(MAX_CLIPBOARD_BYTES.div_ceil(3) * 4 + 32);
+    term.set_scrollback_max_bytes(meta.scrollback as usize);
+    term.set_default_colors(fg, bg, Some(cursor));
+    term.set_cell_pixel_size(meta.cell_px[0], meta.cell_px[1]);
+    term.set_terminfo_name(&meta.term);
+    term.set_xtversion(concat!("g3d-termd ", env!("CARGO_PKG_VERSION")));
+    term.set_reply_clipboard_read(false);
+    term.set_clipboard_write_max_bytes(Some(MAX_CLIPBOARD_BYTES));
+    term.resize(usize::from(cols), usize::from(rows));
 }
 
 /// The newest usable blob as an emulator: a snapshot of our own engine decoded, or a VT repaint
-/// replayed into a fresh terminal. Returns the terminal, the blob's seq, and its pending input
-/// when it is an upgrade's handoff.
+/// replayed into a fresh terminal. Returns the terminal, stream, the blob's seq, and its pending
+/// input when it is an upgrade's handoff.
 fn from_blobs(
     reg: &Registry,
     id: &str,
-    fx: &Rc<Fx>,
     meta: &Meta,
     blobs: &[OwnedFd],
     cols: u16,
     rows: u16,
-) -> Option<(Terminal<'static, 'static>, u64, bool, Vec<u8>)> {
+) -> Option<(Terminal, VtStream, u64, bool, Vec<u8>)> {
     for (i, fd) in blobs.iter().enumerate() {
         let b = match blob::read(fd) {
             Ok(b) => b,
@@ -1441,20 +1381,13 @@ fn from_blobs(
             crate::log(&format!("terminal {id}: blob {i} is {:?}'s; skipped", b.id));
             continue;
         }
-        let term = match b.kind {
+        let (term, stream) = match b.kind {
             blob::KIND_SNAPSHOT if b.engine == reg.cfg.engine => {
-                let decoded = libghostty_vt::snapshot::Decoder::new_buf(&b.payload).and_then(|mut d| {
-                    d.set_retain_continuation(true)?.set_max_continuation_bytes(CONTINUATION_MAX)?;
-                    d.decode()
-                });
-                match decoded {
-                    Ok(mut t) => match configure(&mut t, fx, meta, cols, rows, false) {
-                        Ok(()) => t,
-                        Err(e) => {
-                            crate::log(&format!("terminal {id}: restored snapshot: {e}"));
-                            continue;
-                        }
-                    },
+                match g3d_vt::decode_snapshot(&b.payload, CONTINUATION_MAX) {
+                    Ok((mut t, mut s)) => {
+                        configure(&mut t, &mut s, meta, cols, rows);
+                        (t, s)
+                    }
                     Err(e) => {
                         crate::log(&format!("terminal {id}: snapshot {i} did not decode: {e}"));
                         continue;
@@ -1469,17 +1402,17 @@ fn from_blobs(
                 continue;
             }
             _ => {
-                let Ok(mut t) = Terminal::new(cols, rows) else { continue };
-                if configure(&mut t, fx, meta, cols, rows, true).is_err() {
-                    continue;
-                }
-                t.vt_write(&b.payload);
+                let mut t = Terminal::new(usize::from(cols), usize::from(rows));
+                let mut s = VtStream::new();
+                configure(&mut t, &mut s, meta, cols, rows);
+                s.process(&b.payload, &mut t);
                 // The repaint's own answers to queries are not the program's.
-                fx.replies.borrow_mut().clear();
-                t
+                let _ = t.take_outbound();
+                let _ = t.take_events();
+                (t, s)
             }
         };
-        return Some((term, b.seq, b.handoff, b.input));
+        return Some((term, stream, b.seq, b.handoff, b.input));
     }
     None
 }
@@ -1558,7 +1491,6 @@ impl Owner {
     ) -> Result<(Self, Restored, u64), WireError> {
         let fail = |what: &str, e: &dyn std::fmt::Display| WireError::new(code::SPAWN_FAILED, format!("{what}: {e}"));
         rustix::fs::fcntl_setfl(&held.master, rustix::fs::OFlags::NONBLOCK).map_err(|e| fail("master fd", &e))?;
-        let fx = Rc::new(Fx::default());
         let hw = reg.marks.get(held.slot);
         let mut snap_sizes = [0u64; 2];
         if let Init::Restore { blobs, .. } = &init {
@@ -1567,18 +1499,20 @@ impl Owner {
             }
         }
         let fresh = matches!(init, Init::New { .. });
-        let (term, seq, restored, unseen, input, exit) = match init {
+        let (term, stream, size, seq, restored, unseen, input, exit) = match init {
             Init::New { cols, rows } => {
-                let mut t = Terminal::new(cols, rows).map_err(|e| fail("terminal", &e))?;
-                configure(&mut t, &fx, meta, cols, rows, true).map_err(|e| fail("terminal", &e))?;
-                (t, 0, Restored::Blank, 0, Vec::new(), None)
+                let mut t = Terminal::new(usize::from(cols), usize::from(rows));
+                let mut s = VtStream::new();
+                configure(&mut t, &mut s, meta, cols, rows);
+                (t, s, (cols, rows, meta.cell_px[0], meta.cell_px[1]), 0, Restored::Blank, 0, Vec::new(), None)
             }
             Init::Restore { blobs, exit } => {
                 // The kernel's size is the truth: the last brain may have died mid-resize.
                 let ws = rustix::termios::tcgetwinsize(&held.master).map_err(|e| fail("window size", &e))?;
                 let (cols, rows) = (ws.ws_col.max(1), ws.ws_row.max(1));
-                match from_blobs(&reg, &held.id, &fx, meta, &blobs, cols, rows) {
-                    Some((t, bseq, handoff, input)) => {
+                let sz = (cols, rows, meta.cell_px[0], meta.cell_px[1]);
+                match from_blobs(&reg, &held.id, meta, &blobs, cols, rows) {
+                    Some((t, s, bseq, handoff, input)) => {
                         let unseen = hw.saturating_sub(bseq);
                         let exact = unseen == 0;
                         // Input is at most once: only an exact handoff's pending input is the
@@ -1590,28 +1524,39 @@ impl Owner {
                                 held.id
                             ));
                         }
-                        (t, hw.max(bseq), if exact { Restored::Exact } else { Restored::Snapshot }, unseen, input, exit)
+                        (
+                            t,
+                            s,
+                            sz,
+                            hw.max(bseq),
+                            if exact { Restored::Exact } else { Restored::Snapshot },
+                            unseen,
+                            input,
+                            exit,
+                        )
                     }
                     None => {
                         crate::log(&format!("terminal {}: no usable snapshot; blank from seq {hw}", held.id));
-                        let mut t = Terminal::new(cols, rows).map_err(|e| fail("terminal", &e))?;
-                        configure(&mut t, &fx, meta, cols, rows, true).map_err(|e| fail("terminal", &e))?;
-                        (t, hw, Restored::Blank, hw, Vec::new(), exit)
+                        let mut t = Terminal::new(usize::from(cols), usize::from(rows));
+                        let mut s = VtStream::new();
+                        configure(&mut t, &mut s, meta, cols, rows);
+                        (t, s, sz, hw, Restored::Blank, hw, Vec::new(), exit)
                     }
                 }
             }
         };
         reg.marks.set(held.slot, seq);
-        let title = repaint::clean_title(term.title().unwrap_or(b""));
-        let pwd = String::from_utf8_lossy(term.pwd().unwrap_or(b"")).into_owned();
+        let title = repaint::clean_title(&term.title);
+        let pwd = term.pwd.clone();
         let mut o = Owner {
             reg,
             tref,
             wake,
             rx,
             term,
+            stream,
+            size,
             keyboard: None,
-            fx,
             master: Some(held.master),
             slot: held.slot,
             exit,
@@ -1623,7 +1568,6 @@ impl Owner {
             pwd,
             eof: false,
             last_output: Instant::now(),
-            compress_pending: restored != Restored::Blank,
             // What a restore from an old snapshot (or a blank one) shows is not saved anywhere at
             // this seq: save it at the next interval even if the terminal stays quiet, or every
             // later crash restores the same stale snapshot and reports the same loss again.
@@ -1661,7 +1605,7 @@ impl Owner {
         };
         o.modes = o.current_modes();
         o.sync_mouse_reset_scanner();
-        if o.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
+        if o.term.modes.get(VtMode::SynchronizedOutput) {
             o.cells_sync_epoch = 1;
             o.cells_sync_was_on = true;
         }
@@ -1703,13 +1647,8 @@ impl Owner {
     /// Hands the holder a crash snapshot (or, `handoff`, an upgrade's blob) at the current seq.
     fn save(&mut self, kind: u8, handoff: bool) -> Result<(), String> {
         let raw = match kind {
-            blob::KIND_SNAPSHOT => self
-                .term
-                .encode_snapshot_alloc(None)
-                .map_err(|e| format!("snapshot: {e}"))?
-                .map(|b| b.to_vec())
-                .unwrap_or_default(),
-            _ => repaint::live(&mut self.term, u32::MAX),
+            blob::KIND_SNAPSHOT => g3d_vt::encode_snapshot(&self.term, &self.stream),
+            _ => repaint::live(&mut self.term, &self.stream, u32::MAX),
         };
         let input = if handoff { self.input.as_slice() } else { &[] };
         let fd = blob::write(kind, handoff, self.seq, &self.reg.cfg.engine, &self.tref.id, &raw, input)
@@ -1763,8 +1702,7 @@ impl Owner {
     }
 
     fn cols_rows(&self) -> (u16, u16) {
-        let (c, r, _, _) = self.fx.size.get();
-        (c, r)
+        (self.size.0, self.size.1)
     }
 
     fn reading(&self) -> bool {
@@ -1897,7 +1835,7 @@ impl Owner {
     /// (active episode still within its safety bound). Once the bound expires, marks
     /// `cells_sync_released = true` for the remainder of the episode (until `SYNC_OUTPUT` clears).
     fn observe_sync_output(&mut self) -> bool {
-        if !self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false) {
+        if !self.term.modes.get(VtMode::SynchronizedOutput) {
             self.cells_sync_since = None;
             self.cells_sync_released = false;
             self.cells_sync_was_on = false;
@@ -2015,10 +1953,6 @@ impl Owner {
             if self.eof {
                 timeout = Duration::from_millis(50);
             }
-            if self.compress_pending {
-                let idle = self.last_output.elapsed();
-                timeout = timeout.min(COMPRESS_IDLE.saturating_sub(idle).max(Duration::from_millis(10)));
-            }
             if let Some(d) = self.snapshot_due() {
                 timeout = timeout.min(d.max(Duration::from_millis(1)));
             }
@@ -2102,9 +2036,6 @@ impl Owner {
             }
             self.pump_paste();
             self.expire_paste();
-            if self.compress_pending && self.last_output.elapsed() >= COMPRESS_IDLE {
-                self.compress_step();
-            }
             if self.snapshot_due() == Some(Duration::ZERO)
                 && let Err(e) = self.save(blob::KIND_SNAPSHOT, false)
             {
@@ -2137,14 +2068,8 @@ impl Owner {
     /// The gauges only this thread can read: history rows and the emulator's memory.
     fn sample(&mut self) {
         self.sampled = Some(Instant::now());
-        let rows = self.term.scrollback_rows().unwrap_or(0) as u64;
-        let memory = self.term.memory_usage().map_or_else(
-            |_| g3d_wire::TermMemory::default(),
-            |m| g3d_wire::TermMemory {
-                resident: m.primary_resident_bytes + m.alternate_resident_bytes,
-                compressed: m.primary_compressed_bytes + m.alternate_compressed_bytes,
-            },
-        );
+        let rows = self.term.screen().scrollback_len() as u64;
+        let memory = g3d_wire::TermMemory { resident: self.term.memory_usage_bytes() as u64, compressed: 0 };
         let mut slow = self.tref.stats.slow.lock().unwrap();
         slow.scrollback_rows = rows;
         slow.memory = memory;
@@ -2152,7 +2077,7 @@ impl Owner {
 
     /// Every subscription's role, mode, flow and view, as the status document shows them.
     fn publish_subs(&self) {
-        let (rows, max) = (u64::from(self.cols_rows().1), self.term.total_rows().unwrap_or(0) as u64);
+        let (rows, max) = (u64::from(self.cols_rows().1), self.term.screen().total_rows() as u64);
         let subs = (0..self.subs.len())
             .map(|i| {
                 let s = &self.subs[i];
@@ -2357,24 +2282,24 @@ impl Owner {
 
     fn sync_mouse_reset_scanner(&mut self) {
         self.mouse_reset.sync_modes(
-            self.term.mode(VtMode::X10_MOUSE).unwrap_or(false),
-            self.term.mode(VtMode::NORMAL_MOUSE).unwrap_or(false),
-            self.term.mode(VtMode::BUTTON_MOUSE).unwrap_or(false),
-            self.term.mode(VtMode::ANY_MOUSE).unwrap_or(false),
+            self.term.modes.get(VtMode::MouseEventX10),
+            self.term.modes.get(VtMode::MouseEventNormal),
+            self.term.modes.get(VtMode::MouseEventButton),
+            self.term.modes.get(VtMode::MouseEventAny),
         );
     }
 
     fn process(&mut self, chunk: Arc<[u8]>) {
         let has_cells_clipboard =
             self.subs.iter().any(|s| s.mode == Mode::Cells && !s.is_suspended() && s.lag.is_none());
-        self.fx.emit_clipboard.set(has_cells_clipboard);
-        self.term.vt_write(&chunk);
-        let reset_hit = self.mouse_reset.feed(&chunk) | self.fx.reset.take();
+        self.stream.process(&chunk, &mut self.term);
+        let drained = drain_term_events(&mut self.term, has_cells_clipboard);
+        let reset_hit = self.mouse_reset.feed(&chunk) | drained.reset;
         if self.mouse_reset.take_sync_opened() {
             self.cells_sync_epoch = self.cells_sync_epoch.saturating_add(1);
-            self.cells_sync_was_on = self.term.mode(VtMode::SYNC_OUTPUT).unwrap_or(false);
+            self.cells_sync_was_on = self.term.modes.get(VtMode::SynchronizedOutput);
         }
-        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        let tracking = self.term.is_mouse_tracking();
         self.sync_mouse_reset_scanner();
         if !tracking {
             self.mouse_grab = None;
@@ -2389,7 +2314,6 @@ impl Owner {
         self.seq += chunk.len() as u64;
         self.last_output = Instant::now();
         self.tref.stats.last_output_at.store(status::ms_now(), SeqCst);
-        self.compress_pending = true;
         self.cells_dirty = true;
         for s in &mut self.subs {
             s.cells_drop_hold = false;
@@ -2397,7 +2321,7 @@ impl Owner {
         let _ = self.observe_sync_output();
         // (1.10) Update terminal state and queue `EVENT state` strictly ahead of `OUTPUT` at the
         // new state; legacy per-field events and `bell` still follow `OUTPUT` (1.9 order).
-        let legacy = self.apply_effects();
+        let legacy = self.apply_effects(drained);
         for i in 0..self.subs.len() {
             let s = &self.subs[i];
             if s.mode != Mode::Raw || s.view.is_some() || s.is_suspended() {
@@ -2411,7 +2335,7 @@ impl Owner {
     }
 
     fn flush_replies(&mut self) {
-        let r = std::mem::take(&mut *self.fx.replies.borrow_mut());
+        let r = self.term.take_outbound();
         if !r.is_empty() {
             // Answers go ahead of anything typed later: the program is waiting for them.
             self.input.splice(0..0, r);
@@ -2452,37 +2376,37 @@ impl Owner {
     }
 
     fn current_modes(&self) -> Modes {
-        let m = |x| self.term.mode(x).unwrap_or(false);
-        let mouse_tracking = if m(VtMode::ANY_MOUSE) {
+        let m = |x| self.term.modes.get(x);
+        let mouse_tracking = if m(VtMode::MouseEventAny) {
             Some(MouseTracking::Any)
-        } else if m(VtMode::BUTTON_MOUSE) {
+        } else if m(VtMode::MouseEventButton) {
             Some(MouseTracking::Button)
-        } else if m(VtMode::NORMAL_MOUSE) {
+        } else if m(VtMode::MouseEventNormal) {
             Some(MouseTracking::Normal)
-        } else if m(VtMode::X10_MOUSE) {
+        } else if m(VtMode::MouseEventX10) {
             Some(MouseTracking::X10)
         } else {
             None
         };
-        let mouse_format = if m(VtMode::SGR_PIXELS_MOUSE) {
+        let mouse_format = if m(VtMode::MouseFormatSgrPixels) {
             Some(MouseFormat::SgrPixels)
-        } else if m(VtMode::SGR_MOUSE) {
+        } else if m(VtMode::MouseFormatSgr) {
             Some(MouseFormat::Sgr)
-        } else if m(VtMode::URXVT_MOUSE) {
+        } else if m(VtMode::MouseFormatUrxvt) {
             Some(MouseFormat::Urxvt)
-        } else if m(VtMode::UTF8_MOUSE) {
+        } else if m(VtMode::MouseFormatUtf8) {
             Some(MouseFormat::Utf8)
         } else {
             None
         };
-        let kitty = self.term.kitty_keyboard_flags().map(|f| f.bits()).unwrap_or(0);
+        let kitty = self.term.kitty_flags();
         Modes {
-            alt: matches!(self.term.active_screen(), Ok(Screen::Alternate)),
+            alt: self.term.active == ActiveScreen::Alternate,
             mouse: mouse_tracking.is_some(),
-            mouse_sgr: m(VtMode::SGR_MOUSE),
-            bracketed_paste: m(VtMode::BRACKETED_PASTE),
-            app_cursor: m(VtMode::DECCKM),
-            focus: m(VtMode::FOCUS_EVENT),
+            mouse_sgr: m(VtMode::MouseFormatSgr),
+            bracketed_paste: m(VtMode::BracketedPaste),
+            app_cursor: m(VtMode::CursorKeys),
+            focus: m(VtMode::FocusEvent),
             mouse_tracking,
             mouse_format,
             kitty_keyboard: (kitty != 0).then_some(kitty),
@@ -2492,11 +2416,11 @@ impl Owner {
     /// Applies emulator effects (`title`, `bell`, `pwd`, `modes`, `clipboard`) to `Owner` and
     /// `TermRef`, bumps `state_ver` and emits `EVENT state` (strictly ahead of `OUTPUT` for 1.10
     /// handles), and returns the legacy / one-shot events to emit after `OUTPUT`.
-    fn apply_effects(&mut self) -> LegacyEffects {
+    fn apply_effects(&mut self, drained: DrainedEvents) -> LegacyEffects {
         let mut title_ev = None;
         let mut state_changed = false;
-        if self.fx.title.take() {
-            let t = repaint::clean_title(self.term.title().unwrap_or(b""));
+        if drained.title {
+            let t = repaint::clean_title(&self.term.title);
             if t != self.title {
                 self.title = t.clone();
                 title_ev = Some(t);
@@ -2504,10 +2428,10 @@ impl Owner {
             }
         }
         // One `bell` for however many BELs this read held: a bell is a nudge, not a count.
-        let bell = self.fx.bells.replace(0) > 0;
+        let bell = drained.bell;
         let mut pwd_ev = None;
-        if self.fx.pwd.take() {
-            let p = String::from_utf8_lossy(self.term.pwd().unwrap_or(b"")).into_owned();
+        if drained.pwd {
+            let p = self.term.pwd.clone();
             if p != self.pwd {
                 state_changed = true;
             }
@@ -2526,11 +2450,7 @@ impl Owner {
             modes_ev = Some(m);
             state_changed = true;
         }
-        let clipboard: Vec<(String, String)> = {
-            let mut q = self.fx.clipboard.borrow_mut();
-            self.fx.clipboard_bytes.set(0);
-            q.drain(..).collect()
-        };
+        let clipboard = drained.clipboard;
         {
             let mut info = self.tref.info.lock().unwrap();
             info.seq = self.seq;
@@ -2819,7 +2739,7 @@ impl Owner {
         if self.subs[i].lag.is_some() || self.subs[i].is_suspended() {
             return; // its resync or unsuspend repaints it
         }
-        let vt = repaint::live(&mut self.term, history_rows);
+        let vt = repaint::live(&mut self.term, &self.stream, history_rows);
         let (cols, rows) = self.cols_rows();
         let head = RepaintHead { seq: self.seq, cols, rows, flags: 0 };
         self.send(i, false, frame::encode_repaint(self.tref.handle, head, &vt), None, Some(self.seq));
@@ -3487,11 +3407,9 @@ impl Owner {
             let until = self.seq + PRE_RESIZE_MAX;
             while self.seq < until && self.read_once(&mut buf) == Some(true) {}
         }
-        let sb_before = self.term.scrollback_rows().unwrap_or(0);
+        let sb_before = self.term.screen().scrollback_len();
         let alt = self.modes.alt;
-        let (_, _, cw, ch) = self.fx.size.get();
-        let refused =
-            |why: String| format!("the emulator could not resize to {cols}x{rows}: {why}; still {old_cols}x{old_rows}");
+        let (_, _, cw, ch) = self.size;
         #[cfg(feature = "test-hooks")]
         if self.reg.cfg.test_hooks
             && ((cols, rows) == TEST_RESIZE_FAILS
@@ -3499,13 +3417,12 @@ impl Owner {
                     .is_some_and(|p| std::path::Path::new(&p).exists()))
         {
             self.flush_cells(false);
-            return Err(refused("test hook".into()));
+            return Err(format!(
+                "the emulator could not resize to {cols}x{rows}: test hook; still {old_cols}x{old_rows}"
+            ));
         }
-        if let Err(e) = self.term.resize(cols, rows, cw, ch) {
-            crate::log(&format!("terminal {}: resize {cols}x{rows}: {e}", self.tref.id));
-            self.flush_cells(false);
-            return Err(refused(e.to_string()));
-        }
+        self.term.set_cell_pixel_size(cw, ch);
+        self.term.resize(usize::from(cols), usize::from(rows));
         self.cells_dirty = false;
         if let Some(c) = &mut self.cells {
             c.invalidate();
@@ -3519,7 +3436,7 @@ impl Owner {
         if let Some(m) = &self.master {
             let _ = rustix::termios::tcsetwinsize(m, spawn::winsize(cols, rows));
         }
-        self.fx.size.set((cols, rows, cw, ch));
+        self.size = (cols, rows, cw, ch);
         {
             let mut info = self.tref.info.lock().unwrap();
             info.cols = cols;
@@ -4329,11 +4246,6 @@ impl Owner {
                             self.reply_err_published(out, req, code::TOO_LARGE, msg);
                             false
                         }
-                        Err(repaint::GridError::Engine(e)) => {
-                            crate::log(&format!("terminal {}: a grid capture failed reading {e}", self.tref.id));
-                            self.reply_err_published(out, req, code::ENGINE_FAILED, format!("reading {e}"));
-                            false
-                        }
                     }
                 } else {
                     let vt = c.format == Some(CaptureFormat::Vt);
@@ -4533,7 +4445,7 @@ impl Owner {
             }
             // Query answers waiting go first: the paste's bytes are its own.
             self.flush_replies();
-            let bracketed = self.term.mode(VtMode::BRACKETED_PASTE).unwrap_or(false);
+            let bracketed = self.term.modes.get(VtMode::BracketedPaste);
             self.pasting = Some(Pasting {
                 conn,
                 since: status::ms_now(),
@@ -4753,7 +4665,7 @@ impl Owner {
     /// (1.9, feature `mouse_grab`) Encodes and writes a `mouse` op using subscription `i`'s own
     /// mouse encoder (per-connection `last_cell`) and maintains the timerless pointer grab.
     fn handle_mouse(&mut self, conn: ConnId, out: &ConnOut, req: u64, spec: &mouse::Spec) -> bool {
-        use libghostty_vt::mouse::Action;
+        use mouse::Action;
 
         let i = match self.writer(conn, "mouse") {
             Ok(i) => i,
@@ -4809,9 +4721,9 @@ impl Owner {
                 }
             }
         }
-        let (cols, rows, cell_w, cell_h) = self.fx.size.get();
+        let (cols, rows, cell_w, cell_h) = self.size;
         let geom = mouse::Geometry { cols, rows, cell_w, cell_h };
-        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        let tracking = self.term.is_mouse_tracking();
         let bytes = match self.subs[i].mouse.as_mut().expect("made above").encode(&self.term, geom, spec) {
             Ok(b) => b,
             Err(e) => {
@@ -4922,7 +4834,7 @@ impl Owner {
 
     /// Encodes synthesized releases for every button in `grab` at its `last_pos`.
     fn encode_grab_releases(&mut self, grab: &MouseGrab, geom: mouse::Geometry, sub_idx: Option<usize>) -> Vec<u8> {
-        if !self.term.is_mouse_tracking().unwrap_or(false) {
+        if !self.term.is_mouse_tracking() {
             return Vec::new();
         }
         let buttons = grab.held_buttons.clone();
@@ -4960,7 +4872,7 @@ impl Owner {
             return;
         }
         if !self.cut {
-            let (cols, rows, cell_w, cell_h) = self.fx.size.get();
+            let (cols, rows, cell_w, cell_h) = self.size;
             let synth = self.encode_active_grab_releases(mouse::Geometry { cols, rows, cell_w, cell_h }, Some(sub_idx));
             self.mouse_grab = None;
             self.push_grab_bytes(conn, &synth);
@@ -4984,8 +4896,8 @@ impl Owner {
         let Some(grab) = self.mouse_grab.take() else { return };
         let conn = grab.conn;
         let sub_idx = self.sub_index(conn);
-        let (cols, rows, cell_w, cell_h) = self.fx.size.get();
-        let tracking = self.term.is_mouse_tracking().unwrap_or(false);
+        let (cols, rows, cell_w, cell_h) = self.size;
+        let tracking = self.term.is_mouse_tracking();
         let synth = self.encode_grab_releases(&grab, mouse::Geometry { cols, rows, cell_w, cell_h }, sub_idx);
         self.push_grab_bytes(conn, &synth);
         if tracking && !grab.held_buttons.is_empty() {
@@ -5091,16 +5003,10 @@ impl Owner {
     /// The screen row a subscription's view starts at, if it is scrolled back.
     fn view_top(&self, i: usize) -> Option<u32> {
         let v = self.subs[i].view.as_ref()?;
+        let screen = self.term.screen();
         let rows = u32::from(self.cols_rows().1);
-        let total = self.term.total_rows().ok()? as u32;
-        let top = v
-            .anchor
-            .snapshot(&self.term)
-            .ok()
-            .flatten()
-            .and_then(|g| self.term.point_from_grid_ref(&g, Space::Screen).ok().flatten())
-            .map(|c| c.y)
-            .unwrap_or(0);
+        let total = screen.total_rows() as u32;
+        let top = screen.find_row_id(v.anchor_row_id).map(|y| y as u32).unwrap_or(0);
         Some(top.min(total.saturating_sub(rows)))
     }
 
@@ -5142,7 +5048,7 @@ impl Owner {
             return false;
         }
         let rows = u32::from(self.cols_rows().1);
-        let total = self.term.total_rows().unwrap_or(0) as u32;
+        let total = self.term.screen().total_rows() as u32;
         let max = total.saturating_sub(rows);
         let cur = self.view_top(i).map_or(0, |top| max - top.min(max));
         let want = if live { 0 } else { (i64::from(cur) + delta.unwrap_or(0)).clamp(0, i64::from(max)) as u32 };
@@ -5158,16 +5064,9 @@ impl Owner {
             Repaint::Live
         } else {
             let top = max - want;
-            match self.term.track_grid_ref(Point::Screen(Coordinate { x: 0, y: top })) {
-                Ok(anchor) => {
-                    self.subs[i].view = Some(ViewState { anchor });
-                    Repaint::View(top)
-                }
-                Err(e) => {
-                    crate::log(&format!("terminal {}: view anchor at row {top}: {e}", self.tref.id));
-                    Repaint::None
-                }
-            }
+            let anchor_row_id = self.term.screen().screen_row(top as usize).row_id();
+            self.subs[i].view = Some(ViewState { anchor_row_id });
+            Repaint::View(top)
         };
         self.reply_ok_published(out, req, &ViewReply { offset: u64::from(want), max: u64::from(max) });
         match repaint {
@@ -5176,18 +5075,6 @@ impl Owner {
             Repaint::View(top) => self.push_view_repaint(i, top),
         }
         true
-    }
-
-    fn compress_step(&mut self) {
-        for _ in 0..16 {
-            match self.term.compress(CompressionMode::Incremental) {
-                Ok(CompressionResult::Pending) => {}
-                _ => {
-                    self.compress_pending = false;
-                    return;
-                }
-            }
-        }
     }
 
     /// Asks the holder to signal the terminal's process tree (it escalates to `SIGTERM` and
@@ -5615,7 +5502,6 @@ mod tests {
     fn osc52_clipboard_callback_decodes_clears_blocks_queries_and_enforces_limits() {
         use super::*;
 
-        let fx = Rc::new(Fx::default());
         let meta = Meta {
             argv: vec!["/bin/sh".into()],
             login: false,
@@ -5628,36 +5514,23 @@ mod tests {
             created_at: 1,
             label: String::new(),
         };
-        let mut term = Terminal::new(80, 24).unwrap();
-        configure(&mut term, &fx, &meta, 80, 24, true).unwrap();
+        let mut term = Terminal::new(80, 24);
+        let mut stream = VtStream::new();
+        configure(&mut term, &mut stream, &meta, 80, 24);
 
-        let drain = |fx: &Fx| -> Vec<(String, String)> {
-            fx.clipboard_bytes.set(0);
-            fx.clipboard.borrow_mut().drain(..).collect()
-        };
-
-        // No Cells subscribers listening -> valid write produces zero queued allocations, and
-        // Kitty OSC 5522 writes receive ENOSYS (rather than a false DONE).
-        fx.emit_clipboard.set(false);
-        term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
-        assert!(drain(&fx).is_empty());
-        assert!(fx.replies.borrow().is_empty());
-        term.vt_write(
-            b"\x1b]5522;type=write:id=t1;\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata;\x1b\\",
-        );
-        assert!(drain(&fx).is_empty());
-        let headless_reply = String::from_utf8_lossy(&std::mem::take(&mut *fx.replies.borrow_mut())).into_owned();
-        assert!(headless_reply.contains("ENOSYS"), "headless OSC 5522 write must reply ENOSYS, got {headless_reply:?}");
+        // No Cells subscribers listening -> valid write produces zero clipboard events and no reply.
+        stream.process(b"\x1b]52;c;aGVsbG8=\x07", &mut term);
+        assert!(drain_term_events(&mut term, false).clipboard.is_empty());
+        assert!(term.take_outbound().is_empty());
 
         // Enable Cells delivery: standard, primary, selection, default empty target, and clear.
-        fx.emit_clipboard.set(true);
-        term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
-        term.vt_write(b"\x1b]52;p;cHJpbWFyeQ==\x1b\\");
-        term.vt_write(b"\x1b]52;s;c2Vs\x07");
-        term.vt_write(b"\x1b]52;;ZGVmYXVsdA==\x07");
-        term.vt_write(b"\x1b]52;c;\x07");
+        stream.process(b"\x1b]52;c;aGVsbG8=\x07", &mut term);
+        stream.process(b"\x1b]52;p;cHJpbWFyeQ==\x1b\\", &mut term);
+        stream.process(b"\x1b]52;s;c2Vs\x07", &mut term);
+        stream.process(b"\x1b]52;;ZGVmYXVsdA==\x07", &mut term);
+        stream.process(b"\x1b]52;c;\x07", &mut term);
         assert_eq!(
-            drain(&fx),
+            drain_term_events(&mut term, true).clipboard,
             vec![
                 ("c".into(), "hello".into()),
                 ("p".into(), "primary".into()),
@@ -5668,27 +5541,30 @@ mod tests {
         );
 
         // OSC 52 `?` queries produce neither a PTY reply nor a clipboard event.
-        term.vt_write(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b]52;;?\x07");
-        assert!(drain(&fx).is_empty());
-        assert!(fx.replies.borrow().is_empty(), "OSC 52 query must never elicit a PTY reply");
+        stream.process(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b]52;;?\x07", &mut term);
+        assert!(drain_term_events(&mut term, true).clipboard.is_empty());
+        assert!(term.take_outbound().is_empty(), "OSC 52 query must never elicit a PTY reply");
 
         // Invalid base64 and invalid UTF-8 (`0xff` -> `/w==`) are safely ignored.
-        term.vt_write(b"\x1b]52;c;***not-base64***\x07\x1b]52;c;/w==\x07");
-        assert!(drain(&fx).is_empty());
+        stream.process(b"\x1b]52;c;***not-base64***\x07\x1b]52;c;/w==\x07", &mut term);
+        assert!(drain_term_events(&mut term, true).clipboard.is_empty());
 
         // Exact `MAX_CLIPBOARD_BYTES` (1 MiB) passes; 1 MiB + 1 byte is safely dropped.
         let exact = vec![b'x'; MAX_CLIPBOARD_BYTES];
         let seq_ok = format!("\x1b]52;c;{}\x07", b64(&exact));
-        term.vt_write(seq_ok.as_bytes());
-        let got = drain(&fx);
+        stream.process(seq_ok.as_bytes(), &mut term);
+        let got = drain_term_events(&mut term, true).clipboard;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "c");
         assert_eq!(got[0].1.len(), MAX_CLIPBOARD_BYTES);
 
         let over = vec![b'y'; MAX_CLIPBOARD_BYTES + 1];
         let seq_over = format!("\x1b]52;c;{}\x07", b64(&over));
-        term.vt_write(seq_over.as_bytes());
-        assert!(drain(&fx).is_empty(), "payload > MAX_CLIPBOARD_BYTES must be dropped");
+        stream.process(seq_over.as_bytes(), &mut term);
+        assert!(
+            drain_term_events(&mut term, true).clipboard.is_empty(),
+            "payload > MAX_CLIPBOARD_BYTES must be dropped"
+        );
 
         // Burst cap: > MAX_CLIPBOARD_EVENTS_PER_READ writes in one chunk stay bounded.
         let mut burst = Vec::new();
@@ -5696,8 +5572,8 @@ mod tests {
             let payload = b64(format!("msg-{i}").as_bytes());
             burst.extend_from_slice(format!("\x1b]52;c;{payload}\x07").as_bytes());
         }
-        term.vt_write(&burst);
-        let kept = drain(&fx);
+        stream.process(&burst, &mut term);
+        let kept = drain_term_events(&mut term, true).clipboard;
         assert_eq!(kept.len(), MAX_CLIPBOARD_EVENTS_PER_READ);
         assert_eq!(kept.first().unwrap().1, "msg-8");
         assert_eq!(kept.last().unwrap().1, format!("msg-{}", MAX_CLIPBOARD_EVENTS_PER_READ + 7));
@@ -5833,7 +5709,6 @@ mod tests {
         let reg = Registry::for_test(8);
         let (tref, rx) = TermRef::for_test_with_rx("drop-hold-test", 1);
         let wake = Arc::new(Wake::new().expect("wake fd"));
-        let fx = Rc::new(Fx::default());
         let meta = Meta {
             argv: vec!["/bin/sh".into()],
             login: false,
@@ -5846,8 +5721,9 @@ mod tests {
             created_at: 1,
             label: String::new(),
         };
-        let mut term = Terminal::new(80, 24).unwrap();
-        configure(&mut term, &fx, &meta, 80, 24, true).unwrap();
+        let mut term = Terminal::new(80, 24);
+        let mut stream = VtStream::new();
+        configure(&mut term, &mut stream, &meta, 80, 24);
 
         let now = Instant::now();
         let make_cells_sub = |conn: ConnId, window: InflightWindow, drop_hold: bool| Sub {
@@ -5883,8 +5759,9 @@ mod tests {
             wake: wake.clone(),
             rx,
             term,
+            stream,
+            size: (80, 24, 8, 16),
             keyboard: None,
-            fx,
             master: None,
             slot: 0,
             exit: None,
@@ -5901,7 +5778,6 @@ mod tests {
             pwd: String::new(),
             eof: false,
             last_output: now,
-            compress_pending: false,
             snap_seq: 0,
             last_snap: now,
             kept_seq: 0,

@@ -765,6 +765,17 @@ impl Page {
         &mut self.cells[off..off + cols]
     }
 
+    /// Approximate heap bytes currently owned by this page (cells + row metadata + side tables).
+    pub fn memory_usage_bytes(&self) -> usize {
+        self.cells.len() * std::mem::size_of::<Cell>()
+            + self.meta.len() * std::mem::size_of::<RowMeta>()
+            + self.styles.slots.capacity() * std::mem::size_of::<Style>()
+            + self.styles.buckets.capacity() * std::mem::size_of::<u16>()
+            + self.clusters.bytes.capacity()
+            + self.clusters.slots.capacity() * std::mem::size_of::<ClusterSlot>()
+            + self.links.capacity() * (std::mem::size_of::<u32>() * 2 + 8)
+    }
+
     /// Copy one physical row to another within the SAME page with zero heap allocation
     /// (preserves `row_id`, style ids, cluster ids, and copies any row hyperlinks).
     pub fn copy_row_within(&mut self, src_phys: u16, dst_phys: u16) {

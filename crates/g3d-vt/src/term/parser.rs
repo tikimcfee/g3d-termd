@@ -622,8 +622,19 @@ impl Parser {
         // then entry action into new state.
         self.note_transition_error(self.state, next_state, effect.action);
         let exit = match self.state {
-            State::OscString => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
-            State::DcsPassthrough => Some(Action::DcsUnhook),
+            State::OscString => match byte {
+                // CAN (0x18) / SUB (0x1a) abort an in-progress OSC without dispatching it
+                // (vt100.net DEC ANSI / Ghostty stream_terminal).
+                0x18 | 0x1a => {
+                    self.osc_parser.reset();
+                    None
+                }
+                _ => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
+            },
+            State::DcsPassthrough => match byte {
+                0x18 | 0x1a => None,
+                _ => Some(Action::DcsUnhook),
+            },
             State::SosPmApcString => Some(Action::ApcEnd),
             _ => None,
         };
@@ -684,8 +695,17 @@ impl Parser {
         let next_state = effect.state;
         self.note_transition_error(self.state, next_state, effect.action);
         out[0] = match self.state {
-            State::OscString => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
-            State::DcsPassthrough => Some(Action::DcsUnhook),
+            State::OscString => match byte {
+                0x18 | 0x1a => {
+                    self.osc_parser.reset();
+                    None
+                }
+                _ => self.osc_parser.end(Some(byte)).map(Action::OscDispatch),
+            },
+            State::DcsPassthrough => match byte {
+                0x18 | 0x1a => None,
+                _ => Some(Action::DcsUnhook),
+            },
             State::SosPmApcString => Some(Action::ApcEnd),
             _ => None,
         };
@@ -1347,6 +1367,25 @@ mod tests {
             let a = p.next(abort);
             assert_eq!(p.state, State::Ground);
             assert!(matches!(a[1], Some(Action::Execute(_))));
+
+            // CAN / SUB inside an unfinished OSC must abort without dispatching OscDispatch.
+            let mut p_osc = Parser::new();
+            let _ = p_osc.next(0x1B);
+            feed_silent(&mut p_osc, "]10;#ff0000");
+            assert_eq!(p_osc.state, State::OscString);
+            let a_osc = p_osc.next(abort);
+            assert_eq!(p_osc.state, State::Ground);
+            assert!(a_osc[0].is_none(), "aborted OSC must not dispatch: {a_osc:?}");
+
+            // CAN / SUB inside DCS passthrough must abort without dispatching DcsUnhook.
+            let mut p_dcs = Parser::new();
+            for &b in b"\x1bP+q54" {
+                let _ = p_dcs.next(b);
+            }
+            assert_eq!(p_dcs.state, State::DcsPassthrough);
+            let a_dcs = p_dcs.next(abort);
+            assert_eq!(p_dcs.state, State::Ground);
+            assert!(a_dcs[0].is_none(), "aborted DCS must not unhook: {a_dcs:?}");
         }
     }
 

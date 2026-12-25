@@ -1184,7 +1184,7 @@ mod tests {
             at: 1_794_519_127_407,
             daemon: StatusDaemon {
                 version: "g3d-termd/0.2.0".into(),
-                engine: "libghostty-vt/1.0.1".into(),
+                engine: "g3d-vt/0.1.0".into(),
                 proto: PROTO,
                 ns: Some("agents".into()),
                 socket: "/run/user/1000/g3d/termd-agents.sock".into(),

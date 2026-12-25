@@ -1,25 +1,528 @@
 //! The `key` op (PROTOCOL.md, "`key`"): a key event as the client's OS resolved it (W3C
-//! `KeyboardEvent` semantics), made a libghostty key event and encoded by libghostty's
-//! `KeyEncoder` against the terminal's live keyboard modes: Kitty keyboard flags, modifyOtherKeys,
-//! application cursor and keypad keys, alt-sends-escape. That is Ghostty's own key path
-//! (src/input/key_encode.zig), with the client standing in for Ghostty's apprt: the client says
-//! which physical key (`code`), which logical key (`key`), the modifiers and the text the key
-//! made; termd says what bytes those are in this terminal, now. It runs on the terminal's owner
-//! thread, the one that holds its `Terminal`.
+//! `KeyboardEvent` semantics), encoded against the terminal's live keyboard modes: Kitty keyboard
+//! flags, modifyOtherKeys, application cursor and keypad keys, DECBKM, and alt-sends-escape.
+//!
+//! Input key definitions and legacy/Kitty/PC-style function-key encoding are ported from Ghostty
+//! (`src/input/key.zig`, `src/input/key_mods.zig`, `src/input/key_encode.zig`,
+//! `src/input/function_keys.zig`, `src/input/kitty.zig`; MIT License, Copyright (c) 2024 Mitchell
+//! Hashimoto, Ghostty contributors). It runs on the terminal's owner thread, the one that holds
+//! its `Terminal`.
 
+use g3d_vt::{Mode as VtMode, Terminal};
 use g3d_wire::code;
 use g3d_wire::msg::{Key as WireKey, KeyAction, OptionAsAlt as WireOptionAsAlt};
-use libghostty_vt::Terminal;
-use libghostty_vt::key::{Action, Encoder, Event, Key, KittyKeyFlags, Mods, OptionAsAlt};
-use libghostty_vt::mode::Mode as VtMode;
 use std::collections::HashMap;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub, SubAssign};
 use std::sync::OnceLock;
 
 /// The most `text` one key event carries (an IME's committed phrase fits; pasted text goes by
 /// `paste`).
 pub const TEXT_MAX: usize = 4096;
 
-/// A `key` request, checked: what libghostty's key event gets.
+/// Modifier bitmask for key and pointer events (Ghostty `src/input/key_mods.zig`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Mods(u8);
+
+impl Mods {
+    pub const SHIFT: Self = Self(1 << 0);
+    pub const CTRL: Self = Self(1 << 1);
+    pub const ALT: Self = Self(1 << 2);
+    pub const SUPER: Self = Self(1 << 3);
+    pub const CAPS_LOCK: Self = Self(1 << 4);
+    pub const NUM_LOCK: Self = Self(1 << 5);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Standard binding-relevant modifiers (shift, ctrl, alt, super), excluding lock keys.
+    const fn binding(self) -> Self {
+        Self(self.0 & (Self::SHIFT.0 | Self::CTRL.0 | Self::ALT.0 | Self::SUPER.0))
+    }
+
+    /// xterm / PC-style / modifyOtherKeys modifier parameter: `1 + shift + 2*alt + 4*ctrl + 8*super`.
+    fn xterm_code(self) -> u8 {
+        1 + u8::from(self.contains(Self::SHIFT))
+            + (u8::from(self.contains(Self::ALT)) << 1)
+            + (u8::from(self.contains(Self::CTRL)) << 2)
+            + (u8::from(self.contains(Self::SUPER)) << 3)
+    }
+
+    /// Kitty keyboard protocol modifier parameter:
+    /// `1 + shift + 2*alt + 4*ctrl + 8*super + 64*caps_lock + 128*num_lock`.
+    fn kitty_seq_int(self) -> u16 {
+        1 + u16::from(self.contains(Self::SHIFT))
+            + (u16::from(self.contains(Self::ALT)) << 1)
+            + (u16::from(self.contains(Self::CTRL)) << 2)
+            + (u16::from(self.contains(Self::SUPER)) << 3)
+            + (u16::from(self.contains(Self::CAPS_LOCK)) << 6)
+            + (u16::from(self.contains(Self::NUM_LOCK)) << 7)
+    }
+}
+
+impl BitOr for Mods {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Mods {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for Mods {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for Mods {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl Sub for Mods {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self(self.0 & !rhs.0)
+    }
+}
+
+impl SubAssign for Mods {
+    fn sub_assign(&mut self, rhs: Self) {
+        self.0 &= !rhs.0;
+    }
+}
+
+/// Key event action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Press,
+    Repeat,
+    Release,
+}
+
+/// Physical key codes based on W3C `KeyboardEvent.code` (Ghostty `src/input/key.zig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Unidentified,
+
+    // "Writing System Keys" § 3.1.1
+    Backquote,
+    Backslash,
+    BracketLeft,
+    BracketRight,
+    Comma,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Equal,
+    IntlBackslash,
+    IntlRo,
+    IntlYen,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Minus,
+    Period,
+    Quote,
+    Semicolon,
+    Slash,
+
+    // "Functional Keys" § 3.1.2
+    AltLeft,
+    AltRight,
+    Backspace,
+    CapsLock,
+    ContextMenu,
+    ControlLeft,
+    ControlRight,
+    Enter,
+    MetaLeft,
+    MetaRight,
+    ShiftLeft,
+    ShiftRight,
+    Space,
+    Tab,
+    Convert,
+    KanaMode,
+    NonConvert,
+
+    // "Control Pad Section" § 3.2
+    Delete,
+    End,
+    Help,
+    Home,
+    Insert,
+    PageDown,
+    PageUp,
+
+    // "Arrow Pad Section" § 3.3
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+
+    // "Numpad Section" § 3.4
+    NumLock,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadAdd,
+    NumpadBackspace,
+    NumpadClear,
+    NumpadClearEntry,
+    NumpadComma,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadEnter,
+    NumpadEqual,
+    NumpadMemoryAdd,
+    NumpadMemoryClear,
+    NumpadMemoryRecall,
+    NumpadMemoryStore,
+    NumpadMemorySubtract,
+    NumpadMultiply,
+    NumpadParenLeft,
+    NumpadParenRight,
+    NumpadSubtract,
+    NumpadSeparator,
+    NumpadUp,
+    NumpadDown,
+    NumpadRight,
+    NumpadLeft,
+    NumpadBegin,
+    NumpadHome,
+    NumpadEnd,
+    NumpadInsert,
+    NumpadDelete,
+    NumpadPageUp,
+    NumpadPageDown,
+
+    // "Function Section" § 3.5
+    Escape,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    F25,
+    F26,
+    F27,
+    F28,
+    F29,
+    F30,
+    F31,
+    F32,
+    F33,
+    F34,
+    F35,
+    Fn,
+    FnLock,
+    PrintScreen,
+    ScrollLock,
+    Pause,
+
+    // "Media Keys" § 3.6
+    BrowserBack,
+    BrowserFavorites,
+    BrowserForward,
+    BrowserHome,
+    BrowserRefresh,
+    BrowserSearch,
+    BrowserStop,
+    Eject,
+    LaunchApp1,
+    LaunchApp2,
+    LaunchMail,
+    MediaPlayPause,
+    MediaSelect,
+    MediaStop,
+    MediaTrackNext,
+    MediaTrackPrevious,
+    Power,
+    Sleep,
+    AudioVolumeDown,
+    AudioVolumeMute,
+    AudioVolumeUp,
+    WakeUp,
+
+    // "Legacy, Non-standard, and Special Keys" § 3.7
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// W3C `KeyboardEvent.code` values for every physical key in [`Key`].
+const W3C_KEYS: &[(&str, Key)] = &[
+    // Writing System Keys § 3.1.1
+    ("Backquote", Key::Backquote),
+    ("Backslash", Key::Backslash),
+    ("BracketLeft", Key::BracketLeft),
+    ("BracketRight", Key::BracketRight),
+    ("Comma", Key::Comma),
+    ("Digit0", Key::Digit0),
+    ("Digit1", Key::Digit1),
+    ("Digit2", Key::Digit2),
+    ("Digit3", Key::Digit3),
+    ("Digit4", Key::Digit4),
+    ("Digit5", Key::Digit5),
+    ("Digit6", Key::Digit6),
+    ("Digit7", Key::Digit7),
+    ("Digit8", Key::Digit8),
+    ("Digit9", Key::Digit9),
+    ("Equal", Key::Equal),
+    ("IntlBackslash", Key::IntlBackslash),
+    ("IntlRo", Key::IntlRo),
+    ("IntlYen", Key::IntlYen),
+    ("KeyA", Key::A),
+    ("KeyB", Key::B),
+    ("KeyC", Key::C),
+    ("KeyD", Key::D),
+    ("KeyE", Key::E),
+    ("KeyF", Key::F),
+    ("KeyG", Key::G),
+    ("KeyH", Key::H),
+    ("KeyI", Key::I),
+    ("KeyJ", Key::J),
+    ("KeyK", Key::K),
+    ("KeyL", Key::L),
+    ("KeyM", Key::M),
+    ("KeyN", Key::N),
+    ("KeyO", Key::O),
+    ("KeyP", Key::P),
+    ("KeyQ", Key::Q),
+    ("KeyR", Key::R),
+    ("KeyS", Key::S),
+    ("KeyT", Key::T),
+    ("KeyU", Key::U),
+    ("KeyV", Key::V),
+    ("KeyW", Key::W),
+    ("KeyX", Key::X),
+    ("KeyY", Key::Y),
+    ("KeyZ", Key::Z),
+    ("Minus", Key::Minus),
+    ("Period", Key::Period),
+    ("Quote", Key::Quote),
+    ("Semicolon", Key::Semicolon),
+    ("Slash", Key::Slash),
+    // Functional Keys § 3.1.2
+    ("AltLeft", Key::AltLeft),
+    ("AltRight", Key::AltRight),
+    ("Backspace", Key::Backspace),
+    ("CapsLock", Key::CapsLock),
+    ("ContextMenu", Key::ContextMenu),
+    ("ControlLeft", Key::ControlLeft),
+    ("ControlRight", Key::ControlRight),
+    ("Enter", Key::Enter),
+    ("MetaLeft", Key::MetaLeft),
+    ("MetaRight", Key::MetaRight),
+    ("ShiftLeft", Key::ShiftLeft),
+    ("ShiftRight", Key::ShiftRight),
+    ("Space", Key::Space),
+    ("Tab", Key::Tab),
+    ("Convert", Key::Convert),
+    ("KanaMode", Key::KanaMode),
+    ("NonConvert", Key::NonConvert),
+    // Control Pad Section § 3.2
+    ("Delete", Key::Delete),
+    ("End", Key::End),
+    ("Help", Key::Help),
+    ("Home", Key::Home),
+    ("Insert", Key::Insert),
+    ("PageDown", Key::PageDown),
+    ("PageUp", Key::PageUp),
+    // Arrow Pad Section § 3.3
+    ("ArrowDown", Key::ArrowDown),
+    ("ArrowLeft", Key::ArrowLeft),
+    ("ArrowRight", Key::ArrowRight),
+    ("ArrowUp", Key::ArrowUp),
+    // Numpad Section § 3.4
+    ("NumLock", Key::NumLock),
+    ("Numpad0", Key::Numpad0),
+    ("Numpad1", Key::Numpad1),
+    ("Numpad2", Key::Numpad2),
+    ("Numpad3", Key::Numpad3),
+    ("Numpad4", Key::Numpad4),
+    ("Numpad5", Key::Numpad5),
+    ("Numpad6", Key::Numpad6),
+    ("Numpad7", Key::Numpad7),
+    ("Numpad8", Key::Numpad8),
+    ("Numpad9", Key::Numpad9),
+    ("NumpadAdd", Key::NumpadAdd),
+    ("NumpadBackspace", Key::NumpadBackspace),
+    ("NumpadClear", Key::NumpadClear),
+    ("NumpadClearEntry", Key::NumpadClearEntry),
+    ("NumpadComma", Key::NumpadComma),
+    ("NumpadDecimal", Key::NumpadDecimal),
+    ("NumpadDivide", Key::NumpadDivide),
+    ("NumpadEnter", Key::NumpadEnter),
+    ("NumpadEqual", Key::NumpadEqual),
+    ("NumpadMemoryAdd", Key::NumpadMemoryAdd),
+    ("NumpadMemoryClear", Key::NumpadMemoryClear),
+    ("NumpadMemoryRecall", Key::NumpadMemoryRecall),
+    ("NumpadMemoryStore", Key::NumpadMemoryStore),
+    ("NumpadMemorySubtract", Key::NumpadMemorySubtract),
+    ("NumpadMultiply", Key::NumpadMultiply),
+    ("NumpadParenLeft", Key::NumpadParenLeft),
+    ("NumpadParenRight", Key::NumpadParenRight),
+    ("NumpadSubtract", Key::NumpadSubtract),
+    ("NumpadSeparator", Key::NumpadSeparator),
+    ("NumpadUp", Key::NumpadUp),
+    ("NumpadDown", Key::NumpadDown),
+    ("NumpadRight", Key::NumpadRight),
+    ("NumpadLeft", Key::NumpadLeft),
+    ("NumpadBegin", Key::NumpadBegin),
+    ("NumpadHome", Key::NumpadHome),
+    ("NumpadEnd", Key::NumpadEnd),
+    ("NumpadInsert", Key::NumpadInsert),
+    ("NumpadDelete", Key::NumpadDelete),
+    ("NumpadPageUp", Key::NumpadPageUp),
+    ("NumpadPageDown", Key::NumpadPageDown),
+    // Function Section § 3.5
+    ("Escape", Key::Escape),
+    ("F1", Key::F1),
+    ("F2", Key::F2),
+    ("F3", Key::F3),
+    ("F4", Key::F4),
+    ("F5", Key::F5),
+    ("F6", Key::F6),
+    ("F7", Key::F7),
+    ("F8", Key::F8),
+    ("F9", Key::F9),
+    ("F10", Key::F10),
+    ("F11", Key::F11),
+    ("F12", Key::F12),
+    ("F13", Key::F13),
+    ("F14", Key::F14),
+    ("F15", Key::F15),
+    ("F16", Key::F16),
+    ("F17", Key::F17),
+    ("F18", Key::F18),
+    ("F19", Key::F19),
+    ("F20", Key::F20),
+    ("F21", Key::F21),
+    ("F22", Key::F22),
+    ("F23", Key::F23),
+    ("F24", Key::F24),
+    ("F25", Key::F25),
+    ("F26", Key::F26),
+    ("F27", Key::F27),
+    ("F28", Key::F28),
+    ("F29", Key::F29),
+    ("F30", Key::F30),
+    ("F31", Key::F31),
+    ("F32", Key::F32),
+    ("F33", Key::F33),
+    ("F34", Key::F34),
+    ("F35", Key::F35),
+    ("Fn", Key::Fn),
+    ("FnLock", Key::FnLock),
+    ("PrintScreen", Key::PrintScreen),
+    ("ScrollLock", Key::ScrollLock),
+    ("Pause", Key::Pause),
+    // Media Keys § 3.6
+    ("BrowserBack", Key::BrowserBack),
+    ("BrowserFavorites", Key::BrowserFavorites),
+    ("BrowserForward", Key::BrowserForward),
+    ("BrowserHome", Key::BrowserHome),
+    ("BrowserRefresh", Key::BrowserRefresh),
+    ("BrowserSearch", Key::BrowserSearch),
+    ("BrowserStop", Key::BrowserStop),
+    ("Eject", Key::Eject),
+    ("LaunchApp1", Key::LaunchApp1),
+    ("LaunchApp2", Key::LaunchApp2),
+    ("LaunchMail", Key::LaunchMail),
+    ("MediaPlayPause", Key::MediaPlayPause),
+    ("MediaSelect", Key::MediaSelect),
+    ("MediaStop", Key::MediaStop),
+    ("MediaTrackNext", Key::MediaTrackNext),
+    ("MediaTrackPrevious", Key::MediaTrackPrevious),
+    ("Power", Key::Power),
+    ("Sleep", Key::Sleep),
+    ("AudioVolumeDown", Key::AudioVolumeDown),
+    ("AudioVolumeMute", Key::AudioVolumeMute),
+    ("AudioVolumeUp", Key::AudioVolumeUp),
+    ("WakeUp", Key::WakeUp),
+    // Legacy, Non-standard, and Special Keys § 3.7
+    ("Copy", Key::Copy),
+    ("Cut", Key::Cut),
+    ("Paste", Key::Paste),
+];
+
+/// A `key` request, checked: what the key encoder gets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub key: Key,
@@ -38,18 +541,9 @@ pub struct Spec {
 
 /// Ghostty's key enum is named by W3C `KeyboardEvent.code` values (src/input/key.zig), the
 /// letter keys as `A`..`Z` where the W3C says `KeyA`..`KeyZ`; this is that table by W3C name.
-fn by_code() -> &'static HashMap<String, Key> {
-    static TABLE: OnceLock<HashMap<String, Key>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        (1..1024)
-            .filter_map(|i| Key::try_from(i).ok())
-            .map(|k| {
-                let name = format!("{k:?}");
-                let w3c = if name.len() == 1 { format!("Key{name}") } else { name };
-                (w3c, k)
-            })
-            .collect()
-    })
+fn by_code() -> &'static HashMap<&'static str, Key> {
+    static TABLE: OnceLock<HashMap<&'static str, Key>> = OnceLock::new();
+    TABLE.get_or_init(|| W3C_KEYS.iter().copied().collect())
 }
 
 /// Ghostty's `Key.codepoint()` (src/input/key.zig `codepoint_map`): the character a key makes on
@@ -186,7 +680,7 @@ fn keypad_navigation(physical: Key, logical: &str) -> Option<Key> {
     })
 }
 
-/// W3C modifier key names (UI Events KeyboardEvent key values, "Modifier keys") → libghostty's.
+/// W3C modifier key names (UI Events KeyboardEvent key values, "Modifier keys") → [`Mods`].
 /// The ones a terminal has no bit for (`AltGraph`, `Fn`, the lock keys but Caps and Num) are
 /// accepted and dropped: they only ever shaped `text`, which the client resolved.
 pub(crate) fn modifier(name: &str) -> Result<Mods, String> {
@@ -206,9 +700,9 @@ pub(crate) fn modifier(name: &str) -> Result<Mods, String> {
     })
 }
 
-/// Checks a `key` request and works out what libghostty's event needs that the W3C event
-/// doesn't carry directly: the physical key when `code` is missing, the unshifted character and
-/// the consumed modifiers. Errors are `(code, message)` for the reply.
+/// Checks a `key` request and works out what the key encoder needs that the W3C event doesn't
+/// carry directly: the physical key when `code` is missing, the unshifted character and the
+/// consumed modifiers. Errors are `(code, message)` for the reply.
 pub fn spec(k: &WireKey) -> Result<Spec, (&'static str, String)> {
     let bad = |m: String| (code::BAD_REQUEST, m);
     if k.text.len() > TEXT_MAX {
@@ -289,143 +783,729 @@ pub fn spec(k: &WireKey) -> Result<Spec, (&'static str, String)> {
     Ok(Spec { key, mods, consumed, text, unshifted, action, option_as_alt })
 }
 
-/// One terminal's key encoder and the event it reuses, on its owner thread.
-pub struct Keyboard {
-    enc: Encoder<'static>,
-    ev: Event<'static>,
-}
+/// One terminal's key encoder, on its owner thread.
+#[derive(Debug, Default)]
+pub struct Keyboard;
 
 impl Keyboard {
     pub fn new() -> Result<Self, String> {
-        Ok(Self {
-            enc: Encoder::new().map_err(|e| format!("key encoder: {e}"))?,
-            ev: Event::new().map_err(|e| format!("key event: {e}"))?,
-        })
+        Ok(Self)
     }
 
     /// The bytes `s` is in `term`'s current modes (empty: it encodes to nothing, as a bare
     /// modifier or a release does outside Kitty's event reporting).
     ///
-    /// Alt as a character modifier (`s.option_as_alt` false) is Ghostty's `macos-option-as-alt =
-    /// false`, on every daemon platform. libghostty reads that option only when it is built for
-    /// macOS (key_encode.zig tests the target at compile time), so termd pins it true everywhere
-    /// and makes false's three differences itself, around the same encoder: no ESC prefix for Alt
-    /// (mode 1036 off for the event), modifyOtherKeys not counting Alt (the event encoded without
-    /// it), and Kitty's associated text kept with Alt held ([`associate_text`]).
-    pub fn encode(&mut self, term: &Terminal<'_, '_>, s: &Spec) -> Result<Vec<u8>, String> {
-        self.enc.set_options_from_terminal(term).set_macos_option_as_alt(OptionAsAlt::True);
-        let (kitty, modify_other_keys) = self.modes(term)?;
-        let alt_esc_prefix = term.mode(VtMode::ALT_ESC_PREFIX).unwrap_or(true);
-        if let Some(bytes) = legacy_chord(s, alt_esc_prefix)
-            && kitty == KittyKeyFlags::DISABLED
-            && !modify_other_keys
+    /// Alt as a character modifier (`s.option_as_alt` false) follows Ghostty's
+    /// `macos-option-as-alt = false` on every daemon platform: no ESC prefix for Alt,
+    /// modifyOtherKeys ignores Alt, and Kitty's associated text (flag 16) is kept with Alt held.
+    pub fn encode(&mut self, term: &Terminal, s: &Spec) -> Result<Vec<u8>, String> {
+        let opts = KeyEncodeOptions::from_terminal(term, s.option_as_alt);
+        if opts.kitty_flags == 0
+            && !opts.modify_other_keys_state_2
+            && let Some(bytes) = legacy_chord(s, opts.alt_esc_prefix)
         {
             return Ok(bytes);
         }
-        if s.option_as_alt || !s.mods.contains(Mods::ALT) {
-            return self.encode_event(s);
-        }
-        if kitty != KittyKeyFlags::DISABLED {
-            let mut out = self.encode_event(s)?;
-            if kitty.contains(KittyKeyFlags::REPORT_ASSOCIATED) {
-                associate_text(&mut out, s);
-            }
-            return Ok(out);
-        }
-        self.enc.set_alt_esc_prefix(false);
-        // modifyOtherKeys 2 reads a one-character key's modifiers without Alt (key_encode.zig,
-        // `legacy`); taking Alt off the event changes nothing else on the way there for a key that
-        // isn't a function or keypad key (only they have PC-style sequences, which come first).
-        if modify_other_keys && s.text.as_deref().and_then(one_char).is_some() && !is_keypad(s.key) {
-            let bare = Spec { mods: s.mods - Mods::ALT, consumed: s.consumed - Mods::ALT, ..s.clone() };
-            return self.encode_event(&bare);
-        }
-        self.encode_event(s)
-    }
-
-    fn encode_event(&mut self, s: &Spec) -> Result<Vec<u8>, String> {
-        self.ev
-            .set_action(s.action)
-            .set_key(s.key)
-            .set_mods(s.mods)
-            .set_consumed_mods(s.consumed)
-            .set_composing(false)
-            .set_utf8(s.text.clone())
-            .set_unshifted_codepoint(s.unshifted.unwrap_or('\0'));
         let mut out = Vec::new();
-        self.enc.encode_to_vec(&self.ev, &mut out).map_err(|e| format!("key encoding: {e}"))?;
+        if opts.kitty_flags != 0 {
+            encode_kitty(&mut out, s, opts);
+        } else {
+            encode_legacy(&mut out, s, opts);
+        }
         Ok(out)
     }
+}
 
-    /// The keyboard modes the program asked for: its Kitty flags, and (with none) whether
-    /// modifyOtherKeys state 2 is on. libghostty has no getter for modifyOtherKeys; the encoder,
-    /// set from the terminal just now, answers it: Ctrl+P is `0x10` unless state 2 is on
-    /// (`CSI 27;5;112~`).
-    fn modes(&mut self, term: &Terminal<'_, '_>) -> Result<(KittyKeyFlags, bool), String> {
-        let kitty = term.kitty_keyboard_flags().map_err(|e| format!("kitty keyboard flags: {e}"))?;
-        if kitty != KittyKeyFlags::DISABLED {
-            return Ok((kitty, false));
+const KITTY_REPORT_EVENTS: u8 = 1 << 1;
+const KITTY_REPORT_ALTERNATES: u8 = 1 << 2;
+const KITTY_REPORT_ALL: u8 = 1 << 3;
+const KITTY_REPORT_ASSOCIATED: u8 = 1 << 4;
+
+#[derive(Clone, Copy, Debug)]
+struct KeyEncodeOptions {
+    cursor_key_application: bool,
+    keypad_key_application: bool,
+    backarrow_key_mode: bool,
+    ignore_keypad_with_numlock: bool,
+    alt_esc_prefix: bool,
+    modify_other_keys_state_2: bool,
+    kitty_flags: u8,
+    option_as_alt: bool,
+}
+
+impl KeyEncodeOptions {
+    fn from_terminal(term: &Terminal, option_as_alt: bool) -> Self {
+        Self {
+            cursor_key_application: term.modes.get(VtMode::CursorKeys),
+            keypad_key_application: term.modes.get(VtMode::KeypadKeys),
+            backarrow_key_mode: term.modes.get(VtMode::BackarrowKey),
+            ignore_keypad_with_numlock: term.modes.get(VtMode::IgnoreKeypadWithNumlock),
+            alt_esc_prefix: term.modes.get(VtMode::AltEscPrefix),
+            modify_other_keys_state_2: term.modify_other_keys >= 2,
+            kitty_flags: term.kitty_flags(),
+            option_as_alt,
         }
-        let probe = Spec {
-            key: Key::P,
-            mods: Mods::CTRL,
-            consumed: Mods::empty(),
-            text: Some("p".into()),
-            unshifted: Some('p'),
-            action: Action::Press,
-            option_as_alt: true,
-        };
-        Ok((kitty, self.encode_event(&probe)? != [0x10]))
     }
 }
 
-/// Kitty's associated text (flag 16) for an event whose Alt is Option, the character modifier:
-/// Ghostty's encoder leaves it out whenever Alt is held, unless `macos-option-as-alt` is false
-/// (`alt_prevents_text`), and keeps it out for Control and Super either way. `out` is the
-/// encoder's sequence for the event; when it is a `CSI … u` (not the bare text it sends for an
-/// unmodified key), the text goes last as Ghostty writes it: `;` and the code points, `:` between,
-/// control characters skipped. Alt held means the modifier field is there, so one `;`.
-fn associate_text(out: &mut Vec<u8>, s: &Spec) {
-    if s.action == Action::Release || s.mods.intersects(Mods::CTRL | Mods::SUPER) {
-        return;
-    }
-    let Some(text) = &s.text else { return };
-    if !(out.starts_with(b"\x1b[") && out.last() == Some(&b'u')) {
-        return;
-    }
-    let cps: Vec<String> = text.chars().filter(|c| !c.is_control()).map(|c| u32::from(c).to_string()).collect();
-    if cps.is_empty() {
-        return;
-    }
-    out.pop();
-    out.push(b';');
-    out.extend_from_slice(cps.join(":").as_bytes());
-    out.push(b'u');
+/// ASCII control check matching Ghostty `key_encode.zig` (`isControl`).
+const fn is_ascii_control(cp: u32) -> bool {
+    cp < 0x20 || cp == 0x7f
 }
 
-/// A keypad key that types: it has PC-style sequences (keypad application mode,
-/// function_keys.zig) that libghostty matches before modifyOtherKeys.
-fn is_keypad(k: Key) -> bool {
+/// True when `s` is a single ASCII control byte (`key_encode.zig`, `isControlUtf8`).
+fn is_control_utf8(s: &str) -> bool {
+    s.len() == 1 && is_ascii_control(u32::from(s.as_bytes()[0]))
+}
+
+#[derive(Clone, Copy)]
+struct KittyEntry {
+    code: u32,
+    final_byte: u8,
+    modifier: bool,
+}
+
+/// Functional key table for the Kitty keyboard protocol (`vendor/ghostty/src/input/kitty.zig`).
+const fn kitty_entry(k: Key) -> Option<KittyEntry> {
     use Key::*;
-    matches!(
-        k,
-        Numpad0
-            | Numpad1
-            | Numpad2
-            | Numpad3
-            | Numpad4
-            | Numpad5
-            | Numpad6
-            | Numpad7
-            | Numpad8
-            | Numpad9
-            | NumpadDecimal
-            | NumpadDivide
-            | NumpadMultiply
-            | NumpadSubtract
-            | NumpadAdd
-            | NumpadEnter
-    )
+    let (code, final_byte, modifier) = match k {
+        Escape => (27, b'u', false),
+        Enter => (13, b'u', false),
+        Tab => (9, b'u', false),
+        Backspace => (127, b'u', false),
+        Insert => (2, b'~', false),
+        Delete => (3, b'~', false),
+        ArrowLeft => (1, b'D', false),
+        ArrowRight => (1, b'C', false),
+        ArrowUp => (1, b'A', false),
+        ArrowDown => (1, b'B', false),
+        PageUp => (5, b'~', false),
+        PageDown => (6, b'~', false),
+        Home => (1, b'H', false),
+        End => (1, b'F', false),
+        CapsLock => (57358, b'u', true),
+        ScrollLock => (57359, b'u', false),
+        NumLock => (57360, b'u', true),
+        PrintScreen => (57361, b'u', false),
+        Pause => (57362, b'u', false),
+        F1 => (1, b'P', false),
+        F2 => (1, b'Q', false),
+        F3 => (13, b'~', false),
+        F4 => (1, b'S', false),
+        F5 => (15, b'~', false),
+        F6 => (17, b'~', false),
+        F7 => (18, b'~', false),
+        F8 => (19, b'~', false),
+        F9 => (20, b'~', false),
+        F10 => (21, b'~', false),
+        F11 => (23, b'~', false),
+        F12 => (24, b'~', false),
+        F13 => (57376, b'u', false),
+        F14 => (57377, b'u', false),
+        F15 => (57378, b'u', false),
+        F16 => (57379, b'u', false),
+        F17 => (57380, b'u', false),
+        F18 => (57381, b'u', false),
+        F19 => (57382, b'u', false),
+        F20 => (57383, b'u', false),
+        F21 => (57384, b'u', false),
+        F22 => (57385, b'u', false),
+        F23 => (57386, b'u', false),
+        F24 => (57387, b'u', false),
+        F25 => (57388, b'u', false),
+        F26 => (57389, b'u', false),
+        F27 => (57390, b'u', false),
+        F28 => (57391, b'u', false),
+        F29 => (57392, b'u', false),
+        F30 => (57393, b'u', false),
+        F31 => (57394, b'u', false),
+        F32 => (57395, b'u', false),
+        F33 => (57396, b'u', false),
+        F34 => (57397, b'u', false),
+        F35 => (57398, b'u', false),
+        Numpad0 => (57399, b'u', false),
+        Numpad1 => (57400, b'u', false),
+        Numpad2 => (57401, b'u', false),
+        Numpad3 => (57402, b'u', false),
+        Numpad4 => (57403, b'u', false),
+        Numpad5 => (57404, b'u', false),
+        Numpad6 => (57405, b'u', false),
+        Numpad7 => (57406, b'u', false),
+        Numpad8 => (57407, b'u', false),
+        Numpad9 => (57408, b'u', false),
+        NumpadDecimal => (57409, b'u', false),
+        NumpadDivide => (57410, b'u', false),
+        NumpadMultiply => (57411, b'u', false),
+        NumpadSubtract => (57412, b'u', false),
+        NumpadAdd => (57413, b'u', false),
+        NumpadEnter => (57414, b'u', false),
+        NumpadEqual => (57415, b'u', false),
+        NumpadSeparator => (57416, b'u', false),
+        NumpadLeft => (57417, b'u', false),
+        NumpadRight => (57418, b'u', false),
+        NumpadUp => (57419, b'u', false),
+        NumpadDown => (57420, b'u', false),
+        NumpadPageUp => (57421, b'u', false),
+        NumpadPageDown => (57422, b'u', false),
+        NumpadHome => (57423, b'u', false),
+        NumpadEnd => (57424, b'u', false),
+        NumpadInsert => (57425, b'u', false),
+        NumpadDelete => (57426, b'u', false),
+        NumpadBegin => (57427, b'u', false),
+        ShiftLeft => (57441, b'u', true),
+        ShiftRight => (57447, b'u', true),
+        ControlLeft => (57442, b'u', true),
+        ControlRight => (57448, b'u', true),
+        MetaLeft => (57444, b'u', true),
+        MetaRight => (57450, b'u', true),
+        AltLeft => (57443, b'u', true),
+        AltRight => (57449, b'u', true),
+        _ => return None,
+    };
+    Some(KittyEntry { code, final_byte, modifier })
+}
+
+fn push_decimal(out: &mut Vec<u8>, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Kitty keyboard protocol encoding (`vendor/ghostty/src/input/key_encode.zig`, `kitty`).
+fn encode_kitty(out: &mut Vec<u8>, s: &Spec, opts: KeyEncodeOptions) {
+    let report_events = (opts.kitty_flags & KITTY_REPORT_EVENTS) != 0;
+    let report_alternates = (opts.kitty_flags & KITTY_REPORT_ALTERNATES) != 0;
+    let report_all = (opts.kitty_flags & KITTY_REPORT_ALL) != 0;
+    let report_associated = (opts.kitty_flags & KITTY_REPORT_ASSOCIATED) != 0;
+
+    if s.action == Action::Release {
+        if !report_events {
+            return;
+        }
+        if !report_all && matches!(s.key, Key::Enter | Key::Backspace | Key::Tab) {
+            return;
+        }
+    }
+
+    let utf8 = s.text.as_deref().unwrap_or("");
+    let all_mods = s.mods;
+    let effective_mods = if utf8.is_empty() { s.mods } else { s.mods - s.consumed };
+    let binding_mods = effective_mods.binding();
+
+    let entry = kitty_entry(s.key).or_else(|| {
+        s.unshifted.filter(|&c| c != '\0').map(|c| KittyEntry { code: u32::from(c), final_byte: b'u', modifier: false })
+    });
+
+    // IME confirmation / dead-key commit text on Enter/Backspace.
+    if !utf8.is_empty() && !is_control_utf8(utf8) {
+        match s.key {
+            Key::Backspace => return,
+            Key::Enter => {
+                out.extend_from_slice(utf8.as_bytes());
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if !report_all {
+        if binding_mods.is_empty() {
+            match s.key {
+                Key::Enter => {
+                    out.push(b'\r');
+                    return;
+                }
+                Key::Tab => {
+                    out.push(b'\t');
+                    return;
+                }
+                Key::Backspace => {
+                    out.push(0x7f);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !utf8.is_empty()
+            && binding_mods.is_empty()
+            && s.action != Action::Release
+            && !utf8.chars().any(|c| is_ascii_control(u32::from(c)))
+        {
+            out.extend_from_slice(utf8.as_bytes());
+            return;
+        }
+    }
+
+    let Some(entry) = entry else {
+        if s.action == Action::Release || utf8.is_empty() {
+            return;
+        }
+        out.extend_from_slice(utf8.as_bytes());
+        return;
+    };
+
+    if entry.modifier && !report_all {
+        return;
+    }
+
+    let event_type: Option<u8> = if report_events {
+        Some(match s.action {
+            Action::Press => 1,
+            Action::Repeat => 2,
+            Action::Release => 3,
+        })
+    } else {
+        None
+    };
+
+    let mut alternates: [Option<u32>; 2] = [None, None];
+    if report_alternates && !is_ascii_control(entry.code) {
+        let mut chars = utf8.chars();
+        if let Some(cp1) = chars.next() {
+            let cp1 = u32::from(cp1);
+            if cp1 != entry.code && all_mods.contains(Mods::SHIFT) {
+                alternates[0] = Some(cp1);
+            }
+            let has_cp2 = chars.next().is_some();
+            if let Some(base) = us_char(s.key).map(u32::from)
+                && base != entry.code
+                && cp1 != base
+                && !has_cp2
+            {
+                alternates[1] = Some(base);
+            }
+        } else if let Some(base) = us_char(s.key).map(u32::from)
+            && base != entry.code
+        {
+            alternates[1] = Some(base);
+        }
+    }
+
+    let associated_text = if report_associated && event_type != Some(3) {
+        let prevents_text = (all_mods.contains(Mods::ALT) && opts.option_as_alt)
+            || all_mods.contains(Mods::CTRL)
+            || all_mods.contains(Mods::SUPER);
+        if prevents_text { "" } else { utf8 }
+    } else {
+        ""
+    };
+
+    let mods_num = u32::from(all_mods.kitty_seq_int());
+    if entry.final_byte == b'u' || entry.final_byte == b'~' {
+        out.extend_from_slice(b"\x1b[");
+        push_decimal(out, entry.code);
+        if let Some(shifted) = alternates[0] {
+            out.push(b':');
+            push_decimal(out, shifted);
+        }
+        if let Some(base) = alternates[1] {
+            if alternates[0].is_none() {
+                out.push(b':');
+            }
+            out.push(b':');
+            push_decimal(out, base);
+        }
+
+        let mut emit_prior = false;
+        if let Some(ev) = event_type
+            && ev != 1
+        {
+            out.push(b';');
+            push_decimal(out, mods_num);
+            out.push(b':');
+            push_decimal(out, u32::from(ev));
+            emit_prior = true;
+        } else if mods_num > 1 {
+            out.push(b';');
+            push_decimal(out, mods_num);
+            emit_prior = true;
+        }
+
+        if !associated_text.is_empty() {
+            let mut count = 0usize;
+            for c in associated_text.chars() {
+                let cp = u32::from(c);
+                if is_ascii_control(cp) {
+                    continue;
+                }
+                if count == 0 {
+                    if !emit_prior {
+                        out.push(b';');
+                    }
+                    out.push(b';');
+                } else {
+                    out.push(b':');
+                }
+                push_decimal(out, cp);
+                count += 1;
+            }
+        }
+        out.push(entry.final_byte);
+    } else if let Some(ev) = event_type {
+        out.extend_from_slice(b"\x1b[1;");
+        push_decimal(out, mods_num);
+        out.push(b':');
+        push_decimal(out, u32::from(ev));
+        out.push(entry.final_byte);
+    } else if mods_num > 1 {
+        out.extend_from_slice(b"\x1b[1;");
+        push_decimal(out, mods_num);
+        out.push(entry.final_byte);
+    } else {
+        out.extend_from_slice(&[0x1b, b'[', entry.final_byte]);
+    }
+}
+
+/// Legacy encoding: PC-style function keys, xterm `modifyOtherKeys` mode 2, C0 control chords,
+/// fixterms CSI u, and Alt ESC prefixing (`vendor/ghostty/src/input/key_encode.zig`, `legacy`).
+fn encode_legacy(out: &mut Vec<u8>, s: &Spec, opts: KeyEncodeOptions) {
+    if !matches!(s.action, Action::Press | Action::Repeat) {
+        return;
+    }
+
+    let utf8 = s.text.as_deref().unwrap_or("");
+    let all_mods = s.mods;
+    let effective_mods = if utf8.is_empty() { s.mods } else { s.mods - s.consumed };
+    let binding_mods = effective_mods.binding();
+
+    if let Some(seq) = pc_style_function_key(s.key, all_mods, opts) {
+        let skip_pc_style = if !utf8.is_empty() && !is_control_utf8(utf8) {
+            match s.key {
+                Key::Backspace => return,
+                Key::Enter | Key::Escape => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !skip_pc_style {
+            out.extend_from_slice(&seq);
+            return;
+        }
+    }
+
+    if opts.modify_other_keys_state_2
+        && let Some(cp) = one_char(utf8)
+    {
+        let mut mods = all_mods.binding();
+        if !opts.option_as_alt {
+            mods -= Mods::ALT;
+        }
+        if !mods.is_empty() {
+            let cp_u32 = u32::from(cp);
+            let should_modify = (0x40..=0x7f).contains(&cp_u32) || !(mods - Mods::SHIFT).is_empty() || cp == ' ';
+            if should_modify {
+                let code = mods.xterm_code();
+                out.extend_from_slice(b"\x1b[27;");
+                push_decimal(out, u32::from(code));
+                out.push(b';');
+                push_decimal(out, cp_u32);
+                out.push(b'~');
+                return;
+            }
+        }
+    }
+
+    if let Some(ch) = ctrl_seq(s.key, utf8, s.unshifted, all_mods) {
+        if binding_mods.contains(Mods::ALT) {
+            out.push(0x1b);
+        }
+        out.push(ch);
+        return;
+    }
+
+    if utf8.is_empty() {
+        legacy_alt_prefix(out, s, binding_mods, opts);
+        return;
+    }
+
+    if all_mods.contains(Mods::CTRL)
+        && let Some(mut ch) = one_char(utf8)
+    {
+        let mut shift = all_mods.contains(Mods::SHIFT);
+        let alt = all_mods.contains(Mods::ALT);
+        if ch.is_ascii_uppercase() && shift {
+            ch = ch.to_ascii_lowercase();
+        }
+        if s.unshifted != Some(ch) {
+            shift = false;
+        }
+        let seq_int = 1 + u32::from(shift) + (u32::from(alt) << 1) + 4;
+        out.extend_from_slice(b"\x1b[");
+        push_decimal(out, u32::from(ch));
+        out.push(b';');
+        push_decimal(out, seq_int);
+        out.push(b'u');
+        return;
+    }
+
+    if legacy_alt_prefix(out, s, binding_mods, opts) {
+        return;
+    }
+
+    out.extend_from_slice(utf8.as_bytes());
+}
+
+fn legacy_alt_prefix(out: &mut Vec<u8>, s: &Spec, binding_mods: Mods, opts: KeyEncodeOptions) -> bool {
+    if !binding_mods.contains(Mods::ALT) || !opts.alt_esc_prefix || !opts.option_as_alt {
+        return false;
+    }
+    let utf8 = s.text.as_deref().unwrap_or("");
+    if !utf8.is_empty() {
+        out.push(0x1b);
+        out.extend_from_slice(utf8.as_bytes());
+        return true;
+    }
+    if let Some(u) = s.unshifted.filter(|&c| c != '\0') {
+        let mut buf = [0u8; 4];
+        out.push(0x1b);
+        out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
+        return true;
+    }
+    false
+}
+
+/// xterm PC-style function keys (`vendor/ghostty/src/input/function_keys.zig` + `key_encode.zig`).
+fn pc_style_function_key(key: Key, mods: Mods, opts: KeyEncodeOptions) -> Option<Vec<u8>> {
+    use Key::*;
+
+    let m = mods.binding();
+    let code = m.xterm_code();
+    let cursor_app = opts.cursor_key_application;
+    let keypad_app = !opts.ignore_keypad_with_numlock && opts.keypad_key_application;
+    let modify_other_keys_2 = opts.modify_other_keys_state_2;
+    let decbkm = opts.backarrow_key_mode;
+
+    // Cursor & keypad navigation keys.
+    let cursor_final = match key {
+        ArrowUp | NumpadUp => Some(b'A'),
+        ArrowDown | NumpadDown => Some(b'B'),
+        ArrowRight | NumpadRight => Some(b'C'),
+        ArrowLeft | NumpadLeft => Some(b'D'),
+        NumpadBegin => Some(b'E'),
+        Home | NumpadHome => Some(b'H'),
+        End | NumpadEnd => Some(b'F'),
+        _ => None,
+    };
+    if let Some(ch) = cursor_final {
+        return Some(if !m.is_empty() {
+            format!("\x1b[1;{code}{}", ch as char).into_bytes()
+        } else if cursor_app {
+            vec![0x1b, b'O', ch]
+        } else {
+            vec![0x1b, b'[', ch]
+        });
+    }
+
+    // Tilde-terminated function & control-pad keys.
+    let tilde_num: Option<u8> = match key {
+        Insert | NumpadInsert => Some(2),
+        Delete | NumpadDelete => Some(3),
+        PageUp | NumpadPageUp => Some(5),
+        PageDown | NumpadPageDown => Some(6),
+        F5 => Some(15),
+        F6 => Some(17),
+        F7 => Some(18),
+        F8 => Some(19),
+        F9 => Some(20),
+        F10 => Some(21),
+        F11 => Some(23),
+        F12 => Some(24),
+        F13 => Some(25),
+        F14 => Some(26),
+        Help | F15 => Some(28),
+        ContextMenu | F16 => Some(29),
+        F17 => Some(31),
+        F18 => Some(32),
+        F19 => Some(33),
+        F20 => Some(34),
+        F21 => Some(42),
+        F22 => Some(43),
+        F23 => Some(44),
+        F24 => Some(45),
+        F25 => Some(46),
+        _ => None,
+    };
+    if let Some(num) = tilde_num {
+        return Some(if !m.is_empty() {
+            format!("\x1b[{num};{code}~").into_bytes()
+        } else {
+            format!("\x1b[{num}~").into_bytes()
+        });
+    }
+
+    // F1–F4 (F3 uses CSI 13;<mod>~ when modified to avoid colliding with CPR).
+    match key {
+        F1 => {
+            return Some(if !m.is_empty() { format!("\x1b[1;{code}P").into_bytes() } else { b"\x1bOP".to_vec() });
+        }
+        F2 => {
+            return Some(if !m.is_empty() { format!("\x1b[1;{code}Q").into_bytes() } else { b"\x1bOQ".to_vec() });
+        }
+        F3 => {
+            return Some(if !m.is_empty() { format!("\x1b[13;{code}~").into_bytes() } else { b"\x1bOR".to_vec() });
+        }
+        F4 => {
+            return Some(if !m.is_empty() { format!("\x1b[1;{code}S").into_bytes() } else { b"\x1bOS".to_vec() });
+        }
+        _ => {}
+    }
+
+    // Numeric / operator keypad keys.
+    let keypad_pair: Option<(u8, u8)> = match key {
+        Numpad0 => Some((b'p', b'0')),
+        Numpad1 => Some((b'q', b'1')),
+        Numpad2 => Some((b'r', b'2')),
+        Numpad3 => Some((b's', b'3')),
+        Numpad4 => Some((b't', b'4')),
+        Numpad5 => Some((b'u', b'5')),
+        Numpad6 => Some((b'v', b'6')),
+        Numpad7 => Some((b'w', b'7')),
+        Numpad8 => Some((b'x', b'8')),
+        Numpad9 => Some((b'y', b'9')),
+        NumpadDecimal => Some((b'n', b'.')),
+        NumpadDivide => Some((b'o', b'/')),
+        NumpadMultiply => Some((b'j', b'*')),
+        NumpadSubtract => Some((b'm', b'-')),
+        NumpadAdd => Some((b'k', b'+')),
+        NumpadEnter => Some((b'M', b'\r')),
+        _ => None,
+    };
+    if let Some((suffix, normal)) = keypad_pair {
+        return Some(if keypad_app {
+            if m.is_empty() { vec![0x1b, b'O', suffix] } else { format!("\x1bO{code}{}", suffix as char).into_bytes() }
+        } else {
+            vec![normal]
+        });
+    }
+
+    match key {
+        Backspace => {
+            if m.is_empty() {
+                Some(vec![if decbkm { 0x08 } else { 0x7f }])
+            } else if m == Mods::CTRL {
+                Some(vec![if decbkm { 0x7f } else { 0x08 }])
+            } else if modify_other_keys_2 {
+                Some(format!("\x1b[27;{code};127~").into_bytes())
+            } else {
+                let base = if m.contains(Mods::CTRL) { 0x08 } else { 0x7f };
+                Some(if m.contains(Mods::ALT) { vec![0x1b, base] } else { vec![base] })
+            }
+        }
+        Tab => {
+            if m.is_empty() {
+                Some(vec![b'\t'])
+            } else if m == Mods::SHIFT && !modify_other_keys_2 {
+                Some(b"\x1b[Z".to_vec())
+            } else if m == Mods::ALT && !modify_other_keys_2 {
+                Some(b"\x1b\t".to_vec())
+            } else {
+                Some(format!("\x1b[27;{code};9~").into_bytes())
+            }
+        }
+        Enter => {
+            if m.is_empty() {
+                Some(vec![b'\r'])
+            } else if m == Mods::ALT && !modify_other_keys_2 {
+                Some(b"\x1b\r".to_vec())
+            } else {
+                Some(format!("\x1b[27;{code};13~").into_bytes())
+            }
+        }
+        Escape => {
+            if m.is_empty() {
+                Some(vec![0x1b])
+            } else if m == Mods::ALT && !modify_other_keys_2 {
+                Some(b"\x1b\x1b".to_vec())
+            } else {
+                Some(format!("\x1b[27;{code};27~").into_bytes())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// C0 control byte translation (`vendor/ghostty/src/input/key_encode.zig`, `ctrlSeq`).
+fn ctrl_seq(logical_key: Key, utf8: &str, unshifted_codepoint: Option<char>, mods: Mods) -> Option<u8> {
+    if !mods.contains(Mods::CTRL) {
+        return None;
+    }
+
+    let mut unset_mods = mods.binding() - Mods::ALT;
+
+    let mut ch: u8 = if utf8.len() == 1 {
+        utf8.as_bytes()[0]
+    } else if let Some(cp) = us_char(logical_key)
+        && let Ok(byte) = u8::try_from(u32::from(cp))
+    {
+        if unset_mods != Mods::CTRL {
+            return None;
+        }
+        byte
+    } else {
+        return None;
+    };
+
+    if unset_mods.contains(Mods::SHIFT) && !ch.is_ascii_uppercase() && ch != b'@' {
+        unset_mods -= Mods::SHIFT;
+    }
+
+    if ch.is_ascii_uppercase()
+        && let Some(u) = unshifted_codepoint
+        && let Ok(byte) = u8::try_from(u32::from(u))
+    {
+        ch = byte;
+    }
+
+    if unset_mods != Mods::CTRL {
+        return None;
+    }
+
+    Some(match ch {
+        b' ' | b'2' | b'@' => 0,
+        b'/' | b'7' | b'_' => 31,
+        b'0' => 48,
+        b'1' => 49,
+        b'3' => 27,
+        b'4' | b'\\' => 28,
+        b'5' | b']' => 29,
+        b'6' | b'^' | b'~' => 30,
+        b'8' | b'?' => 127,
+        b'9' => 57,
+        b'a' => 1,
+        b'b' => 2,
+        b'c' => 3,
+        b'd' => 4,
+        b'e' => 5,
+        b'f' => 6,
+        b'g' => 7,
+        b'h' => 8,
+        b'j' => 10,
+        b'k' => 11,
+        b'l' => 12,
+        b'n' => 14,
+        b'o' => 15,
+        b'p' => 16,
+        b'q' => 17,
+        b'r' => 18,
+        b's' => 19,
+        b't' => 20,
+        b'u' => 21,
+        b'v' => 22,
+        b'w' => 23,
+        b'x' => 24,
+        b'y' => 25,
+        b'z' => 26,
+        _ => return None,
+    })
 }
 
 /// What a program that asked for no keyboard mode (no Kitty flags, no modifyOtherKeys) gets for
@@ -474,6 +1554,7 @@ fn legacy_chord(s: &Spec, alt_esc_prefix: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g3d_vt::Stream;
 
     fn w(code: &str, key: &str, mods: &[&str], text: &str) -> WireKey {
         WireKey {
@@ -489,8 +1570,9 @@ mod tests {
 
     /// Encodes `k` in a fresh terminal that has read `setup`.
     fn enc(setup: &[u8], k: &WireKey) -> Vec<u8> {
-        let mut t = Terminal::new(80, 24).unwrap();
-        t.vt_write(setup);
+        let mut t = Terminal::new(80, 24);
+        let mut s = Stream::new();
+        s.process(setup, &mut t);
         Keyboard::new().unwrap().encode(&t, &spec(k).unwrap()).unwrap()
     }
 
@@ -578,6 +1660,7 @@ mod tests {
         ] {
             assert_eq!(by_code().get(code), Some(&key), "{code}");
         }
+        assert_eq!(by_code().len(), W3C_KEYS.len(), "no duplicate W3C code names");
     }
 
     #[test]
@@ -696,6 +1779,31 @@ mod tests {
         assert_eq!(enc(b"", &left), b"\x1b[D");
         assert_eq!(enc(b"\x1b[?1h", &left), b"\x1bOD");
         assert_eq!(enc(b"\x1b[?1h", &w("ArrowLeft", "ArrowLeft", &["Alt"], "")), b"\x1b[1;3D");
+    }
+
+    #[test]
+    fn decbkm_deckpam_function_keys_and_kitty_alternates() {
+        // DECBKM (?67) swaps Backspace / Ctrl+Backspace in legacy/MOK2, ignored under Kitty.
+        assert_eq!(enc(b"\x1b[?67h", &w("Backspace", "Backspace", &[], "")), b"\x08");
+        assert_eq!(enc(b"\x1b[?67h\x1b[>4;2m", &w("Backspace", "Backspace", &["Control"], "")), b"\x7f");
+        assert_eq!(enc(b"\x1b[?67h\x1b[>1u", &w("Backspace", "Backspace", &[], "")), b"\x7f");
+
+        // DECKPAM (?66) requires ?1035l (ignore_keypad_with_numlock off) to emit ESC O sequences.
+        assert_eq!(enc(b"\x1b[?66h", &w("Numpad1", "1", &[], "1")), b"1");
+        assert_eq!(enc(b"\x1b[?66h\x1b[?1035l", &w("Numpad1", "1", &[], "1")), b"\x1bOq");
+        assert_eq!(enc(b"\x1b[?66h\x1b[?1035l", &w("Numpad1", "1", &["Control"], "1")), b"\x1bO5q");
+
+        // Function keys F1–F4 (including F3 modified as CSI 13;...~) and F5+.
+        assert_eq!(enc(b"", &w("F1", "F1", &[], "")), b"\x1bOP");
+        assert_eq!(enc(b"", &w("F1", "F1", &["Control"], "")), b"\x1b[1;5P");
+        assert_eq!(enc(b"", &w("F3", "F3", &[], "")), b"\x1bOR");
+        assert_eq!(enc(b"", &w("F3", "F3", &["Control"], "")), b"\x1b[13;5~");
+        assert_eq!(enc(b"", &w("F5", "F5", &["Control"], "")), b"\x1b[15;5~");
+
+        // Kitty alternates (flag 4): shifted + base layout key for non-US layout, and bare modifiers under report_all.
+        assert_eq!(enc(b"\x1b[>31u", &w("Semicolon", "Ч", &["Shift"], "Ч")), b"\x1b[1095:1063:59;2;1063u");
+        assert_eq!(enc(b"\x1b[>1u", &w("ShiftLeft", "Shift", &["Shift"], "")), b"");
+        assert_eq!(enc(b"\x1b[>9u", &w("ShiftLeft", "Shift", &["Shift"], "")), b"\x1b[57441;2u");
     }
 
     /// PROTOCOL.md's "What some keys become" table, cell for cell: the spec and the encoder can't

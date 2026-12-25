@@ -1,11 +1,3 @@
-# libghostty-vt builds from the verified release tarballs and Zig that `make vendor`
-# unpacks into vendor/ (gitignored; `make` does it, or run it once before a bare
-# `cargo build`): no build-time git fetch, no absolute paths here.
-[env]
-GHOSTTY_SOURCE_DIR = { value = "vendor/ghostty", relative = true }
-GHOSTTY_ZIG_SYSTEM_DIR = { value = "vendor/ghostty-deps", relative = true }
-ZIG = { value = "vendor/zig/zig", relative = true }
-
 [build]
-# The libghostty build is heavy; keep a cold build from taking the whole machine.
+# Keep parallel cold builds polite on shared workstations.
 jobs = 8

@@ -26,10 +26,10 @@ temporary directory.
   Hangul syllable partitions, and UAX #29 grapheme break rules; `g3d-vt` runs pure-Rust VT core
   unit tests (`parser`, `osc`, `sgr`, `modes`, `charsets`, `tabstops`, `cell_width`, `page`,
   `screen`, `terminal`, including DECRQSS security/selectors, geometric hyperlink GC, and reflow),
-  an in-process `libghostty-vt` 1.0.1 differential oracle (`tests/libghostty_oracle.rs`, covering
-  39 curated fixtures, 20,000 mixed random streams, 15,000 per-family streams, 2,000 extended-mode
-  streams, 200 chunk-split streams, PTY query replies including DECRQSS, and 400 multi-step random
-  resize/reflow sequences with mid-screen cursors, erases, `DECSC`/`DECRC`, `?7l`, and `?1049h`),
+  a 53-case pure-Rust frozen-golden suite (`tests/frozen_goldens.rs`, covering all 29 `vt-conf` +
+  10 `wall-replay` fixtures, curated op-family/query/SGR/OSC8/Unicode/DL streams, multi-step
+  resize/reflow sequences, 7-byte chunked feeding, VT formatter replay, and binary snapshot
+  roundtrips — certified 0-mismatch against `libghostty-vt 1.0.1` prior to Zig removal),
   and a thread-local `CountingAlloc` steady-state parse/alloc/reflow baseline
   (`tests/baseline_bench.rs`, asserting `Cell == 8 B`, `RowMeta == 16 B`, zero steady-state
   allocations across `plain`/`sgr`/`redraw`/`unicode`/`wrapflood` at both `sb=0` and full-ring
@@ -40,7 +40,7 @@ temporary directory.
   close-on-exec or without; a shared-memory object reads back what was written); the daemon tests
   each on a private socket (`CARGO_TARGET_TMPDIR`; process state and RSS read with `ps`, so they
   measure on macOS too):
-  repaints replayed into a fresh libghostty equal the live screen (primary and alternate, modes,
+  repaints replayed into a fresh `g3d-vt` viewer equal the live screen (primary and alternate, modes,
   cursor, title; and after a stream cut mid-CSI, mid-OSC, mid-DCS, or inside an open DEC 2026
   synchronized-update frame), one `INPUT` of 256 KiB reaching a raw program whole (past the kernel's PTY input
   queue), a subscribe cut mid-escape-sequence, the resize event's exact seq, queries
@@ -69,7 +69,7 @@ temporary directory.
   and synthesized releases on EOF/`SIGKILL`/takeover/cut — including failed and successful
   upgrades with a grab held, per-button `cut_released` across a failed upgrade, level-switch
   `?1000l` under `?1002` + `XTRESTORE` safety, tracking off+on in a single read (plus a fixed-seed
-  50k-case differential fuzz of `MouseResetScanner` against `libghostty-vt::Terminal::is_mouse_tracking`,
+  50k-case differential fuzz of `MouseResetScanner` against `g3d_vt::Terminal::is_mouse_tracking`,
   covering non-ground `0x9B` CSI and `0xA0..=0xFF` high bytes inside CSI params), real and
   synthesized releases accepted past `input_max`, and `EVENT role { role: "attach", reason: "upgrade" }` on cut — and 1.8 client compatibility), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a

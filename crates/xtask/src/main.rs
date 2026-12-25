@@ -1,11 +1,10 @@
 //! `xtask`: what this repository's `make` targets run, past calling cargo.
 //!
-//! `make` fills vendor/ ([`vendor`]), builds and installs binaries that name no machine path
-//! ([`release`]), and writes the notices that travel with them ([`notices`]).
+//! `make` builds and installs binaries that name no machine path ([`release`]), and writes the
+//! notices that travel with them ([`notices`]).
 
 mod notices;
 mod release;
-mod vendor;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -20,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Fill vendor/ with libghostty-vt's release and this host's Zig, each file verified.
+    /// No-op kept for Makefile/CI compatibility (g3d-termd builds 100% pure Rust with no vendor step).
     Vendor,
     /// Build g3d-termd and g3d (release), check that they name no path on this machine, and
     /// install them.
@@ -50,8 +49,8 @@ fn root() -> Result<PathBuf, String> {
 fn run(cmd: Cmd) -> Result<(), String> {
     let root = root()?;
     match cmd {
-        Cmd::Vendor => vendor::fill(&root),
-        Cmd::Install { bindir } => vendor::fill(&root).and_then(|()| release::install(&root, &bindir)),
+        Cmd::Vendor => Ok(()),
+        Cmd::Install { bindir } => release::install(&root, &bindir),
         Cmd::Notices { bindir, cargo_about } => {
             notices::write(&root, &cargo_about, &bindir.join(notices::NOTICES_FILE))
         }

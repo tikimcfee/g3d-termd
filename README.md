@@ -1,10 +1,9 @@
 # termd
 
 A terminal multiplexer daemon. `g3d-termd` owns each terminal's pseudo-terminal (PTY), its
-process tree and a [libghostty-vt](https://ghostty.org) emulator holding the terminal's screen
-and exact scrollback. It outlives the clients that drive it: they connect over a Unix socket to
-create terminals, type into them, watch them and take them over, and reconnect to find every
-terminal as it was.
+process tree and a pure-Rust `g3d-vt` emulator holding the terminal's screen and exact scrollback.
+It outlives the clients that drive it: they connect over a Unix socket to create terminals, type
+into them, watch them and take them over, and reconnect to find every terminal as it was.
 
 It runs as two processes: the **holder** (the shells' parent, keeper of their PTY descriptors and
 saved screens) and the **brain** (the emulators and the socket server). The brain can crash or be
@@ -17,10 +16,7 @@ Linux and macOS. One daemon per *namespace*; its socket is `termd-<ns>.sock` in
 
 ## Build and install
 
-Needs Rust 1.96 or newer, `make`, `curl` and `tar` (with xz). Nothing else: the first build
-fetches libghostty-vt's release tarballs and a pinned Zig into a per-user cache, checks each
-against a pinned SHA-256 and its minisign signature and unpacks them into
-`vendor/` (`crates/xtask`). Later builds and new checkouts fill from the cache.
+Needs Rust 1.96 or newer and `make` — 100% pure Rust, zero C or Zig toolchain.
 
 ```
 make                            # build g3d-termd + g3d, install into $G3D_BIN_DIR ($HOME/.local/bin)
@@ -78,12 +74,13 @@ types; nothing in it needs Rust, and the page has a short Python client.
 
 ```
 crates/
-  g3d-wire/     the protocol: frame codec, op/event types, the query filter (no I/O)
-  g3d-hold/     the holder: PTY fds, spawning, reaping, the screen store, brain supervision
-  g3d-termd/    the daemon binary: the holder's entry and the brain
-  g3d/          the client binary and library
-  xtask/        what `make` runs: fills vendor/ with libghostty-vt + Zig, verified; the
-                release build and install; the third-party notices
+  glyph-unicode/  zero-dependency UCD 15.1.0 display-width & UAX #29 grapheme tables
+  g3d-vt/         pure-Rust, zero-I/O VT emulator core (`#![forbid(unsafe_code)]`)
+  g3d-wire/       the protocol: frame codec, op/event types, the query filter (no I/O)
+  g3d-hold/       the holder: PTY fds, spawning, reaping, the screen store, brain supervision
+  g3d-termd/      the daemon binary: the holder's entry and the brain
+  g3d/            the client binary and library
+  xtask/          what `make` runs: the release build and install, and the third-party notices
 ```
 
 ## Licence

@@ -2838,10 +2838,12 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
     assert_eq!(ss.all_text(), st.all_text());
 
     // Stage 1: only `fast` has window room -> advances to baseline B1 (`R3_EDITED` + scroll 1 -> `R6`),
-    // while `slow` and `twin` remain at baseline B0 and window 0.
-    fast.frame_ack(h, 1).unwrap();
+    // while `slow` and `twin` remain at baseline B0 and window 0. Wait for bash's line-buffered
+    // `printf` (`...\r\n` then `R6`) to finish reaching the emulator before opening `fast`'s window.
     writeln!(gate_fd, "1").unwrap();
     gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "sameflush", "R6");
+    fast.frame_ack(h, 1).unwrap();
     let (f1, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     sf.apply(&f1);
     assert_eq!(sf.row_text(2), "R3_EDITED");
@@ -2889,9 +2891,10 @@ fn cells_single_flush_encodes_distinct_baselines_per_subscriber() {
 
     // Part B: diverge `fast` to baseline B3 while `slow`/`twin` stay at baseline B2 (all window 0),
     // then exit so a SINGLE `flush_cells(true)` serves all three with distinct baselines.
-    fast.frame_ack(h, 1).unwrap();
     writeln!(gate_fd, "4").unwrap();
     gate_fd.flush().unwrap();
+    wait_capture_contains(&mut ctrl, "sameflush", "R8");
+    fast.frame_ack(h, 1).unwrap();
     let (f4, _) = next_cells_no_ack(&mut fast, &mut qf, h);
     sf.apply(&f4);
     assert_eq!(sf.row_text(1), "R4_PRE_EXIT");

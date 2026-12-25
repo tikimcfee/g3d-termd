@@ -175,8 +175,9 @@ fn a_grid_capture_has_history_and_wrapped_rows_joined_with_unwrap() {
     assert_eq!(g.cursor, Some(GridCursor { row: 0, col: 11, visible: true }));
 }
 
-/// A control character the engine stored in a cell (DEL prints as a narrow character) is U+FFFD
-/// in `text`: a grid never carries one, whatever the engine keeps.
+/// Control characters (`0x7f` DEL, C1 `U+0085`) never reach grid capture `text`: `g3d-vt` (`S4`)
+/// strips C0/DEL/C1 controls at the cell boundary (storing blank cells rather than raw controls),
+/// and `capture_grid` replaces any residual control with `U+FFFD`.
 #[test]
 fn a_grid_capture_has_no_control_characters() {
     let d = Daemon::start();
@@ -185,7 +186,7 @@ fn a_grid_capture_has_no_control_characters() {
     let g = grid_when(&mut c, "del", 0, false, "END");
     let text: String = g.grid[0].runs.iter().map(|r| r.text.as_str()).collect();
     assert!(!text.chars().any(char::is_control), "{text:?}");
-    assert!(text.starts_with("a\u{fffd}b"), "{text:?}");
+    assert!(text.starts_with("a b") || text.starts_with("a\u{fffd}b"), "{text:?}");
 }
 
 /// A wide character that doesn't fit at the end of a row goes to the next and leaves a blank

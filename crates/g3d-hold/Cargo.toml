@@ -1,6 +1,6 @@
 # The holder: the small, single-threaded half of g3d-termd that parents every shell and keeps
 # the PTY masters, the lock, the listening socket and the snapshot store across brain restarts
-# (docs/DESIGN.md, "Holder and brain"). No libghostty and no tokio: Cargo keeps them out.
+# (docs/DESIGN.md, "Holder and brain"). No g3d-vt and no tokio: Cargo keeps them out.
 [package]
 name = "g3d-hold"
 version.workspace = true

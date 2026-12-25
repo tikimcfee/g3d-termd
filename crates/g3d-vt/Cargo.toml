@@ -9,6 +9,3 @@ description = "Pure-Rust, zero-I/O terminal emulator core (Ghostty-lineage parse
 
 [dependencies]
 glyph-unicode.workspace = true
-
-[dev-dependencies]
-libghostty-vt.workspace = true

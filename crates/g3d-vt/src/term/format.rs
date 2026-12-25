@@ -127,12 +127,20 @@ pub fn format_rows(term: &Terminal, start_y: usize, end_y: usize, opts: FormatOp
                 // trailing `WideSpacerHead` when the next row actually starts with a wide head
                 // so overwritten narrow continuations stay on the next row (`V7`).
                 let trim_row = opts.trim && !soft_wrap;
-                let drop_trailing_spacer = opts.unwrap
-                    && soft_wrap
-                    && !is_last
+                let will_soft_wrap = opts.unwrap && soft_wrap && !is_last;
+                let drop_trailing_spacer = will_soft_wrap
                     && screen.screen_row(sy + 1).cells().first().is_some_and(|c| c.wide_tag() == WideTag::Wide);
-                format_row_vt(term, &row, trim_row, drop_trailing_spacer, &mut cur_style, &mut cur_link, &mut out);
-                if !is_last && !(opts.unwrap && soft_wrap) {
+                format_row_vt(
+                    term,
+                    &row,
+                    trim_row,
+                    will_soft_wrap,
+                    drop_trailing_spacer,
+                    &mut cur_style,
+                    &mut cur_link,
+                    &mut out,
+                );
+                if !is_last && !will_soft_wrap {
                     // Reset SGR/hyperlink before CRLF so BCE/links never bleed across newlines.
                     if cur_link != 0 {
                         out.push_str("\x1b]8;;\x1b\\");
@@ -206,21 +214,43 @@ fn format_row_plain(row: &RowView<'_>, trim: bool, out: &mut String) {
     }
 }
 
+fn is_bg_only_style(st: Style) -> bool {
+    st.fg_color == StyleColor::None
+        && st.underline_color == StyleColor::None
+        && st.flags == StyleFlags(0)
+        && st.bg_color != StyleColor::None
+}
+
+fn push_cuf(n: usize, out: &mut String) {
+    if n == 1 {
+        out.push_str("\x1b[C");
+    } else if n > 1 {
+        let _ = write!(out, "\x1b[{n}C");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn format_row_vt(
     term: &Terminal,
     row: &RowView<'_>,
     trim: bool,
-    soft_unwrap: bool,
+    will_soft_wrap: bool,
+    drop_trailing_spacer: bool,
     cur_style: &mut Style,
     cur_link: &mut u32,
     out: &mut String,
 ) {
     let cells = row.cells();
-    // Under `soft_unwrap` (`unwrap: true` on a soft-wrapped row): if the final cell is a
-    // `WideSpacerHead` placed because a wide character wrapped onto the next row, omit that
-    // trailing spacer so the next row's wide character naturally triggers autowrap at the margin.
+    // Under `drop_trailing_spacer` (`unwrap: true` on a soft-wrapped row followed by a wide head):
+    // if the final cell is a `WideSpacerHead` placed because a wide character wrapped onto the next
+    // row, omit that trailing spacer so the next row's wide character naturally triggers autowrap
+    // at the margin.
     let mut end = cells.len();
-    if soft_unwrap && end > 0 && cells[end - 1].wide_tag() == WideTag::WideSpacerHead && cells[end - 1].style_id == 0 {
+    if drop_trailing_spacer
+        && end > 0
+        && cells[end - 1].wide_tag() == WideTag::WideSpacerHead
+        && cells[end - 1].style_id == 0
+    {
         end -= 1;
     } else if trim {
         while end > 0 {
@@ -237,12 +267,89 @@ fn format_row_vt(
                 break;
             }
         }
+    } else if !will_soft_wrap {
+        // Even when `trim == false` (live/view VT repaint), omit trailing unwritten empty cells
+        // (`content == 0`, default style, no hyperlink) so a blank freshly-cleared screen stays
+        // `content == 0` instead of filling every empty column with literal 0x20 spaces.
+        while end > 0 {
+            let c = cells[end - 1];
+            if c.wide_tag() == WideTag::Narrow && c.content == 0 && c.style_id == 0 && !c.has_hyperlink() {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
     }
 
-    for (x, &cell) in cells[..end].iter().enumerate() {
+    let mut x = 0usize;
+    while x < end {
+        let cell = cells[x];
         if cell.wide_tag() == WideTag::WideTail {
+            x += 1;
             continue;
         }
+
+        // Preserve unwritten empty cells (`content == 0`) without turning them into literal `' '`:
+        // - Default-styled, unlinked empty runs advance the cursor with `CSI n C` (CUF).
+        // - BCE background-only empty runs erase with `CSI n X` (ECH) + `CSI n C` (CUF).
+        // When `will_soft_wrap` is true and a run reaches the right margin (`run_end == end`),
+        // fall through to spaces so printing at the margin still sets `pending_wrap` for the next
+        // row.
+        if cell.wide_tag() == WideTag::Narrow && cell.content == 0 && !cell.has_hyperlink() {
+            if cell.style_id == 0 {
+                let mut run_end = x;
+                while run_end < end {
+                    let c = cells[run_end];
+                    if c.wide_tag() == WideTag::Narrow && c.content == 0 && c.style_id == 0 && !c.has_hyperlink() {
+                        run_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !will_soft_wrap || run_end < end {
+                    push_cuf(run_end - x, out);
+                    x = run_end;
+                    continue;
+                }
+            } else {
+                let st = row.style(cell.style_id);
+                if is_bg_only_style(st) {
+                    let sid = cell.style_id;
+                    let mut run_end = x;
+                    while run_end < end {
+                        let c = cells[run_end];
+                        if c.wide_tag() == WideTag::Narrow && c.content == 0 && c.style_id == sid && !c.has_hyperlink()
+                        {
+                            run_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !will_soft_wrap || run_end < end {
+                        if *cur_link != 0 {
+                            out.push_str("\x1b]8;;\x1b\\");
+                            *cur_link = 0;
+                        }
+                        if st != *cur_style {
+                            write_sgr(st, out);
+                            *cur_style = st;
+                        }
+                        let run = run_end - x;
+                        if run == 1 {
+                            out.push_str("\x1b[X");
+                        } else {
+                            let _ = write!(out, "\x1b[{run}X");
+                        }
+                        if run_end < end {
+                            push_cuf(run, out);
+                        }
+                        x = run_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let st = row.style(cell.style_id);
         if st != *cur_style {
             write_sgr(st, out);
@@ -268,6 +375,7 @@ fn format_row_vt(
         } else {
             out.push(' ');
         }
+        x += 1;
     }
 }
 

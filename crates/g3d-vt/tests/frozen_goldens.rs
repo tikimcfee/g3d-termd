@@ -750,6 +750,84 @@ fn format_rows_vt_replay_reproduces_grid_styles_and_modes() {
     assert!(String::from_utf8_lossy(&plain).contains("hello world"));
 }
 
+/// Regression: `format_rows` VT repaint (`trim: false`, `unwrap: true`) MUST preserve unwritten
+/// empty cells (`content == 0`, both default and BCE background-only) without turning them into
+/// literal `0x20` spaces, while keeping explicit spaces and soft-wrap continuations exact.
+#[test]
+fn format_rows_vt_preserves_unwritten_empty_cells_and_bce_and_soft_wraps() {
+    let mut src = Terminal::with_scrollback(20, 6, 20);
+    let mut s = Stream::new();
+    // Row 0: explicit 'A', explicit space, CUF(3) -> cols 2..5 unwritten (content == 0), 'B',
+    //        cols 6..20 trailing unwritten (content == 0).
+    // Row 1: BCE blue ECH(3) at col 0..3 (content == 0, bg=Palette(4)), 'X' at col 3,
+    //        trailing explicit space at col 4, then BCE red EL(0) to end of row (content == 0, bg=Palette(1)).
+    // Row 2->3: soft-wrapped row with interior unwritten gap (col 0='P', CUF(18) -> col 19, 'QR' wraps 'R' to row 3).
+    // Row 4->5: soft-wrapped row ending with a WideSpacerHead before a wide CJK char on row 5.
+    s.process(
+        concat!(
+            "A \x1b[3CB\r\n",
+            "\x1b[44m\x1b[3X\x1b[3C\x1b[0mX \x1b[41m\x1b[K\x1b[0m\r\n",
+            "P\x1b[18CQR\r\n",
+            "0123456789abcdefghi你\x1b[6;3H",
+        )
+        .as_bytes(),
+        &mut src,
+    );
+
+    let vt = format_rows(&src, 0, src.rows() - 1, FormatOptions::vt(false, true, FormatExtras::ALL));
+    let mut dst = Terminal::with_scrollback(20, 6, 20);
+    let mut ds = Stream::new();
+    ds.process(&vt, &mut dst);
+
+    assert_eq!(snapshot_g3d(&dst, 20, 6), snapshot_g3d(&src, 20, 6));
+
+    // Row 0: explicit space at col 1 stays 0x20; interior gap cols 2..5 and trailing cols 6..20 stay content == 0.
+    let r0 = dst.primary.viewport_row(0);
+    assert_eq!(r0.cells()[0].content, u32::from(b'A'));
+    assert_eq!(r0.cells()[1].content, u32::from(b' '));
+    for c in 2..5 {
+        assert_eq!(r0.cells()[c].content, 0, "row 0 col {c} must stay unwritten (content == 0)");
+    }
+    assert_eq!(r0.cells()[5].content, u32::from(b'B'));
+    for c in 6..20 {
+        assert_eq!(r0.cells()[c].content, 0, "row 0 trailing col {c} must stay unwritten (content == 0)");
+    }
+
+    // Row 1: BCE blue ECH cols 0..3 stay content == 0 with bg=Palette(4); col 4 stays explicit space;
+    //        trailing BCE red EL cols 5..20 stay content == 0 with bg=Palette(1).
+    let r1 = dst.primary.viewport_row(1);
+    for c in 0..3 {
+        assert_eq!(r1.cells()[c].content, 0, "row 1 BCE col {c} must stay content == 0");
+        assert_eq!(r1.style(r1.cells()[c].style_id).bg_color, StyleColor::Palette(4));
+    }
+    assert_eq!(r1.cells()[3].content, u32::from(b'X'));
+    assert_eq!(r1.cells()[4].content, u32::from(b' '));
+    for c in 5..20 {
+        assert_eq!(r1.cells()[c].content, 0, "row 1 trailing BCE col {c} must stay content == 0");
+        assert_eq!(r1.style(r1.cells()[c].style_id).bg_color, StyleColor::Palette(1));
+    }
+
+    // Row 2->3: interior unwritten gap stays content == 0 AND soft-wrap carries 'R' onto row 3.
+    let r2 = dst.primary.viewport_row(2);
+    let r3 = dst.primary.viewport_row(3);
+    assert!(r2.wrapped(), "row 2 must remain soft-wrapped");
+    assert_eq!(r2.cells()[0].content, u32::from(b'P'));
+    for c in 1..19 {
+        assert_eq!(r2.cells()[c].content, 0, "row 2 interior col {c} must stay content == 0");
+    }
+    assert_eq!(r2.cells()[19].content, u32::from(b'Q'));
+    assert_eq!(r3.cells()[0].content, u32::from(b'R'));
+    assert_eq!(r3.cells()[1].content, 0);
+
+    // Row 4->5: soft-wrapped row with trailing WideSpacerHead still wraps wide CJK onto row 5.
+    let r4 = dst.primary.viewport_row(4);
+    let r5 = dst.primary.viewport_row(5);
+    assert!(r4.wrapped(), "row 4 must remain soft-wrapped");
+    assert_eq!(r5.cells()[0].content, u32::from('你'));
+    assert_eq!(dst.primary.cursor.x, 2);
+    assert_eq!(dst.primary.cursor.y, 5);
+}
+
 /// Regression (`C1`): byte-budget widening under `?7l` (`resize_clamped`) lowers
 /// `primary.max_scrollback`, and MUST prune excess scrollback rows (including down to
 /// `max_scrollback == 0`) so `encode_snapshot` / `decode_snapshot` always round-trip cleanly.

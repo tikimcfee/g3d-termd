@@ -125,7 +125,15 @@ fn test_send_full() -> bool {
             .unwrap_or(0);
         let _ = LEFT.compare_exchange(-1, n, Ordering::SeqCst, Ordering::SeqCst);
     }
-    LEFT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then(|| n - 1)).is_ok()
+    loop {
+        let n = LEFT.load(Ordering::SeqCst);
+        if n <= 0 {
+            return false;
+        }
+        if LEFT.compare_exchange_weak(n, n - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return true;
+        }
+    }
 }
 
 /// Sets close-on-exec on an fd that arrived without it (macOS has no `MSG_CMSG_CLOEXEC`).

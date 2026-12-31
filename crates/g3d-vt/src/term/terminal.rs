@@ -2178,23 +2178,23 @@ impl Terminal {
                 _ => {}
             },
             (b'h', [b'?']) => {
-                for i in 0..csi.params_len {
-                    self.set_mode(csi.params[i], false, true);
+                for &param in csi.params.iter().take(csi.params_len) {
+                    self.set_mode(param, false, true);
                 }
             }
             (b'l', [b'?']) => {
-                for i in 0..csi.params_len {
-                    self.set_mode(csi.params[i], false, false);
+                for &param in csi.params.iter().take(csi.params_len) {
+                    self.set_mode(param, false, false);
                 }
             }
             (b'h', []) => {
-                for i in 0..csi.params_len {
-                    self.set_mode(csi.params[i], true, true);
+                for &param in csi.params.iter().take(csi.params_len) {
+                    self.set_mode(param, true, true);
                 }
             }
             (b'l', []) => {
-                for i in 0..csi.params_len {
-                    self.set_mode(csi.params[i], true, false);
+                for &param in csi.params.iter().take(csi.params_len) {
+                    self.set_mode(param, true, false);
                 }
             }
             (b'm', [b'>']) => {
@@ -2334,18 +2334,18 @@ impl Terminal {
             }
             (b's', [b'?']) => {
                 // XTSAVE.
-                for i in 0..csi.params_len {
-                    if let Some(mode) = mode_from_int(csi.params[i], false) {
+                for &param in csi.params.iter().take(csi.params_len) {
+                    if let Some(mode) = mode_from_int(param, false) {
                         self.modes.save(mode);
                     }
                 }
             }
             (b'r', [b'?']) => {
                 // XTRESTORE: restore saved mode value and run its mode side effects.
-                for i in 0..csi.params_len {
-                    if let Some(mode) = mode_from_int(csi.params[i], false) {
+                for &param in csi.params.iter().take(csi.params_len) {
+                    if let Some(mode) = mode_from_int(param, false) {
                         let v = self.modes.restore(mode);
-                        self.set_mode(csi.params[i], false, v);
+                        self.set_mode(param, false, v);
                     }
                 }
                 self.dirty = true;

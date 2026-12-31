@@ -8,6 +8,8 @@
 //!
 //! Every holder flag is passed on to the brain it starts, so both read one set of settings.
 
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
+
 mod blob;
 mod cells;
 mod env;

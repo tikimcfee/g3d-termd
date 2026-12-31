@@ -615,8 +615,7 @@ impl Screen {
     #[inline]
     fn all_middle_pages_uniform(&self, up_to: usize) -> bool {
         let cap = self.page_cap_rows;
-        for i in 1..up_to {
-            let p = &self.pages[i];
+        for p in self.pages.iter().take(up_to).skip(1) {
             if p.len_rows() != cap || p.start_row != 0 {
                 return false;
             }

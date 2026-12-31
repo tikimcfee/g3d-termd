@@ -17,6 +17,8 @@
 //!   g3d capabilities [--json]
 //!   g3d stop
 
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
+
 use clap::{Parser, Subcommand};
 use g3d::client::{Client, ClientError, Probe};
 use g3d::start::{self, Reconnect, Target};

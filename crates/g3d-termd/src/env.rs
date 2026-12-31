@@ -1824,10 +1824,11 @@ mod tests {
     fn a_name_by_name_source_is_asked_for_the_allowlist_expanded() {
         let pats: Vec<String> = ["DISPLAY", "LC_*", "MY_*", "TMPDIR"].map(String::from).to_vec();
         let got = candidates(&pats, &["MY_TOOL", "LC_TERMINAL", "OTHER"]);
-        assert!(got.contains(&"DISPLAY".to_string()) && got.contains(&"TMPDIR".to_string()));
-        assert!(got.contains(&"LC_ALL".to_string()) && got.contains(&"LC_TIME".to_string()));
-        assert!(got.contains(&"LC_TERMINAL".to_string()) && got.contains(&"MY_TOOL".to_string()));
-        assert!(!got.contains(&"OTHER".to_string()));
+        let has = |k: &str| got.iter().any(|s| s == k);
+        assert!(has("DISPLAY") && has("TMPDIR"));
+        assert!(has("LC_ALL") && has("LC_TIME"));
+        assert!(has("LC_TERMINAL") && has("MY_TOOL"));
+        assert!(!has("OTHER"));
         let mut sorted = got.clone();
         sorted.dedup();
         assert_eq!(sorted, got);

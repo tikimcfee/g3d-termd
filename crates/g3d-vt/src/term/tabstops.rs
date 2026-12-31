@@ -55,9 +55,9 @@ impl Tabstops {
         self.stops.resize(cols, false);
         self.cols = cols;
         if cols > old {
-            for i in old..cols {
+            for (i, stop) in self.stops.iter_mut().enumerate().take(cols).skip(old) {
                 if i % TABSTOP_INTERVAL == 0 {
-                    self.stops[i] = true;
+                    *stop = true;
                 }
             }
         }
@@ -65,8 +65,8 @@ impl Tabstops {
 
     /// Next tab stop strictly after `col`, clamped to the last column.
     pub fn next_after(&self, col: usize) -> usize {
-        for i in (col + 1)..self.cols {
-            if self.stops[i] {
+        for (i, &stop) in self.stops.iter().enumerate().take(self.cols).skip(col + 1) {
+            if stop {
                 return i;
             }
         }
